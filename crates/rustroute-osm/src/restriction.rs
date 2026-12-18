@@ -1,0 +1,261 @@
+//! Resolve relation members against the final, directed source spans.
+use crate::access::{MODES, Tags, modes};
+use osmpbf::{RelMemberType, Relation};
+use rustroute_core::{ArcId, Diagnostics, Graph, Mode, Restriction, SegmentId, VertexId};
+
+#[derive(Debug)]
+pub(super) struct Raw {
+    id: i64,
+    from: Vec<i64>,
+    to: Vec<i64>,
+    pub via_node: Option<i64>,
+    via: Vec<i64>,
+    only: bool,
+    u_turn: bool,
+    modes: u8,
+}
+
+fn restriction_value(tags: Tags<'_>, mode: Mode, applicable: u8) -> Option<&str> {
+    let specific = match mode {
+        Mode::Car => tags
+            .get("restriction:motorcar")
+            .or_else(|| tags.get("restriction:motor_vehicle")),
+        Mode::Bike => tags.get("restriction:bicycle"),
+        Mode::Walk => tags.get("restriction:foot"),
+    };
+    let vehicle = tags
+        .get("restriction:vehicle")
+        .filter(|_| mode != Mode::Walk);
+    let generic = tags
+        .get("restriction")
+        .filter(|_| applicable & mode.bit() != 0);
+    specific.or(vehicle).or(generic)
+}
+
+pub(super) fn collect(r: &Relation<'_>, tags: Tags<'_>, out: &mut Vec<Raw>, d: &mut Diagnostics) {
+    let Some(kind) = tags.get("type") else { return };
+    if kind != "restriction" && !kind.starts_with("restriction:") {
+        return;
+    }
+    if tags.conditional() {
+        d.conditional_objects += 1;
+    }
+    let mut from = vec![];
+    let mut to = vec![];
+    let mut via = vec![];
+    let mut via_node = None;
+    for m in r.members() {
+        match (m.role().ok(), &m.member_type) {
+            (Some("from"), RelMemberType::Way) => from.push(m.member_id),
+            (Some("to"), RelMemberType::Way) => to.push(m.member_id),
+            (Some("via"), RelMemberType::Way) => via.push(m.member_id),
+            (Some("via"), RelMemberType::Node) if via_node.is_none() => {
+                via_node = Some(m.member_id);
+            }
+            (Some("from" | "to" | "via"), _) => {
+                d.unsupported_restrictions += 1;
+                return;
+            }
+            _ => (),
+        }
+    }
+    if from.is_empty() || to.is_empty() || via_node.is_some() != via.is_empty() {
+        d.unsupported_restrictions += 1;
+        return;
+    }
+    let except = tags
+        .get("except")
+        .unwrap_or("")
+        .split(';')
+        .fold(0, |mask, k| mask | modes(k.trim()));
+    let applicable = kind
+        .strip_prefix("restriction:")
+        .map_or(Mode::Car.bit() | Mode::Bike.bit(), modes);
+    let mut recognized = false;
+    let mut unsupported = tags.conditional();
+    let first = out.len();
+    for mode in MODES {
+        if mode.bit() & except != 0 {
+            continue;
+        }
+        let Some(value) = restriction_value(tags, mode, applicable) else {
+            continue;
+        };
+        if value == "none" {
+            recognized = true;
+            continue;
+        }
+        if !matches!(
+            value,
+            "no_left_turn"
+                | "no_right_turn"
+                | "no_straight_on"
+                | "no_u_turn"
+                | "no_entry"
+                | "no_exit"
+                | "only_left_turn"
+                | "only_right_turn"
+                | "only_straight_on"
+                | "only_u_turn"
+        ) {
+            unsupported = true;
+            continue;
+        }
+        recognized = true;
+        let only = value.starts_with("only_");
+        let u_turn = value.ends_with("u_turn");
+        if let Some(rule) = out[first..]
+            .iter_mut()
+            .find(|r| r.only == only && r.u_turn == u_turn)
+        {
+            rule.modes |= mode.bit();
+            continue;
+        }
+        out.push(Raw {
+            id: r.id(),
+            from: from.clone(),
+            to: to.clone(),
+            via: via.clone(),
+            via_node,
+            only,
+            u_turn,
+            modes: mode.bit(),
+        });
+    }
+    if !recognized || unsupported {
+        d.unsupported_restrictions += 1;
+    }
+}
+
+fn candidate_starts(graph: &Graph, way: i64) -> impl Iterator<Item = ArcId> + '_ {
+    let segments = graph.segments();
+    let start = segments.partition_point(|s| s.span.way < way);
+    segments
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take_while(move |(_, s)| s.span.way == way)
+        .flat_map(|(i, s)| {
+            [false, true]
+                .into_iter()
+                .filter(move |&rev| s.speeds[usize::from(rev)] != [0; 3])
+                .map(move |rev| SegmentId(i as u32).arc(rev))
+        })
+}
+
+fn head(graph: &Graph, a: ArcId) -> VertexId {
+    graph.segments()[a.segment().0 as usize].ends(a.reverse()).1
+}
+
+impl Raw {
+    fn emit(&self, arcs: Vec<ArcId>) -> Restriction {
+        Restriction {
+            relation: self.id,
+            arcs,
+            modes: self.modes,
+            only: self.only,
+        }
+    }
+
+    fn via_node_rules(&self, g: &Graph, start: ArcId, node: i64, out: &mut Vec<Restriction>) {
+        let vertex = head(g, start);
+        if g.vertices()[vertex.0 as usize].node != node {
+            return;
+        }
+        let from = &g.segments()[start.segment().0 as usize];
+        for &end in g.outgoing(vertex) {
+            let way = g.segments()[end.segment().0 as usize].span.way;
+            if !self.to.contains(&way) {
+                continue;
+            }
+            if way == from.span.way && (end.segment() == start.segment()) != self.u_turn {
+                continue;
+            }
+            out.push(self.emit(vec![start, end]));
+        }
+    }
+
+    // Follow every internal split on the current via way, or advance to the next
+    // member. Never turn around or jump between unrelated occurrences of a node.
+    fn via_way_rules(&self, g: &Graph, start: ArcId, out: &mut Vec<Restriction>) -> bool {
+        let mut pending = vec![(0, vec![start])];
+        let mut visited = 0;
+        while let Some((n, path)) = pending.pop() {
+            visited += 1;
+            if visited > 4096 || path.len() > 1024 {
+                return false;
+            }
+            let last = *path.last().unwrap();
+            let prev = &g.segments()[last.segment().0 as usize];
+            for &arc in g.outgoing(head(g, last)) {
+                let s = &g.segments()[arc.segment().0 as usize];
+                let way = s.span.way;
+                let next = if self.via.get(n) == Some(&way) {
+                    n + 1
+                } else if n == self.via.len() && self.to.contains(&way) {
+                    let mut full = path.clone();
+                    full.push(arc);
+                    out.push(self.emit(full));
+                    continue;
+                } else if n > 0
+                    && way == prev.span.way
+                    && arc.reverse() == last.reverse()
+                    && (if arc.reverse() {
+                        prev.span.first == s.span.last
+                    } else {
+                        prev.span.last == s.span.first
+                    })
+                {
+                    n
+                } else {
+                    continue;
+                };
+                let mut extended = path.clone();
+                extended.push(arc);
+                pending.push((next, extended));
+            }
+        }
+        true
+    }
+}
+
+pub(super) fn resolve(graph: &mut Graph, raw: &[Raw]) -> anyhow::Result<()> {
+    let mut out = vec![];
+    let mut d = graph.diagnostics().clone();
+    let mut unresolved = std::collections::HashSet::new();
+    for r in raw {
+        let initial = out.len();
+        for start in r.from.iter().flat_map(|&way| candidate_starts(graph, way)) {
+            if let Some(node) = r.via_node {
+                r.via_node_rules(graph, start, node, &mut out);
+            } else if !r.via_way_rules(graph, start, &mut out) {
+                out.truncate(initial);
+                break;
+            }
+        }
+        let way_of = |arc: ArcId| graph.segments()[arc.segment().0 as usize].span.way;
+        let incomplete = initial == out.len()
+            || r.from.iter().any(|id| {
+                !out[initial..]
+                    .iter()
+                    .any(|rule| way_of(rule.arcs[0]) == *id)
+            })
+            || r.to.iter().any(|id| {
+                !out[initial..]
+                    .iter()
+                    .any(|rule| way_of(*rule.arcs.last().unwrap()) == *id)
+            });
+        if incomplete && unresolved.insert(r.id) {
+            if d.unresolved_restrictions < 5 {
+                tracing::warn!(
+                    relation = r.id,
+                    mode_mask = r.modes,
+                    "unresolved turn restriction"
+                );
+            }
+            d.unresolved_restrictions += 1;
+        }
+    }
+    graph.set_diagnostics(d);
+    graph.set_restrictions(out)
+}

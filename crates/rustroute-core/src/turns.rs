@@ -1,0 +1,127 @@
+//! Trie of restricted arc sequences. Suffix links preserve overlapping turn histories.
+use super::{ALL, ArcId, Graph, Mode};
+use anyhow::{Context, Result, ensure};
+use std::collections::{HashMap, VecDeque};
+
+#[derive(Debug, Clone)]
+pub struct Restriction {
+    pub relation: i64,
+    pub modes: u8,
+    pub only: bool,
+    pub arcs: Vec<ArcId>,
+}
+
+#[derive(Default, Debug)]
+struct Prefix {
+    suffix: u32,
+    // At this prefix, these modes must take one of the marked children.
+    only: u8,
+    allowed: u8,
+    forbidden: u8,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Turns {
+    nodes: Vec<Prefix>,
+    next: HashMap<(u32, ArcId), u32>,
+}
+
+impl Turns {
+    pub(super) fn compile(graph: &Graph, rules: &[Restriction]) -> Result<Self> {
+        let mut t = Self {
+            nodes: vec![Prefix::default()],
+            next: HashMap::new(),
+        };
+        let mut children = vec![Vec::new()];
+        for rule in rules {
+            ensure!(
+                rule.arcs.len() >= 2 && (1..=ALL).contains(&rule.modes),
+                "invalid restriction {}",
+                rule.relation
+            );
+            let mut last = None;
+            let mut state = 0;
+            for &arc in &rule.arcs {
+                let s = graph
+                    .segments()
+                    .get(arc.segment().0 as usize)
+                    .context("invalid restriction arc")?;
+                let (from, to) = s.ends(arc.reverse());
+                ensure!(
+                    s.enabled(arc.reverse()) && last.is_none_or(|v| v == from),
+                    "broken restriction chain {}",
+                    rule.relation
+                );
+                let child = if let Some(&id) = t.next.get(&(state, arc)) {
+                    id
+                } else {
+                    let id = u32::try_from(t.nodes.len()).context("restriction state overflow")?;
+                    t.next.insert((state, arc), id);
+                    t.nodes.push(Prefix::default());
+                    children[state as usize].push((arc, id));
+                    children.push(Vec::new());
+                    id
+                };
+                if rule.only && last.is_some() {
+                    t.nodes[state as usize].only |= rule.modes;
+                    t.nodes[child as usize].allowed |= rule.modes;
+                }
+                last = Some(to);
+                state = child;
+            }
+            if !rule.only {
+                t.nodes[state as usize].forbidden |= rule.modes;
+            }
+        }
+        let mut queue = VecDeque::from([0]);
+        while let Some(parent) = queue.pop_front() {
+            for &(arc, child) in &children[parent as usize] {
+                queue.push_back(child);
+                if parent == 0 {
+                    continue;
+                }
+                let mut suffix = t.nodes[parent as usize].suffix;
+                loop {
+                    if let Some(&id) = t.next.get(&(suffix, arc)) {
+                        t.nodes[child as usize].suffix = id;
+                        break;
+                    }
+                    if suffix == 0 {
+                        break;
+                    }
+                    suffix = t.nodes[suffix as usize].suffix;
+                }
+            }
+        }
+        Ok(t)
+    }
+
+    /// Check every live obligation. Remember just the longest matching prefix.
+    pub(super) fn step(&self, mut state: u32, arc: ArcId, mode: Mode) -> Option<u32> {
+        if self.next.is_empty() {
+            return Some(0);
+        }
+        let mut longest = None;
+        loop {
+            let from = &self.nodes[state as usize];
+            let next = self.next.get(&(state, arc)).copied();
+            let allowed = if let Some(id) = next {
+                longest.get_or_insert(id);
+                let child = &self.nodes[id as usize];
+                if child.forbidden & mode.bit() != 0 {
+                    return None;
+                }
+                child.allowed
+            } else {
+                0
+            };
+            if from.only & !allowed & mode.bit() != 0 {
+                return None;
+            }
+            if state == 0 {
+                return Some(longest.unwrap_or(0));
+            }
+            state = from.suffix;
+        }
+    }
+}

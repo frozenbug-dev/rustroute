@@ -18,3 +18,5 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Lint and test
         run: mise run check
+      - name: Build, reopen and route on Monaco
+        run: mise run smoke:monaco

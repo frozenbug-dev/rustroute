@@ -11,6 +11,10 @@ name = "rustroute"
 path = "src/main.rs"
 
 [dependencies]
+rustroute-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 mimalloc.workspace = true

@@ -1,6 +1,18 @@
-//! Core types for rustroute: the routing graph and its building blocks.
+//! A directed static routing graph with shared shapes and turn-aware search.
+mod search;
+mod spatial;
+mod storage;
+#[cfg(test)]
+mod tests;
+mod turns;
 
-/// A WGS84 coordinate, stored as fixed-point degrees × 10⁷ (the OSM PBF resolution).
+use anyhow::{Context, Result, ensure};
+pub use search::{Route, Traversal};
+use serde::{Deserialize, Serialize};
+pub use spatial::Snap;
+pub use turns::Restriction;
+
+/// Fixed-point WGS84 degrees at OSM resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Coord {
     pub lat_e7: i32,
@@ -14,24 +26,281 @@ impl Coord {
             lon_e7: (lon * 1e7).round() as i32,
         }
     }
-
     pub fn lat(self) -> f64 {
-        f64::from(self.lat_e7) * 1e-7
+        f64::from(self.lat_e7) / 1e7
     }
-
     pub fn lon(self) -> f64 {
-        f64::from(self.lon_e7) * 1e-7
+        f64::from(self.lon_e7) / 1e7
+    }
+    pub fn position(self) -> [f64; 2] {
+        [self.lon(), self.lat()]
+    }
+    fn valid(self) -> bool {
+        self.lat_e7.unsigned_abs() <= 900_000_000 && self.lon_e7.unsigned_abs() <= 1_800_000_000
+    }
+    fn distance_mm(self, other: Self) -> u64 {
+        let a = self.lat().to_radians();
+        let b = other.lat().to_radians();
+        let h = ((b - a) * 0.5).sin().powi(2)
+            + a.cos()
+                * b.cos()
+                * ((other.lon() - self.lon()).to_radians() * 0.5)
+                    .sin()
+                    .powi(2);
+        (12_742_017_600.0 * h.sqrt().min(1.).asin()).round() as u64
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[repr(u8)]
+pub enum Mode {
+    Car,
+    Bike,
+    Walk,
+}
+pub const ALL: u8 = 0b111;
+impl Mode {
+    pub const fn bit(self) -> u8 {
+        1 << self as u8
+    }
+}
 
-    #[test]
-    fn coord_round_trips() {
-        let c = Coord::from_degrees(43.737_9, 7.424_6);
-        assert!((c.lat() - 43.737_9).abs() < 1e-7);
-        assert!((c.lon() - 7.424_6).abs() < 1e-7);
+/// Speeds in whole km/h for car, bike and walk, in forward then reverse order.
+/// A zero entry excludes that mode and direction.
+pub type Speeds = [[u8; 3]; 2];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct VertexId(pub u32);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct SegmentId(pub u32);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct ArcId(pub u32);
+
+impl SegmentId {
+    pub fn arc(self, reverse: bool) -> ArcId {
+        ArcId(self.0 * 2 + u32::from(reverse))
+    }
+}
+impl ArcId {
+    pub fn segment(self) -> SegmentId {
+        SegmentId(self.0 / 2)
+    }
+    pub fn reverse(self) -> bool {
+        self.0 & 1 != 0
+    }
+}
+
+/// Inclusive indices in the original way's node list, before splitting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Span {
+    pub way: i64,
+    pub first: u32,
+    pub last: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Vertex {
+    pub node: i64,
+    pub coord: Coord,
+    pub pass: u8,
+}
+
+#[derive(Debug)]
+pub struct Segment {
+    pub span: Span,
+    pub from: VertexId,
+    pub to: VertexId,
+    pub length_mm: u32,
+    pub speeds: Speeds,
+    offset: u32,
+}
+
+impl Segment {
+    pub fn ends(&self, reverse: bool) -> (VertexId, VertexId) {
+        if reverse {
+            (self.to, self.from)
+        } else {
+            (self.from, self.to)
+        }
+    }
+    fn enabled(&self, reverse: bool) -> bool {
+        self.speeds[usize::from(reverse)] != [0; 3]
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+pub struct Diagnostics {
+    pub missing_refs: u64,
+    pub conditional_objects: u64,
+    pub unresolved_restrictions: u64,
+    pub unsupported_restrictions: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct GraphBuilder {
+    vertices: Vec<Vertex>,
+    segments: Vec<Segment>,
+    points: Vec<Coord>,
+    pub source_sha256: [u8; 32],
+    pub diagnostics: Diagnostics,
+}
+
+impl GraphBuilder {
+    pub fn vertex(&mut self, node: i64, coord: Coord, pass: u8) -> Result<VertexId> {
+        ensure!(coord.valid() && pass <= ALL, "invalid node {node}");
+        let id = VertexId(u32::try_from(self.vertices.len()).context("too many vertices")?);
+        self.vertices.push(Vertex { node, coord, pass });
+        Ok(id)
+    }
+
+    /// The interior shape excludes both endpoint coordinates.
+    pub fn segment(
+        &mut self,
+        from: VertexId,
+        to: VertexId,
+        span: Span,
+        interior: &[Coord],
+        speeds: Speeds,
+    ) -> Result<SegmentId> {
+        ensure!(self.segments.len() < 1 << 31, "too many directed arcs");
+        let id = SegmentId(self.segments.len() as u32);
+        let offset = u32::try_from(self.points.len()).context("shape table overflow")?;
+        ensure!(
+            span.last > span.first && (span.last - span.first) as usize == interior.len() + 1,
+            "invalid span on way {}",
+            span.way
+        );
+        ensure!(
+            interior.iter().all(|c| c.valid()) && speeds != [[0; 3]; 2],
+            "invalid shape or modes"
+        );
+        let a = self
+            .vertices
+            .get(from.0 as usize)
+            .context("invalid segment tail")?
+            .coord;
+        let b = self
+            .vertices
+            .get(to.0 as usize)
+            .context("invalid segment head")?
+            .coord;
+        ensure!(
+            u32::try_from(u64::from(offset) + interior.len() as u64 + 2).is_ok(),
+            "shape table overflow"
+        );
+        self.points.push(a);
+        self.points.extend_from_slice(interior);
+        self.points.push(b);
+        let length = self.points[offset as usize..]
+            .windows(2)
+            .map(|p| p[0].distance_mm(p[1]))
+            .sum::<u64>();
+        let length_mm = u32::try_from(length).context("segment length exceeds u32 millimetres")?;
+        self.segments.push(Segment {
+            span,
+            from,
+            to,
+            length_mm,
+            speeds,
+            offset,
+        });
+        Ok(id)
+    }
+
+    pub fn build(self) -> Result<Graph> {
+        let mut offsets = vec![0u32; self.vertices.len() + 1];
+        for s in &self.segments {
+            for rev in [false, true] {
+                if s.enabled(rev) {
+                    let tail = s.ends(rev).0;
+                    offsets[tail.0 as usize + 1] += 1;
+                }
+            }
+        }
+        for i in 1..offsets.len() {
+            offsets[i] = offsets[i]
+                .checked_add(offsets[i - 1])
+                .context("arc table overflow")?;
+        }
+        let mut arcs = vec![ArcId(0); offsets[self.vertices.len()] as usize];
+        // Backfill each row, converting the exclusive ends into start offsets.
+        for (i, s) in self.segments.iter().enumerate().rev() {
+            for rev in [true, false] {
+                if s.enabled(rev) {
+                    let pos = &mut offsets[s.ends(rev).0.0 as usize + 1];
+                    *pos -= 1;
+                    arcs[*pos as usize] = SegmentId(i as u32).arc(rev);
+                }
+            }
+        }
+        offsets.remove(0);
+        offsets.push(arcs.len() as u32);
+        Ok(Graph {
+            data: self,
+            offsets,
+            arcs,
+            turns: turns::Turns::default(),
+            rules: vec![],
+            spatial: std::sync::OnceLock::new(),
+            components: Default::default(),
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct Graph {
+    data: GraphBuilder,
+    offsets: Vec<u32>,
+    arcs: Vec<ArcId>,
+    turns: turns::Turns,
+    rules: Vec<Restriction>,
+    spatial: std::sync::OnceLock<spatial::Index>,
+    components: [std::sync::OnceLock<Vec<u32>>; 3],
+}
+
+impl Graph {
+    pub fn source_sha256(&self) -> String {
+        use std::fmt::Write;
+        let mut hex = String::with_capacity(64);
+        for b in self.data.source_sha256 {
+            write!(hex, "{b:02x}").unwrap();
+        }
+        hex
+    }
+    pub fn diagnostics(&self) -> &Diagnostics {
+        &self.data.diagnostics
+    }
+    pub fn vertices(&self) -> &[Vertex] {
+        &self.data.vertices
+    }
+    pub fn segments(&self) -> &[Segment] {
+        &self.data.segments
+    }
+    pub fn arc_count(&self) -> usize {
+        self.arcs.len()
+    }
+    pub fn restrictions(&self) -> &[Restriction] {
+        &self.rules
+    }
+    pub fn outgoing(&self, v: VertexId) -> &[ArcId] {
+        let i = v.0 as usize;
+        &self.arcs[self.offsets[i] as usize..self.offsets[i + 1] as usize]
+    }
+    pub fn shape(&self, id: SegmentId) -> &[Coord] {
+        let s = &self.data.segments[id.0 as usize];
+        let start = s.offset as usize;
+        &self.data.points[start..=start + (s.span.last - s.span.first) as usize]
+    }
+    fn segment(&self, arc: ArcId) -> &Segment {
+        &self.data.segments[arc.segment().0 as usize]
+    }
+    pub fn set_restrictions(&mut self, rules: Vec<Restriction>) -> Result<()> {
+        self.turns = turns::Turns::compile(self, &rules)?;
+        self.rules = rules;
+        Ok(())
+    }
+    pub fn set_diagnostics(&mut self, diagnostics: Diagnostics) {
+        self.data.diagnostics = diagnostics;
     }
 }

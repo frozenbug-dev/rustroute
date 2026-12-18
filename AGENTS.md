@@ -17,22 +17,33 @@ Cargo workspace, edition 2024, MSRV 1.90 (`rust-version`), `publish = false` eve
 
 | Crate | Role |
 |---|---|
-| `rustroute-core` | Graph model and shared types (`Coord`) |
-| `rustroute-osm` | PBF reading (`osmpbf` on rayon) and, later, graph extraction |
-| `rustroute-cli` | The `rustroute` binary (clap): `inspect` |
+| `rustroute-core` | Directed graph builder, E7 coordinates, RR storage, snapping, turn restrictions and static Dijkstra |
+| `rustroute-osm` | PBF inspection and survey, static access rules, external sort, graph and restriction extraction |
+| `rustroute-cli` | The `rustroute` binary (clap) with `inspect`, `build`, `validate` and `route`. Synthetic PBF under `tests/fixtures/` |
 
 Outside `crates/`:
 
+- `viewer/`: `index.html` (MapLibre GL JS 6.19 route viewer) and `serve.py` (stdlib dev server that shells out to the release binary). `mise run viewer` serves it on `:8090`.
 - `.github/workflows/`: `ci.yml` (`mise run check`), `docker.yml` (the image).
 - `data/`: git-ignored. Holds `in/` (downloads) and `out/`.
 
 ## Tooling
 
-Tools are pinned through mise (`mise.toml`, `mise.lock`).
+Tools are managed through mise (`mise.toml`).
 
 - `mise run check`: fmt check, taplo, clippy with `-D warnings`, `cargo deny`, tests. CI runs this.
 - `mise run fmt` / `mise run fix`: format, or auto-fix clippy lints then format.
 - `mise run data:monaco`: the small extract for quick runs; `mise run inspect:monaco` to try it.
+- `mise run smoke:monaco` compares one-thread and four-thread builds with different sort budgets and runs all modes. CI runs it after the workspace checks.
+- `mise run bench:romania` runs the CLI benchmark. Use `bench/measure.py` with an existing file to avoid downloading it again.
+
+## Implementation notes
+
+- The build sorts occurrences by node, then way and reference index. Restriction resolution relies on the resulting segments being grouped in ascending way ID order. Keep the original inclusive reference positions.
+- Segment IDs encode the two possible directed arc IDs as `2 * segment + reverse`. An all-zero speed row means the arc is absent. Speeds are km/h for car, bike and walk. Source stations always increase with OSM reference order.
+- Search state includes the incoming arc and the longest active restriction prefix. Suffix links preserve overlapping obligations. Keep the exhaustive interpreter in the core tests independent of the compiled rules.
+- RR v1 is little endian with a CRC32 trailer. Keep publication atomic, validate input before indexing and bump the format version for incompatible changes. The sort budget excludes the graph and per-query memory.
+- Use `python3 crates/rustroute-cli/tests/fixtures/generate.py` to regenerate the synthetic PBF. Ordinary workspace tests need no real extracts.
 
 ## Conventions
 

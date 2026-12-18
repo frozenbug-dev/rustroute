@@ -1,0 +1,206 @@
+//! Index complete segment envelopes, then project onto individual shape pieces.
+use super::{Coord, Graph, Mode, SegmentId, VertexId};
+use anyhow::{Context, Result, ensure};
+use rstar::{
+    AABB, RTree,
+    primitives::{GeomWithData, Rectangle},
+};
+use serde::Serialize;
+use std::collections::BTreeMap;
+
+pub(super) type Index = RTree<GeomWithData<Rectangle<[f64; 2]>, SegmentId>>;
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Snap {
+    pub segment: SegmentId,
+    /// Station from the start in OSM way order.
+    pub offset_mm: u32,
+    pub location: [f64; 2],
+    pub distance_m: f64,
+}
+
+fn delta(lon: f64) -> f64 {
+    if lon.abs() <= 180. {
+        lon
+    } else {
+        (lon + 180.).rem_euclid(360.) - 180.
+    }
+}
+
+impl Graph {
+    fn index(&self) -> Index {
+        let entries = self
+            .segments()
+            .iter()
+            .enumerate()
+            .map(|(i, _)| {
+                let id = SegmentId(i as u32);
+                let shape = self.shape(id);
+                let mut lo = shape[0].position();
+                let mut hi = lo;
+                for p in &shape[1..] {
+                    for (j, v) in p.position().into_iter().enumerate() {
+                        lo[j] = lo[j].min(v);
+                        hi[j] = hi[j].max(v);
+                    }
+                }
+                if hi[0] - lo[0] > 180. {
+                    lo[0] = -180.;
+                    hi[0] = 180.;
+                }
+                GeomWithData::new(Rectangle::from_corners(lo, hi), id)
+            })
+            .collect();
+        RTree::bulk_load(entries)
+    }
+
+    /// Nearest physical segment open in at least one direction for this mode.
+    pub fn snap(&self, point: Coord, mode: Mode, radius_m: f64) -> Option<Snap> {
+        let mut best = None;
+        self.candidates(point, mode, radius_m, |snap| prefer(&mut best, snap));
+        best
+    }
+
+    fn candidates(&self, point: Coord, mode: Mode, radius_m: f64, mut visit: impl FnMut(Snap)) {
+        if !point.valid() || !radius_m.is_finite() || radius_m < 0. {
+            return;
+        }
+        let index = self.spatial.get_or_init(|| self.index());
+        let dy = radius_m / 110_000. + 1e-7;
+        let cos = point.lat().to_radians().cos();
+        let dx = dy / (point.lat().abs() + dy).min(90.).to_radians().cos();
+        let (x, y) = (point.lon(), point.lat());
+        let (west, east) = if x - dx < -180. || x + dx > 180. {
+            (-180., 180.)
+        } else {
+            (x - dx, x + dx)
+        };
+        let bounds = AABB::from_corners([west, y - dy], [east, y + dy]);
+
+        for entry in index.locate_in_envelope_intersecting(bounds) {
+            let id = entry.data;
+            let s = &self.segments()[id.0 as usize];
+            if s.speeds.iter().all(|d| d[mode as usize] == 0) {
+                continue;
+            }
+            let mut station = 0;
+            for pair in self.shape(id).windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                let len = a.distance_mm(b) as u32;
+                let lon = delta(b.lon() - a.lon());
+                let (vx, vy) = (lon * cos, b.lat() - a.lat());
+                let (px, py) = (delta(x - a.lon()) * cos, y - a.lat());
+                let t = if len == 0 {
+                    0.
+                } else {
+                    ((px * vx + py * vy) / (vx * vx + vy * vy)).clamp(0., 1.)
+                };
+                let q = Coord::from_degrees(a.lat() + t * vy, delta(a.lon() + t * lon));
+                let dist = point.distance_mm(q) as f64 / 1000.;
+                let offset = station + (t * f64::from(len)).round() as u32;
+                station += len;
+                if dist <= radius_m {
+                    visit(Snap {
+                        segment: id,
+                        offset_mm: offset,
+                        location: q.position(),
+                        distance_m: dist,
+                    });
+                }
+            }
+        }
+    }
+
+    // Union the endpoints of every segment accessible in either direction.
+    // These are necessary connectivity tests only. Search still checks turns,
+    // direction and barriers on the chosen pair.
+    fn components(&self, mode: Mode) -> Vec<u32> {
+        fn root(ids: &mut [u32], mut v: u32) -> u32 {
+            while ids[v as usize] != v {
+                let next = ids[v as usize];
+                ids[v as usize] = ids[next as usize];
+                v = next;
+            }
+            v
+        }
+        let mut ids: Vec<_> = (0..self.vertices().len() as u32).collect();
+        for s in self.segments() {
+            if s.speeds.iter().any(|d| d[mode as usize] > 0) {
+                let a = root(&mut ids, s.from.0);
+                let b = root(&mut ids, s.to.0);
+                ids[a.max(b) as usize] = a.min(b);
+            }
+        }
+        for i in 0..ids.len() {
+            ids[i] = root(&mut ids, i as u32);
+        }
+        ids
+    }
+
+    pub(super) fn connected_snaps(
+        &self,
+        from: Coord,
+        to: Coord,
+        mode: Mode,
+        radius_m: f64,
+    ) -> Result<[Snap; 2]> {
+        let components = self.components[mode as usize].get_or_init(|| self.components(mode));
+        let by_component = |point| {
+            let mut candidates = BTreeMap::new();
+            self.candidates(point, mode, radius_m, |snap| {
+                let v = self.segments()[snap.segment.0 as usize].from;
+                prefer(
+                    candidates.entry(components[v.0 as usize]).or_default(),
+                    snap,
+                );
+            });
+            // Do not move an exactly located endpoint onto a nearby road.
+            if candidates
+                .values()
+                .any(|v| v.is_some_and(|s| s.distance_m == 0.))
+            {
+                candidates.retain(|_, v| v.is_some_and(|s| s.distance_m == 0.));
+            }
+            candidates
+        };
+        let a = by_component(from);
+        ensure!(!a.is_empty(), "no snap at origin");
+        let b = by_component(to);
+        ensure!(!b.is_empty(), "no snap at destination");
+        a.into_iter()
+            .filter_map(|(id, start)| Some([start?, b.get(&id).copied().flatten()?]))
+            .min_by_key(|[x, y]| {
+                (
+                    ((x.distance_m + y.distance_m) * 1000.).round() as u64,
+                    x.segment,
+                    y.segment,
+                )
+            })
+            .context("no path between nearby components")
+    }
+}
+
+fn prefer(best: &mut Option<Snap>, snap: Snap) {
+    let key = |s: Snap| (s.distance_m, s.segment, s.offset_mm);
+    if best.is_none_or(|old| key(snap) < key(old)) {
+        *best = Some(snap);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Position {
+    Node(VertexId),
+    Interior(SegmentId, u32),
+}
+impl Snap {
+    pub(super) fn position(self, graph: &Graph) -> Position {
+        let s = &graph.segments()[self.segment.0 as usize];
+        if self.offset_mm == 0 {
+            Position::Node(s.from)
+        } else if self.offset_mm == s.length_mm {
+            Position::Node(s.to)
+        } else {
+            Position::Interior(self.segment, self.offset_mm)
+        }
+    }
+}

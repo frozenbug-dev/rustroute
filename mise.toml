@@ -37,3 +37,17 @@ run = ["cargo clippy --workspace --all-targets --fix --allow-dirty --allow-stage
 description = "Lint and test"
 depends = ["lint"]
 run = "cargo test --workspace"
+
+[tasks."smoke:monaco"]
+description = "Compare spilled and in-memory builds, validate the graph and route in all modes"
+depends = ["data:monaco"]
+run = "python3 bench/measure.py data/in/monaco.osm.pbf 7.4212,43.7379 7.4281,43.7412 --sort-mib 1 --compare"
+
+[tasks."bench:romania"]
+description = "Measure graph construction and three Bucharest routes"
+depends = ["data:romania"]
+run = "python3 bench/measure.py data/in/romania.osm.pbf 26.0975,44.435 26.0874,44.446"
+
+[tasks.viewer]
+description = "Route viewer on :8090: MapLibre map that routes against the graphs in data/out/"
+run = ["cargo build --release", "python3 viewer/serve.py"]

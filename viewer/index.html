@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>rustroute viewer</title>
+  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@6.19.0/dist/maplibre-gl.css">
+  <style>
+    html, body, #map { margin: 0; height: 100%; }
+    body { font: 13px system-ui, sans-serif; color: #222; }
+    #panel {
+      position: absolute; top: 10px; left: 10px; z-index: 1; width: 270px; padding: 10px 12px;
+      background: #fffffff0; border-radius: 8px; box-shadow: 0 1px 6px #0003;
+      max-height: calc(100% - 40px); overflow: auto;
+    }
+    #panel h1 { font-size: 14px; margin: 0 0 8px; }
+    .row { display: flex; gap: 6px; align-items: center; margin: 4px 0; }
+    .row label { flex: 0 0 48px; color: #555; }
+    .row select, .row input[type=number] { flex: 1; font: inherit; min-width: 0; }
+    .modes { display: flex; flex: 1; }
+    .modes button {
+      flex: 1; font: inherit; padding: 3px 0; border: 1px solid #bbb; background: #f6f6f6;
+      cursor: pointer;
+    }
+    .modes button:first-child { border-radius: 4px 0 0 4px; }
+    .modes button:last-child { border-radius: 0 4px 4px 0; }
+    .modes button + button { border-left: 0; }
+    .modes button.on { background: var(--mode); border-color: var(--mode); color: #fff; }
+    .hint { color: #777; margin: 8px 0 0; line-height: 1.4; }
+    #stats { margin-top: 10px; border-top: 1px solid #ddd; padding-top: 8px; }
+    #stats:empty { display: none; }
+    .big { font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; }
+    .muted { color: #666; }
+    .warn { color: #a15c00; margin-top: 6px; }
+    .err { color: #b00020; }
+    details { margin-top: 6px; }
+    details ol { padding-left: 22px; margin: 4px 0; max-height: 220px; overflow: auto; }
+    details li { font-variant-numeric: tabular-nums; }
+    a { color: #2b6cb0; }
+    button.link { border: 0; background: none; color: #2b6cb0; padding: 0; cursor: pointer; font: inherit; }
+    #drop {
+      position: absolute; inset: 0; z-index: 2; display: none; place-items: center;
+      background: #2b6cb033; color: #123; font-size: 20px; pointer-events: none;
+    }
+    body.dragging #drop { display: grid; }
+    .pin {
+      width: 22px; height: 22px; border-radius: 50%; border: 3px solid #fff; color: #fff;
+      box-shadow: 0 1px 4px #0006; display: grid; place-items: center; font: 600 11px system-ui;
+      cursor: grab;
+    }
+  </style>
+</head>
+<body>
+<div id="panel">
+  <h1>rustroute viewer</h1>
+  <div class="row"><label for="graph">Graph</label><select id="graph"></select></div>
+  <div class="row"><label>Mode</label>
+    <div class="modes" id="modes">
+      <button data-mode="car">Car</button><button data-mode="bike">Bike</button><button data-mode="walk">Walk</button>
+    </div>
+  </div>
+  <div class="row"><label for="radius">Radius</label><input id="radius" type="number" min="1" value="100"> m</div>
+  <div class="row"><label></label><label style="flex:1"><input id="connected" type="checkbox" checked> connected snapping</label></div>
+  <div class="row"><label for="base">Base</label><select id="base"></select></div>
+  <p class="hint">Click to place <b>A</b>, then <b>B</b>. Drag the pins to reroute. Shift-click moves A.
+    Drop a route JSON from <code>rustroute route -o</code> onto the map to show it.
+    <button class="link" id="clear">Clear</button></p>
+  <div id="stats"></div>
+</div>
+<div id="map"></div>
+<div id="drop">Drop a route JSON</div>
+<script type="module">
+  import * as maplibregl from 'https://unpkg.com/maplibre-gl@6.19.0/dist/maplibre-gl.mjs';
+
+  const MODE_COLOR = { car: '#d6336c', bike: '#2f9e44', walk: '#1c7ed6' };
+  const CENTERS = { monaco: [7.4246, 43.7384, 14], romania: [26.1025, 44.4268, 12] };
+  const BASES = {
+    positron: 'https://tiles.openfreemap.org/styles/positron',
+    liberty: 'https://tiles.openfreemap.org/styles/liberty',
+  };
+  const params = new URLSearchParams(location.search);
+  // ?style=<url> adds a custom base style (it needs absolute source URLs).
+  if (params.get('style')) BASES.custom = params.get('style');
+
+  const $ = id => document.getElementById(id);
+  const state = { graph: null, mode: 'car', a: null, b: null, fitted: false, seq: 0, route: null };
+  const empty = { type: 'FeatureCollection', features: [] };
+
+  // ---- URL hash: graph/mode/a/b, so a route can be shared or reloaded.
+  function readHash() {
+    const h = new URLSearchParams(location.hash.slice(1));
+    const pt = s => s?.split(',').map(Number).filter(Number.isFinite);
+    const a = pt(h.get('a')), b = pt(h.get('b'));
+    return { graph: h.get('graph'), mode: h.get('mode'), a: a?.length === 2 ? a : null, b: b?.length === 2 ? b : null };
+  }
+  function writeHash() {
+    const h = new URLSearchParams();
+    if (state.graph) h.set('graph', state.graph);
+    h.set('mode', state.mode);
+    const f = p => p.map(v => v.toFixed(6)).join(',');
+    if (state.a) h.set('a', f(state.a));
+    if (state.b) h.set('b', f(state.b));
+    history.replaceState(null, '', '#' + h);
+  }
+
+  // ---- Map
+  for (const k of Object.keys(BASES)) $('base').add(new Option(k, k));
+  $('base').value = BASES.custom ? 'custom' : 'positron';
+  const map = new maplibregl.Map({ container: 'map', style: BASES[$('base').value], center: CENTERS.monaco, zoom: 14, hash: false });
+  map.addControl(new maplibregl.NavigationControl(), 'top-right');
+  map.addControl(new maplibregl.ScaleControl(), 'bottom-right');
+
+  function addOverlay() {
+    if (map.getSource('route')) return;
+    map.addSource('route', { type: 'geojson', data: empty });
+    map.addSource('snaps', { type: 'geojson', data: empty });
+    map.addLayer({ id: 'snap-lines', type: 'line', source: 'snaps', filter: ['==', ['geometry-type'], 'LineString'],
+      paint: { 'line-color': '#555', 'line-width': 1.5, 'line-dasharray': [2, 2] } });
+    map.addLayer({ id: 'route-casing', type: 'line', source: 'route', layout: { 'line-join': 'round', 'line-cap': 'round' },
+      paint: { 'line-color': '#fff', 'line-width': ['interpolate', ['linear'], ['zoom'], 10, 5, 18, 14] } });
+    map.addLayer({ id: 'route', type: 'line', source: 'route', layout: { 'line-join': 'round', 'line-cap': 'round' },
+      paint: { 'line-color': ['get', 'color'], 'line-width': ['interpolate', ['linear'], ['zoom'], 10, 3, 18, 9] } });
+    map.addLayer({ id: 'route-vertices', type: 'circle', source: 'route', minzoom: 17,
+      paint: { 'circle-radius': 2, 'circle-color': '#fff', 'circle-stroke-color': ['get', 'color'], 'circle-stroke-width': 1 } });
+    map.addLayer({ id: 'snap-points', type: 'circle', source: 'snaps', filter: ['==', ['geometry-type'], 'Point'],
+      paint: { 'circle-radius': 4, 'circle-color': '#fff', 'circle-stroke-color': '#333', 'circle-stroke-width': 2 } });
+    if (state.route) draw(state.route);
+  }
+  // A style change drops our layers; put them back.
+  map.on('style.load', addOverlay);
+  $('base').onchange = () => map.setStyle(BASES[$('base').value]);
+
+  // ---- Pins
+  function pin(label, color) {
+    const el = document.createElement('div');
+    el.className = 'pin'; el.textContent = label; el.style.background = color;
+    return new maplibregl.Marker({ element: el, draggable: true });
+  }
+  const pins = { a: pin('A', '#333'), b: pin('B', '#333') };
+  for (const k of ['a', 'b']) {
+    pins[k].on('dragend', () => { const { lng, lat } = pins[k].getLngLat(); state[k] = [lng, lat]; update(); });
+  }
+  function place(k, p) {
+    state[k] = p;
+    if (p) pins[k].setLngLat(p).addTo(map); else pins[k].remove();
+  }
+  map.on('click', e => {
+    const p = [e.lngLat.lng, e.lngLat.lat];
+    place(!state.a || e.originalEvent.shiftKey ? 'a' : 'b', p);
+    update();
+  });
+  $('clear').onclick = () => { place('a', null); place('b', null); state.route = null; draw(null); $('stats').innerHTML = ''; writeHash(); };
+
+  // ---- Controls
+  function setMode(m) {
+    state.mode = m;
+    for (const b of $('modes').children) b.classList.toggle('on', b.dataset.mode === m);
+    document.documentElement.style.setProperty('--mode', MODE_COLOR[m]);
+  }
+  $('modes').onclick = e => { if (e.target.dataset.mode) { setMode(e.target.dataset.mode); update(); } };
+  $('connected').onchange = $('radius').onchange = () => update();
+  $('graph').onchange = () => {
+    state.graph = $('graph').value; state.fitted = false;
+    if (!state.a) flyToGraph();
+    update();
+  };
+  function flyToGraph() {
+    const key = Object.keys(CENTERS).find(k => state.graph?.includes(k));
+    if (key) { const [lng, lat, zoom] = CENTERS[key]; map.jumpTo({ center: [lng, lat], zoom }); }
+  }
+
+  // ---- Routing
+  async function update() {
+    writeHash();
+    if (!state.a || !state.b || !state.graph) return;
+    const seq = ++state.seq;
+    const q = new URLSearchParams({
+      graph: state.graph, mode: state.mode, from: state.a.join(','), to: state.b.join(','),
+      connected: $('connected').checked ? '1' : '0', radius_m: String(Math.max(1, Math.round($('radius').value || 100))),
+    });
+    $('stats').innerHTML = '<span class="muted">Routing…</span>';
+    try {
+      const res = await fetch('/api/route?' + q);
+      const body = await res.json();
+      if (seq !== state.seq) return; // a newer request superseded this one
+      if (!res.ok) throw new Error(body.error ?? res.statusText);
+      show(body);
+    } catch (err) {
+      if (seq !== state.seq) return;
+      state.route = null; draw(null);
+      $('stats').innerHTML = `<div class="err">${escape(err.message)}</div>`;
+    }
+  }
+
+  function draw(r) {
+    if (!map.getSource('route')) return;
+    if (!r) { map.getSource('route').setData(empty); map.getSource('snaps').setData(empty); return; }
+    map.getSource('route').setData({ type: 'Feature', geometry: r.geometry, properties: { color: MODE_COLOR[r.mode] ?? '#333' } });
+    const inputs = [state.a, state.b];
+    const feats = r.snaps.flatMap((s, i) => [
+      { type: 'Feature', geometry: { type: 'Point', coordinates: s.location }, properties: {} },
+      ...(inputs[i] ? [{ type: 'Feature', geometry: { type: 'LineString', coordinates: [inputs[i], s.location] }, properties: {} }] : []),
+    ]);
+    map.getSource('snaps').setData({ type: 'FeatureCollection', features: feats });
+  }
+
+  function show(r) {
+    state.route = r;
+    draw(r);
+    if (!state.fitted) {
+      const c = r.geometry.coordinates;
+      const b = c.reduce((b, p) => b.extend(p), new maplibregl.LngLatBounds(c[0], c[0]));
+      map.fitBounds(b, { padding: { top: 60, bottom: 60, left: 320, right: 60 }, maxZoom: 17, duration: 500 });
+      state.fitted = true;
+    }
+    const km = (r.distance_mm / 1e6).toFixed(2);
+    const s = Math.round(r.duration_ms / 1000);
+    const dur = s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.floor(s % 3600 / 60)} min` : `${Math.floor(s / 60)} min ${s % 60} s`;
+    const kmh = r.duration_ms ? (r.distance_mm / r.duration_ms * 3.6).toFixed(1) : '–';
+    const d = r.diagnostics ?? {};
+    const issues = Object.entries(d).filter(([, v]) => v).map(([k, v]) => `${k.replaceAll('_', ' ')}: ${v}`);
+    // Consecutive steps on the same way collapse into one entry.
+    const ways = [];
+    for (const t of r.trace) {
+      const last = ways.at(-1);
+      if (last?.way === t.span.way) { last.mm += Math.abs(t.end_mm - t.start_mm); last.ms += t.duration_ms; }
+      else ways.push({ way: t.span.way, mm: Math.abs(t.end_mm - t.start_mm), ms: t.duration_ms });
+    }
+    $('stats').innerHTML = `
+      <div class="big">${km} km · ${dur}</div>
+      <div class="muted">${r.mode}, avg ${kmh} km/h · ${r.settled.toLocaleString()} states settled</div>
+      <div class="muted">snaps: A ${r.snaps[0].distance_m.toFixed(1)} m, B ${r.snaps[1].distance_m.toFixed(1)} m off-network</div>
+      ${issues.length ? `<div class="warn">Graph diagnostics: ${issues.map(escape).join(', ')}</div>` : ''}
+      <details><summary>${ways.length} ways, ${r.trace.length} arcs</summary><ol>
+        ${ways.map(w => `<li><a href="https://www.openstreetmap.org/way/${w.way}" target="_blank" rel="noopener">${w.way}</a>
+          <span class="muted">${(w.mm / 1000).toFixed(0)} m, ${(w.ms / 1000).toFixed(0)} s</span></li>`).join('')}
+      </ol></details>`;
+  }
+
+  const escape = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+
+  // ---- Drop a saved route JSON
+  addEventListener('dragover', e => { e.preventDefault(); document.body.classList.add('dragging'); });
+  addEventListener('dragleave', e => { if (!e.relatedTarget) document.body.classList.remove('dragging'); });
+  addEventListener('drop', async e => {
+    e.preventDefault(); document.body.classList.remove('dragging');
+    const file = e.dataTransfer.files[0];
+    if (!file) return;
+    try {
+      const r = JSON.parse(await file.text());
+      if (r.geometry?.type !== 'LineString' || !r.snaps) throw new Error('not a rustroute route JSON');
+      state.seq++; // ignore any in-flight request
+      place('a', r.snaps[0].location); place('b', r.snaps[1].location);
+      if (MODE_COLOR[r.mode]) setMode(r.mode);
+      state.fitted = false;
+      show(r);
+      writeHash();
+    } catch (err) {
+      $('stats').innerHTML = `<div class="err">${escape(file.name)}: ${escape(err.message)}</div>`;
+    }
+  });
+
+  // ---- Start
+  const init = readHash();
+  setMode(MODE_COLOR[init.mode] ? init.mode : 'car');
+  try {
+    const { graphs } = await (await fetch('/api/graphs')).json();
+    for (const g of graphs) $('graph').add(new Option(g, g));
+    if (!graphs.length) $('stats').innerHTML = '<div class="err">No graphs in data/out/. Run <code>rustroute build</code> first.</div>';
+    state.graph = graphs.includes(init.graph) ? init.graph : graphs[0] ?? null;
+    $('graph').value = state.graph ?? '';
+  } catch {
+    $('stats').innerHTML = '<div class="err">No API: start the viewer with <code>mise run viewer</code>. Dropping a route JSON still works.</div>';
+  }
+  if (init.a) place('a', init.a);
+  if (init.b) place('b', init.b);
+  if (!init.a) flyToGraph();
+  if (map.loaded()) update(); else map.once('load', () => update());
+</script>
+</body>
+</html>

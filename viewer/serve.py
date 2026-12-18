@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Development server for the route viewer.
+
+Serves viewer/ and answers route requests by running the release `rustroute` binary against a
+graph in data/out/. Every request reopens the graph, so expect about a second per Romania route.
+
+    python3 viewer/serve.py [--port 8090] [--bin target/release/rustroute] [--graphs data/out]
+"""
+
+import argparse
+import json
+import re
+import subprocess
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+ROOT = Path(__file__).resolve().parent.parent
+COORD = re.compile(r"^-?\d+(\.\d+)?,-?\d+(\.\d+)?$")
+MODES = {"car", "bike", "walk"}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--port", type=int, default=8090)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--bin", type=Path, default=ROOT / "target/release/rustroute")
+    parser.add_argument("--graphs", type=Path, default=ROOT / "data/out")
+    args = parser.parse_args()
+    if not args.bin.is_file():
+        raise SystemExit(f"missing {args.bin}: run `cargo build --release` first")
+
+    class Handler(SimpleHTTPRequestHandler):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, directory=str(ROOT / "viewer"), **kw)
+
+        def do_GET(self):
+            url = urlparse(self.path)
+            if url.path == "/api/graphs":
+                graphs = sorted(p.stem for p in args.graphs.glob("*.rr"))
+                return self.reply(200, {"graphs": graphs})
+            if url.path == "/api/route":
+                return self.route(parse_qs(url.query))
+            return super().do_GET()
+
+        def route(self, q):
+            one = lambda k, d=None: q.get(k, [d])[0]
+            graph, mode = one("graph"), one("mode", "car")
+            src, dst = one("from", ""), one("to", "")
+            names = {p.stem: p for p in args.graphs.glob("*.rr")}
+            if graph not in names:
+                return self.reply(400, {"error": f"unknown graph {graph!r}"})
+            if mode not in MODES or not COORD.match(src) or not COORD.match(dst):
+                return self.reply(400, {"error": "bad mode or coordinates"})
+            cmd = [str(args.bin), "route", str(names[graph]), "--mode", mode,
+                   "--from", src, "--to", dst]
+            radius = one("radius_m")
+            if radius:
+                if not radius.isdigit():
+                    return self.reply(400, {"error": "bad radius"})
+                cmd += ["--radius-m", radius]
+            if one("connected") == "1":
+                cmd.append("--connected")
+            run = subprocess.run(cmd, capture_output=True, text=True,
+                                 env={"RUST_LOG": "warn", "PATH": "/usr/bin:/bin"})
+            if run.returncode != 0:
+                lines = [l for l in run.stderr.strip().splitlines() if l.startswith("Error")]
+                msg = lines[-1] if lines else run.stderr.strip()[-500:]
+                return self.reply(422, {"error": msg.removeprefix("Error: ")})
+            body = run.stdout.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def reply(self, status, obj):
+            body = json.dumps(obj).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    print(f"route viewer on http://{args.host}:{args.port}/")
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
