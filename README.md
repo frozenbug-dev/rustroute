@@ -1,8 +1,8 @@
 # rustroute
 
-A Rust library and CLI for static routing on OpenStreetMap extracts. Build one graph and query it by car, bicycle or on foot. The returned GeoJSON line can be drawn over tiles made by [rustile](https://github.com/frozenbug-dev/rustile).
+A Rust library and CLI for routing on OpenStreetMap extracts. Build one graph and query it by car, bicycle or on foot. The returned GeoJSON line can be drawn over tiles made by [rustile](https://github.com/frozenbug-dev/rustile).
 
-**Prototype.** The current router uses fixed speeds and a subset of OSM rules. Check the graph diagnostics before using a route. Unresolved restrictions can leave prohibited turns available. This version does not provide live conditions, lane guidance, turn instructions or transfers between modes.
+**Prototype.** The router evaluates a fixed snapshot of user costs and a subset of OSM rules. Check the graph diagnostics before using a route. Unresolved restrictions can leave prohibited turns available. This version does not provide live conditions, lane guidance, turn instructions or transfers between modes.
 
 ## Try Monaco
 
@@ -20,7 +20,7 @@ target/release/rustroute route data/out/monaco.rr \
 
 Coordinates are **longitude,latitude** in WGS84 degrees. Use `--mode car` (default), `bike` or `walk`. Without `-o`, a route is written as JSON to stdout. Log messages go to stderr and follow `RUST_LOG`.
 
-You can pass the same trip as `--request trip.json` in place of the route flags. The JSON reader requires schema 1, exactly two locations and a mode. The radius and connected option are optional. Unsupported fields are rejected.
+You can pass the same trip as `--request trip.json` in place of the route flags. The JSON reader requires schema 1, exactly two locations and a mode. Optional fields control snapping, preferences, trip context and explanations. Unsupported fields are rejected.
 
 ```json
 {
@@ -31,6 +31,17 @@ You can pass the same trip as `--request trip.json` in place of the route flags.
   "connected": true
 }
 ```
+
+### Customize a trip
+
+[The Monaco bike request](examples/monaco-bike.json) penalizes primary and secondary roads, slows travel on rough surfaces, adds four seconds per left turn and forbids steps. Run it on a newly built graph.
+
+```sh
+target/release/rustroute route data/out/monaco.rr \
+  --request examples/monaco-bike.json -o data/out/monaco-policies.json
+```
+
+Open the output in the viewer or inspect `trace[].explanation` to see which rules applied. The router minimizes `weight`. Use `duration_ms` for the estimated travel time. See [routing policies](docs/policies.md) for rule syntax, zones, conditional access, limits and examples. The schema 1 [request](schemas/route-request-v1.json) and [error](schemas/route-error-v1.json) contracts are available as JSON Schema.
 
 ### See it on a map
 
@@ -49,10 +60,12 @@ The result includes the following fields.
 | Field | Meaning |
 |---|---|
 | `geometry` | GeoJSON LineString between the snapped locations, including intermediate shape points |
-| `distance_mm`, `duration_ms`, `weight` | On-network length and estimated time. The static objective is duration in milliseconds. Off-network snap distances are excluded. |
+| `distance_mm`, `duration_ms`, `weight` | On-network length, elapsed time and objective. Weight defaults to duration. Snap distances are excluded. |
 | `snaps` | Projected coordinates, distance from input in metres, segment ID and station in millimetres |
-| `trace` | Directed arcs in order, OSM way and inclusive source reference indices, start and end stations in way order and each traversal's duration |
+| `trace` | Directed arcs in order, OSM way and inclusive source reference indices, start and end stations in way order and each traversal’s duration, weight and optional explanation |
 | `source_sha256`, `diagnostics` | Input PBF fingerprint and graph-wide import diagnostics. Internal IDs are scoped to one graph. |
+| `context`, `time_model`, `profile_sha256`, `graph_format` | Effective trip context, snapshot model, normalized profile digest and RR version |
+| `coverage` | Unresolved road classes, nodes and turn sequences for this mode and context, with example source IDs |
 | `settled` | Number of search states settled before the goal |
 
 ### Inspect and build
@@ -62,19 +75,19 @@ target/release/rustroute inspect data/in/monaco.osm.pbf --survey
 target/release/rustroute inspect data/out/monaco.rr --way 4227277
 ```
 
-Plain PBF inspection logs element counts. The survey counts tag presence, including negative values. Graph inspection returns graph counts, with optional per-way geometry and directional speeds in km/h. Each speed array holds car, bike and walk, in that order. The first array follows OSM way direction, the second is reversed. Zero indicates unavailable travel.
+Plain PBF inspection logs element counts. The survey counts tag presence, including negative values. Graph inspection returns graph counts, with optional per-way geometry, retained facts and directional speed rows in km/h. RR v2 rows describe potential adjacency for the importer. Conditional or purpose-dependent values are placeholders until evaluated. Use the route explanation for effective speeds. Each speed array holds car, bike and walk, in that order. The first array follows OSM way direction, the second is reversed. Zero indicates unavailable travel.
 
 The importer sorts node occurrences and resolved way references, spilling to private files under the output directory or `--tmp-dir`. Use `--sort-mib` (default 256) to budget the sort buffers. The final graph, PBF block, merge buffers and restrictions need additional memory. Allow disk space for temporary runs. Complete graphs replace the destination by rename.
 
-The versioned graph uses a checked, buffered reader. Opening it verifies the checksum and rebuilds adjacency and turn tables. The spatial index is built on first use. Both graph and query state live in memory. Regional extracts are the current target. The format is experimental and may require rebuilding from the PBF after upgrades.
+RR v2 stores a dictionary of shared road attributes, contextual nodes and turn conditions. RR v1 graphs still support their original static routes. Rebuild them from the PBF to use profiles or trip context. The versioned graph uses a checked, buffered reader. Opening it verifies the checksum and rebuilds adjacency and turn tables. The spatial index is built on first use. Both graph and query state live in memory. Regional extracts are the current target. The format is experimental and may require rebuilding from the PBF after upgrades.
 
 ### Routing coverage
 
-- Static speed estimates depend on road class, mode and numeric car speed limits, including directional limits and mph. There is no traffic, elevation, signal or turn delay model.
-- Access checks cover common mode, direction, one-way, roundabout, contraflow and barrier tags. Access requiring private permission, delivery or destination context is conservatively excluded. Dismounting and walking a bike are outside this model. Regional laws and vehicle dimensions are not modeled.
+- Base speed estimates depend on road class, mode and numeric car speed limits, including directional limits and mph. A profile can add delays. There is no automatic traffic, elevation or signal model.
+- Access checks cover common mode, direction, one-way, roundabout, contraflow and barrier tags. Private access stays closed. Delivery access requires a delivery purpose. Destination-only streets can serve the start and end of a route. Dismounting and walking a bike are outside this model. Regional laws and vehicle dimensions are not modeled.
 - Routing follows mapped lines and shared OSM nodes. It retains partial edges, disconnected networks, repeated refs and original way geometry. It does not infer a junction from a geometric crossing or route across open areas.
 - Turn-aware Dijkstra tracks the arrival arc and active restriction prefixes. It handles supported `no_*` and `only_*` relations with a via node or ordered via ways, including mode exceptions. Generic vehicle restrictions do not apply to walking. The importer does not infer legal turns from lane markings.
-- `missing_refs` counts omitted node references. The importer never draws a line across a missing reference. `conditional_objects` counts encountered conditional tags by object on nodes, highway ways and restriction relations. Affected access, one-way and car speed conditions can exclude travel. Conditional turn clauses are not evaluated. Applicable unconditional rules still apply.
+- `missing_refs` counts omitted node references. The importer never draws a line across a missing reference. `conditional_objects` counts encountered conditional tags by object on nodes, highway ways and restriction relations. The router supports wet and basic weekday and time conditions. It excludes unresolved access, direction and speed movements, and keeps unresolved supported turn bans or obligations active. See [conditional coverage](docs/policies.md#trip-context).
 - `unresolved_restrictions` and `unsupported_restrictions` count incomplete or unrecognized relations. Only resolved sequences are enforced. Use `build --strict` to fail on any nonzero diagnostic. `validate` checks file integrity and structural consistency. It cannot certify completeness of the source data.
 
 ## Development

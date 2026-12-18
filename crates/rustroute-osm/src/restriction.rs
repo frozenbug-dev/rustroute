@@ -1,7 +1,9 @@
 //! Resolve relation members against the final, directed source spans.
-use crate::access::{MODES, Tags, modes};
 use osmpbf::{RelMemberType, Relation};
-use rustroute_core::{ArcId, Diagnostics, Graph, Mode, Restriction, SegmentId, VertexId};
+use rustroute_core::access::{MODES, Tags, modes};
+use rustroute_core::{
+    ArcId, Diagnostics, Graph, Mode, Restriction, SegmentId, TurnCondition, VertexId,
+};
 
 #[derive(Debug)]
 pub(super) struct Raw {
@@ -13,23 +15,52 @@ pub(super) struct Raw {
     only: bool,
     u_turn: bool,
     modes: u8,
+    condition: Option<Box<TurnCondition>>,
 }
 
-fn restriction_value(tags: Tags<'_>, mode: Mode, applicable: u8) -> Option<&str> {
-    let specific = match mode {
-        Mode::Car => tags
-            .get("restriction:motorcar")
-            .or_else(|| tags.get("restriction:motor_vehicle")),
-        Mode::Bike => tags.get("restriction:bicycle"),
-        Mode::Walk => tags.get("restriction:foot"),
+fn restriction_value(tags: Tags<'_>, mode: Mode, applicable: u8) -> (Option<&str>, Option<&str>) {
+    let keys: &[&str] = match mode {
+        Mode::Car => &[
+            "restriction:motorcar",
+            "restriction:motor_vehicle",
+            "restriction:vehicle",
+        ],
+        Mode::Bike => &["restriction:bicycle", "restriction:vehicle"],
+        Mode::Walk => &["restriction:foot"],
     };
-    let vehicle = tags
-        .get("restriction:vehicle")
-        .filter(|_| mode != Mode::Walk);
-    let generic = tags
-        .get("restriction")
-        .filter(|_| applicable & mode.bit() != 0);
-    specific.or(vehicle).or(generic)
+    let mut conditional = None;
+    for &k in keys
+        .iter()
+        .chain((applicable & mode.bit() != 0).then_some(&"restriction"))
+    {
+        conditional = conditional.or_else(|| {
+            tags.0
+                .iter()
+                .find(|t| t.0.strip_suffix(":conditional") == Some(k))
+                .map(|t| t.1)
+        });
+        if let Some(value) = tags.get(k) {
+            return (Some(value), conditional);
+        }
+    }
+    (None, conditional)
+}
+
+// Support switching a single restriction on and off, including conditional-only relations.
+fn turn_kind<'a>(base: Option<&'a str>, clauses: Option<&'a str>) -> Option<&'a str> {
+    let mut kind = base.filter(|v| *v != "none");
+    if let Some(text) = clauses {
+        for clause in text.split(';') {
+            let value = clause.split_once('@')?.0.trim();
+            if value != "none" {
+                if kind.is_some_and(|k| k != value) {
+                    return None;
+                }
+                kind = Some(value);
+            }
+        }
+    }
+    kind.or(base)
 }
 
 pub(super) fn collect(r: &Relation<'_>, tags: Tags<'_>, out: &mut Vec<Raw>, d: &mut Diagnostics) {
@@ -72,32 +103,34 @@ pub(super) fn collect(r: &Relation<'_>, tags: Tags<'_>, out: &mut Vec<Raw>, d: &
         .strip_prefix("restriction:")
         .map_or(Mode::Car.bit() | Mode::Bike.bit(), modes);
     let mut recognized = false;
-    let mut unsupported = tags.conditional();
+    let mut unsupported = false;
     let first = out.len();
     for mode in MODES {
         if mode.bit() & except != 0 {
             continue;
         }
-        let Some(value) = restriction_value(tags, mode, applicable) else {
-            continue;
+        let (base, clauses) = restriction_value(tags, mode, applicable);
+        let value = if let Some(value) = turn_kind(base, clauses) {
+            value
+        } else {
+            unsupported |= clauses.is_some();
+            let Some(value) = base else { continue };
+            value
         };
+        let condition = clauses
+            .filter(|_| turn_kind(base, clauses).is_some())
+            .map(|raw| {
+                Box::new(TurnCondition {
+                    clauses: raw.to_owned(),
+                    default_active: base == Some(value),
+                    timezone: tags.get("timezone").map(str::to_owned),
+                })
+            });
         if value == "none" {
             recognized = true;
             continue;
         }
-        if !matches!(
-            value,
-            "no_left_turn"
-                | "no_right_turn"
-                | "no_straight_on"
-                | "no_u_turn"
-                | "no_entry"
-                | "no_exit"
-                | "only_left_turn"
-                | "only_right_turn"
-                | "only_straight_on"
-                | "only_u_turn"
-        ) {
+        if !supported(value) {
             unsupported = true;
             continue;
         }
@@ -106,7 +139,7 @@ pub(super) fn collect(r: &Relation<'_>, tags: Tags<'_>, out: &mut Vec<Raw>, d: &
         let u_turn = value.ends_with("u_turn");
         if let Some(rule) = out[first..]
             .iter_mut()
-            .find(|r| r.only == only && r.u_turn == u_turn)
+            .find(|r| r.only == only && r.u_turn == u_turn && r.condition == condition)
         {
             rule.modes |= mode.bit();
             continue;
@@ -120,6 +153,7 @@ pub(super) fn collect(r: &Relation<'_>, tags: Tags<'_>, out: &mut Vec<Raw>, d: &
             only,
             u_turn,
             modes: mode.bit(),
+            condition,
         });
     }
     if !recognized || unsupported {
@@ -151,6 +185,7 @@ impl Raw {
     fn emit(&self, arcs: Vec<ArcId>) -> Restriction {
         Restriction {
             relation: self.id,
+            condition: self.condition.clone(),
             arcs,
             modes: self.modes,
             only: self.only,
@@ -258,4 +293,20 @@ pub(super) fn resolve(graph: &mut Graph, raw: &[Raw]) -> anyhow::Result<()> {
     }
     graph.set_diagnostics(d);
     graph.set_restrictions(out)
+}
+
+fn supported(value: &str) -> bool {
+    matches!(
+        value,
+        "no_left_turn"
+            | "no_right_turn"
+            | "no_straight_on"
+            | "no_u_turn"
+            | "no_entry"
+            | "no_exit"
+            | "only_left_turn"
+            | "only_right_turn"
+            | "only_straight_on"
+            | "only_u_turn"
+    )
 }

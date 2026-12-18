@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "mode": "bike",
+  "locations": [[7.4212, 43.7379], [7.4281, 43.7412]],
+  "connected": true,
+  "explain": true,
+  "context": {
+    "instant": "2026-06-08T06:30:00Z",
+    "timezone": "Europe/Monaco",
+    "wet": false
+  },
+  "profile": {
+    "schema": 1,
+    "base": "bike",
+    "rules": [
+      {"id": "prefer-quieter-roads", "when": {"field": "highway", "in": ["primary", "secondary"]}, "weight_factor": 1.8},
+      {"id": "rough-surface", "when": {"field": "surface", "in": ["gravel", "unpaved"]}, "speed_factor": 0.7},
+      {"id": "left-turn-wait", "when": {"field": "turn", "eq": "left"}, "delay_ms": 4000},
+      {"id": "avoid-steps", "when": {"field": "highway", "eq": "steps"}, "forbid": true}
+    ]
+  }
+}

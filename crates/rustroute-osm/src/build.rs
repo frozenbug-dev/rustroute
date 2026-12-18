@@ -1,14 +1,16 @@
 //! Join nodes to way occurrences, then restore way order. Both sorts can spill.
 use super::{
-    access::Tags,
     restriction::{self, Raw},
     spill::{Sort, SpillStats},
 };
 use anyhow::{Context, Result, ensure};
 use osmpbf::{BlobDecode, BlobReader, Element, Way};
-use rustroute_core::{ALL, Coord, Graph, GraphBuilder, Span, Speeds, VertexId};
+use rustroute_core::{
+    ALL, Coord, Graph, GraphBuilder, Span, VertexId,
+    access::{Facts, Tags},
+};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
@@ -23,7 +25,7 @@ pub struct BuildOptions<'a> {
 }
 
 // Node row [id, NODE, packed coordinates, pass mask]. Reference rows sort
-// immediately after it as [node, way, index, speeds + forced split flag].
+// immediately after it as [node, way, index, class ID + forced split flag].
 const NODE: i64 = i64::MIN;
 const SPLIT: i64 = 1 << 48;
 const SHAPE: i64 = -1;
@@ -41,6 +43,7 @@ fn unpack(value: i64) -> Coord {
 struct Import<'a> {
     nodes: Sort<'a, 4>,
     builder: GraphBuilder,
+    classes: HashMap<Facts, u32>,
     restrictions: Vec<Raw>,
     stats: SpillStats,
 }
@@ -52,6 +55,9 @@ impl Import<'_> {
         } else {
             if tags.conditional() {
                 self.builder.diagnostics.conditional_objects += 1;
+            }
+            if tags.contextual() {
+                self.builder.contextual_node(id, tags.facts());
             }
             tags.pass()
         };
@@ -66,13 +72,23 @@ impl Import<'_> {
         if tags.conditional() {
             self.builder.diagnostics.conditional_objects += 1;
         }
-        let Some(speeds) = tags.speeds() else {
-            return Ok(());
+        let facts = tags.facts();
+        let class = if let Some(&class) = self.classes.get(&facts) {
+            class
+        } else {
+            let class = if tags.potential().is_some() {
+                self.builder.add_class(facts.clone())?
+            } else {
+                0
+            };
+            self.classes.insert(facts, class);
+            class
         };
+        if class == 0 {
+            return Ok(());
+        }
         ensure!(w.id() != NODE, "unsupported way ID");
-        let mut bytes = [0u8; 8];
-        bytes[..6].copy_from_slice(speeds.as_flattened());
-        let attrs = i64::from_le_bytes(bytes);
+        let attrs = i64::from(class);
         let refs = w.refs().collect::<Vec<_>>();
         let count = refs.len();
         if count < 2 {
@@ -208,7 +224,7 @@ fn fragment(
     builder: &mut GraphBuilder,
     way: i64,
     points: &[Point],
-    speeds: Speeds,
+    class: u32,
     shape: &mut Vec<Coord>,
 ) -> Result<()> {
     if points.len() < 2 {
@@ -234,7 +250,7 @@ fn fragment(
             first: first.index,
             last: p.index,
         };
-        builder.segment(from, to, span, shape, speeds)?;
+        builder.classified_segment(from, to, span, shape, class)?;
         first = p;
         from = to;
         shape.clear();
@@ -246,21 +262,19 @@ fn segments(ways: Sort<'_, 6>, builder: &mut GraphBuilder, stats: &mut SpillStat
     let mut points = Vec::<Point>::new();
     let mut shape = Vec::new();
     let mut way = NODE;
-    let mut speeds = [[0; 3]; 2];
+    let mut class = 0;
     for row in ways.finish(stats)? {
         let [id, idx, node, coord, vertex, attrs] = row?;
         let index = u32::try_from(idx)?;
         if let Some(last) = points.last() {
             ensure!(id != way || last.index < index, "duplicate way {way}");
             if way != id || index - last.index != 1 {
-                fragment(builder, way, &points, speeds, &mut shape)?;
+                fragment(builder, way, &points, class, &mut shape)?;
                 points.clear();
             }
         }
         way = id;
-        speeds
-            .as_flattened_mut()
-            .copy_from_slice(&attrs.to_le_bytes()[..6]);
+        class = u32::try_from(attrs)?;
         points.push(Point {
             index,
             node,
@@ -268,7 +282,7 @@ fn segments(ways: Sort<'_, 6>, builder: &mut GraphBuilder, stats: &mut SpillStat
             vertex: (vertex != SHAPE).then_some(VertexId(vertex as u32)),
         });
     }
-    fragment(builder, way, &points, speeds, &mut shape)
+    fragment(builder, way, &points, class, &mut shape)
 }
 
 pub fn build(path: &Path, options: &BuildOptions<'_>) -> Result<Graph> {
@@ -284,13 +298,16 @@ pub fn build(path: &Path, options: &BuildOptions<'_>) -> Result<Graph> {
     let mut import = Import {
         nodes: Sort::new(dir.path(), sort),
         builder: GraphBuilder::default(),
+        classes: HashMap::new(),
         restrictions: vec![],
         stats: SpillStats::default(),
     };
     import.read(path)?;
+    drop(import.classes);
     let Import {
         nodes,
         mut builder,
+        classes: _,
         restrictions,
         mut stats,
     } = import;

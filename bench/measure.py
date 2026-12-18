@@ -80,6 +80,8 @@ def run(args, work):
                 f"bad {mode} timing")
         require(sum(abs(t["end_mm"] - t["start_mm"]) for t in trace) == trip["distance_mm"],
                 f"bad {mode} distance")
+        require(sum(t["weight"] for t in trace) == trip["weight"] == trip["duration_ms"],
+                f"bad default {mode} weight")
         coords = trip["geometry"]["coordinates"]
         require([coords[0], coords[-1]] == [s["location"] for s in trip["snaps"]],
                 f"bad {mode} endpoints")

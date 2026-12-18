@@ -1,5 +1,4 @@
 //! OSM PBF reading for rustroute.
-mod access;
 mod build;
 mod restriction;
 mod spill;

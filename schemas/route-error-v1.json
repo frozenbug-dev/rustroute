@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "rustroute route error v1",
+  "type": "object",
+  "required": ["schema", "error"],
+  "properties": {
+    "schema": {"const": 1},
+    "error": {
+      "type": "object",
+      "required": ["code", "message"],
+      "properties": {
+        "code": {
+          "enum": [
+            "invalid_request", "graph_error", "rebuild_required", "incomplete_coverage",
+            "no_origin_snap", "no_destination_snap", "no_path", "search_error", "output_error"
+          ]
+        },
+        "message": {"type": "string"}
+      }
+    }
+  }
+}

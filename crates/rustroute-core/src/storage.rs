@@ -1,4 +1,4 @@
-//! RR v1. Little endian, with a CRC of everything before the trailer.
+//! RR v2, with a legacy v1 reader. Little endian, with a CRC of everything before the trailer.
 //! Derived tables (CSR, spatial index, turn automaton) are rebuilt on open.
 use super::{
     ArcId, Coord, Diagnostics, Graph, GraphBuilder, Restriction, SegmentId, Span, VertexId,
@@ -10,7 +10,26 @@ use std::path::Path;
 use tempfile::NamedTempFile;
 
 const MAGIC: &[u8; 8] = b"RUSTROUT";
-const VERSION: u32 = 1;
+pub(super) const VERSION: u32 = 2;
+const MAX_RECORD: u32 = 1 << 20;
+
+// Only interned tag sets and sparse conditional records use length-prefixed JSON.
+fn write_record(w: &mut impl Write, value: &impl serde::Serialize) -> Result<()> {
+    let buf = serde_json::to_vec(value)?;
+    let len = u32::try_from(buf.len())?;
+    ensure!(len <= MAX_RECORD, "oversized graph record");
+    w.write_all(&len.to_le_bytes())?;
+    w.write_all(&buf)?;
+    Ok(())
+}
+
+fn record<T: serde::de::DeserializeOwned>(r: &mut impl Read) -> Result<T> {
+    let len = number(r)?;
+    ensure!(len <= MAX_RECORD, "oversized graph record");
+    let mut buf = vec![0; len as usize];
+    r.read_exact(&mut buf)?;
+    Ok(serde_json::from_slice(&buf)?)
+}
 
 struct Checked<T> {
     stream: T,
@@ -62,7 +81,7 @@ impl Graph {
         };
         let mut w = BufWriter::new(&mut stream);
         w.write_all(MAGIC)?;
-        w.write_all(&VERSION.to_le_bytes())?;
+        w.write_all(&self.format_version().to_le_bytes())?;
         w.write_all(&self.data.source_sha256)?;
         let d = self.diagnostics();
         for n in [
@@ -80,6 +99,17 @@ impl Graph {
         ] {
             w.write_all(&u32::try_from(n)?.to_le_bytes())?;
         }
+        if !self.data.legacy {
+            w.write_all(&u32::try_from(self.data.classes.len())?.to_le_bytes())?;
+            for (facts, _) in &self.data.classes {
+                write_record(&mut w, facts)?;
+            }
+            w.write_all(&u32::try_from(self.data.nodes.len())?.to_le_bytes())?;
+            for (id, facts) in &self.data.nodes {
+                w.write_all(&id.to_le_bytes())?;
+                write_record(&mut w, facts)?;
+            }
+        }
         for v in self.vertices() {
             w.write_all(&v.node.to_le_bytes())?;
             write_coord(&mut w, v.coord)?;
@@ -90,7 +120,12 @@ impl Graph {
             for n in [s.span.first, s.span.last, s.from.0, s.to.0] {
                 w.write_all(&n.to_le_bytes())?;
             }
-            w.write_all(s.speeds.as_flattened())?;
+            if !self.data.legacy {
+                w.write_all(&s.class.to_le_bytes())?;
+            }
+            if s.class == 0 {
+                w.write_all(s.speeds.as_flattened())?;
+            }
             let shape = self.shape(SegmentId(i as u32));
             for &p in &shape[1..shape.len() - 1] {
                 write_coord(&mut w, p)?;
@@ -99,6 +134,12 @@ impl Graph {
         for rule in &self.rules {
             w.write_all(&rule.relation.to_le_bytes())?;
             w.write_all(&[rule.modes, u8::from(rule.only)])?;
+            if !self.data.legacy {
+                w.write_all(&[u8::from(rule.condition.is_some())])?;
+                if let Some(condition) = &rule.condition {
+                    write_record(&mut w, condition)?;
+                }
+            }
             w.write_all(&u32::try_from(rule.arcs.len())?.to_le_bytes())?;
             for arc in &rule.arcs {
                 w.write_all(&arc.0.to_le_bytes())?;
@@ -134,8 +175,12 @@ impl Graph {
         let mut r = BufReader::new(&mut stream);
         ensure!(&bytes::<8>(&mut r)? == MAGIC, "expected rustroute graph");
         let version = number(&mut r)?;
-        ensure!(version == VERSION, "unsupported graph version {version}");
+        ensure!(
+            matches!(version, 1 | VERSION),
+            "unsupported graph version {version}"
+        );
         let mut b = GraphBuilder {
+            legacy: version == 1,
             source_sha256: bytes(&mut r)?,
             diagnostics: Diagnostics {
                 missing_refs: u64::from_le_bytes(bytes(&mut r)?),
@@ -149,10 +194,18 @@ impl Graph {
         let segments = number(&mut r)?;
         let rules = number(&mut r)?;
         ensure!(
-            88 + 17 * u64::from(vertices) + 30 * u64::from(segments) + 22 * u64::from(rules)
+            88 + 17 * u64::from(vertices) + 28 * u64::from(segments) + 22 * u64::from(rules)
                 <= size,
             "impossible graph counts"
         );
+        if !b.legacy {
+            for _ in 0..number(&mut r)? {
+                b.add_class(record(&mut r)?)?;
+            }
+            for _ in 0..number(&mut r)? {
+                b.contextual_node(i64::from_le_bytes(bytes(&mut r)?), record(&mut r)?);
+            }
+        }
         b.vertices.try_reserve_exact(vertices as usize)?;
         b.segments.try_reserve_exact(segments as usize)?;
         for _ in 0..vertices {
@@ -172,29 +225,23 @@ impl Graph {
             ensure!(span.last > span.first, "invalid source span");
             let from = VertexId(number(&mut r)?);
             let to = VertexId(number(&mut r)?);
-            let speeds = [bytes(&mut r)?, bytes(&mut r)?];
+            let class = if b.legacy { 0 } else { number(&mut r)? };
+            let speeds = if class == 0 {
+                Some([bytes(&mut r)?, bytes(&mut r)?])
+            } else {
+                None
+            };
             interior.clear();
             for _ in 1..span.last - span.first {
                 interior.push(coord(&mut r)?);
             }
-            b.segment(from, to, span, &interior, speeds)?;
-        }
-        let mut restrictions = Vec::new();
-        for _ in 0..rules {
-            let relation = i64::from_le_bytes(bytes(&mut r)?);
-            let [modes, only] = bytes(&mut r)?;
-            ensure!(only <= 1, "invalid restriction type");
-            let mut arcs = Vec::new();
-            for _ in 0..number(&mut r)? {
-                arcs.push(ArcId(number(&mut r)?));
+            if let Some(speeds) = speeds {
+                b.segment(from, to, span, &interior, speeds)?;
+            } else {
+                b.classified_segment(from, to, span, &interior, class)?;
             }
-            restrictions.push(Restriction {
-                relation,
-                modes,
-                only: only != 0,
-                arcs,
-            });
         }
+        let restrictions = read_restrictions(&mut r, rules, b.legacy)?;
         ensure!(
             r.read(&mut [0])? == 0 && stream.stream.limit() == 0,
             "unexpected graph payload length"
@@ -207,4 +254,34 @@ impl Graph {
         graph.set_restrictions(restrictions)?;
         Ok(graph)
     }
+}
+
+fn read_restrictions(r: &mut impl Read, rules: u32, legacy: bool) -> Result<Vec<Restriction>> {
+    let mut restrictions = Vec::new();
+    for _ in 0..rules {
+        let relation = i64::from_le_bytes(bytes(r)?);
+        let [modes, only] = bytes(r)?;
+        ensure!(only <= 1, "invalid restriction type");
+        let condition = if legacy {
+            None
+        } else {
+            match bytes::<1>(r)?[0] {
+                0 => None,
+                1 => Some(record(r)?),
+                _ => anyhow::bail!("invalid conditional turn flag"),
+            }
+        };
+        let mut arcs = Vec::new();
+        for _ in 0..number(r)? {
+            arcs.push(ArcId(number(r)?));
+        }
+        restrictions.push(Restriction {
+            relation,
+            condition,
+            modes,
+            only: only != 0,
+            arcs,
+        });
+    }
+    Ok(restrictions)
 }

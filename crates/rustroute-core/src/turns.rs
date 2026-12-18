@@ -3,12 +3,29 @@ use super::{ALL, ArcId, Graph, Mode};
 use anyhow::{Context, Result, ensure};
 use std::collections::{HashMap, VecDeque};
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TurnCondition {
+    pub clauses: String,
+    pub default_active: bool,
+    pub timezone: Option<String>,
+}
+
+impl TurnCondition {
+    pub(super) fn active(&self, snapshot: &crate::condition::Snapshot) -> Result<bool, ()> {
+        Ok(snapshot
+            .select(&self.clauses, self.timezone.as_deref())?
+            .map_or(self.default_active, |value| value != "none"))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Restriction {
     pub relation: i64,
     pub modes: u8,
     pub only: bool,
     pub arcs: Vec<ArcId>,
+    pub condition: Option<Box<TurnCondition>>,
 }
 
 #[derive(Default, Debug)]
@@ -27,7 +44,10 @@ pub(super) struct Turns {
 }
 
 impl Turns {
-    pub(super) fn compile(graph: &Graph, rules: &[Restriction]) -> Result<Self> {
+    pub(super) fn compile<'a>(
+        graph: &Graph,
+        rules: impl IntoIterator<Item = &'a Restriction>,
+    ) -> Result<Self> {
         let mut t = Self {
             nodes: vec![Prefix::default()],
             next: HashMap::new(),

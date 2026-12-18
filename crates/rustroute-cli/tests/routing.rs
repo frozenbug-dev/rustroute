@@ -42,7 +42,7 @@ fn disk_join_and_reopen() {
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     let g = Graph::open(&a).unwrap();
     assert_eq!(g.diagnostics().missing_refs, 1);
-    assert_eq!(g.diagnostics().conditional_objects, 1);
+    assert_eq!(g.diagnostics().conditional_objects, 5);
     assert_eq!(g.diagnostics().unresolved_restrictions, 0);
     assert_eq!(g.diagnostics().unsupported_restrictions, 0);
     let route = |a, b, mode| g.route(point(a), point(b), mode, 1.);

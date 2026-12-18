@@ -1,5 +1,8 @@
-//! Static fastest paths. A state includes the approach and any longer restriction history.
-use super::{ArcId, Coord, Graph, Mode, Snap, Span, VertexId, spatial::Position};
+//! Snapshot least-weight paths. A state includes the approach and any longer restriction history.
+use super::{
+    ArcId, Coord, Explanation, Graph, Mode, Policy, RouteError, Snap, Span, VertexId,
+    policy::Phase, spatial::Position,
+};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use std::{
@@ -12,6 +15,7 @@ pub struct Route {
     pub mode: Mode,
     pub distance_mm: u64,
     pub duration_ms: u64,
+    pub weight: u64,
     pub geometry: Vec<[f64; 2]>,
     pub trace: Vec<Traversal>,
     pub snaps: Option<[Snap; 2]>,
@@ -26,17 +30,21 @@ pub struct Traversal {
     pub start_mm: u32,
     pub end_mm: u32,
     pub duration_ms: u64,
+    pub weight: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<Box<Explanation>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 enum State {
     Start,
-    Arrival(ArcId, u32),
+    Arrival(ArcId, u32, Phase),
     Goal,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Default)]
 struct Cost {
+    weight: u64,
     ms: u64,
     mm: u64,
 }
@@ -47,6 +55,7 @@ struct Step {
     start: u32,
     end: u32,
     ms: u64,
+    weight: u64,
 }
 
 #[derive(Debug)]
@@ -66,6 +75,10 @@ impl Search {
     fn relax(&mut self, from: State, to: State, base: Cost, step: Option<Step>) -> Result<()> {
         let cost = if let Some(step) = step {
             Cost {
+                weight: base
+                    .weight
+                    .checked_add(step.weight)
+                    .context("weight overflow")?,
                 ms: base.ms.checked_add(step.ms).context("duration overflow")?,
                 mm: base
                     .mm
@@ -89,7 +102,15 @@ impl Search {
         Ok(())
     }
 
-    fn result(&self, graph: &Graph, mode: Mode, locations: [[f64; 2]; 2], settled: usize) -> Route {
+    fn result(
+        &self,
+        policy: &Policy<'_>,
+        locations: [[f64; 2]; 2],
+        settled: usize,
+        explain: bool,
+    ) -> Route {
+        let graph = policy.graph;
+        let mode = policy.mode;
         let cost = self.labels[&State::Goal].cost;
         let mut state = State::Goal;
         let mut trace = Vec::new();
@@ -103,6 +124,14 @@ impl Search {
                     start_mm: step.start,
                     end_mm: step.end,
                     duration_ms: step.ms,
+                    weight: step.weight,
+                    explanation: explain.then(|| {
+                        let (incoming, history, phase) = match label.previous {
+                            State::Arrival(arc, history, phase) => (Some(arc), history, phase),
+                            _ => (None, 0, Phase::Origin),
+                        };
+                        Box::new(policy.explain(incoming, history, phase, step.arc, step.start))
+                    }),
                 });
             }
             state = label.previous;
@@ -134,6 +163,7 @@ impl Search {
             mode,
             distance_mm: cost.mm,
             duration_ms: cost.ms,
+            weight: cost.weight,
             geometry,
             trace,
             snaps: None,
@@ -144,16 +174,10 @@ impl Search {
 
 impl Graph {
     pub fn route(&self, from: Coord, to: Coord, mode: Mode, radius_m: f64) -> Result<Route> {
-        let a = self
-            .snap(from, mode, radius_m)
-            .context("no snap at origin")?;
-        let b = self
-            .snap(to, mode, radius_m)
-            .context("no snap at destination")?;
-        self.between_snaps([a, b], mode)
+        self.default_policy(mode)
+            .route(from, to, radius_m, false, false)
     }
 
-    /// Minimize combined snap distance within a shared weak component.
     pub fn route_connected(
         &self,
         from: Coord,
@@ -161,23 +185,48 @@ impl Graph {
         mode: Mode,
         radius_m: f64,
     ) -> Result<Route> {
-        self.between_snaps(self.connected_snaps(from, to, mode, radius_m)?, mode)
+        self.default_policy(mode)
+            .route(from, to, radius_m, true, false)
     }
 
-    fn between_snaps(&self, [a, b]: [Snap; 2], mode: Mode) -> Result<Route> {
+    pub fn route_vertices(&self, from: VertexId, to: VertexId, mode: Mode) -> Result<Route> {
+        self.default_policy(mode).route_vertices(from, to, false)
+    }
+}
+
+impl Policy<'_> {
+    pub fn route(
+        &self,
+        from: Coord,
+        to: Coord,
+        radius_m: f64,
+        connected: bool,
+        explain: bool,
+    ) -> Result<Route> {
+        let [a, b] = if connected {
+            self.connected_snaps(from, to, radius_m)?
+        } else {
+            [
+                self.snap(from, radius_m)
+                    .context(RouteError::NoOriginSnap)?,
+                self.snap(to, radius_m)
+                    .context(RouteError::NoDestinationSnap)?,
+            ]
+        };
         let mut route = self.search(
-            a.position(self),
-            b.position(self),
-            mode,
+            a.position(self.graph),
+            b.position(self.graph),
             [a.location, b.location],
+            explain,
         )?;
         route.snaps = Some([a, b]);
         Ok(route)
     }
 
-    pub fn route_vertices(&self, from: VertexId, to: VertexId, mode: Mode) -> Result<Route> {
+    pub fn route_vertices(&self, from: VertexId, to: VertexId, explain: bool) -> Result<Route> {
         let location = |v: VertexId| {
-            self.vertices()
+            self.graph
+                .vertices()
                 .get(v.0 as usize)
                 .map(|p| p.coord.position())
                 .context("invalid vertex")
@@ -185,8 +234,8 @@ impl Graph {
         self.search(
             Position::Node(from),
             Position::Node(to),
-            mode,
             [location(from)?, location(to)?],
+            explain,
         )
     }
 
@@ -194,8 +243,8 @@ impl Graph {
         &self,
         from: Position,
         to: Position,
-        mode: Mode,
         locations: [[f64; 2]; 2],
+        explain: bool,
     ) -> Result<Route> {
         let mut search = Search::default();
         search.relax(State::Start, State::Start, Cost::default(), None)?;
@@ -205,14 +254,16 @@ impl Graph {
                 continue;
             }
             if state == State::Goal {
-                return Ok(search.result(self, mode, locations, settled));
+                return Ok(search.result(self, locations, settled, explain));
             }
             settled += 1;
-            let (position, history) = match state {
-                State::Start => (from, 0),
-                State::Arrival(arc, history) => (
-                    Position::Node(self.segment(arc).ends(arc.reverse()).1),
+            let (position, history, phase, incoming) = match state {
+                State::Start => (from, 0, Phase::Origin, None),
+                State::Arrival(arc, history, phase) => (
+                    Position::Node(self.graph.segment(arc).ends(arc.reverse()).1),
                     history,
+                    phase,
+                    Some(arc),
                 ),
                 State::Goal => unreachable!(),
             };
@@ -223,11 +274,10 @@ impl Graph {
             let candidates;
             let arcs = match position {
                 Position::Node(v) => {
-                    if state != State::Start && self.vertices()[v.0 as usize].pass & mode.bit() == 0
-                    {
+                    if state != State::Start && !self.pass(v) {
                         continue;
                     }
-                    self.outgoing(v)
+                    self.graph.outgoing(v)
                 }
                 Position::Interior(id, _) => {
                     candidates = [id.arc(false), id.arc(true)];
@@ -235,13 +285,10 @@ impl Graph {
                 }
             };
             for &arc in arcs {
-                let segment = self.segment(arc);
+                let segment = self.graph.segment(arc);
                 let reverse = arc.reverse();
-                let speed = segment.speeds[usize::from(reverse)][mode as usize];
-                if speed == 0 {
-                    continue;
-                }
-                let Some(next) = self.turns.step(history, arc, mode) else {
+                let Ok((metric, next, next_phase)) = self.transition(incoming, history, phase, arc)
+                else {
                     continue;
                 };
                 let start = match position {
@@ -254,15 +301,14 @@ impl Graph {
                         }
                     }
                 };
-                // Difference of cumulative costs keeps partial traversals additive.
-                let time =
-                    |mm: u32| (u64::from(mm) * 36 + 5 * u64::from(speed)) / (10 * u64::from(speed));
                 let travel = |end| {
+                    let (ms, weight) = metric.cost(start, end);
                     Some(Step {
                         arc,
                         start,
                         end,
-                        ms: time(start).abs_diff(time(end)),
+                        ms,
+                        weight,
                     })
                 };
                 if let Position::Interior(id, end) = to
@@ -272,9 +318,14 @@ impl Graph {
                     search.relax(state, State::Goal, cost, travel(end))?;
                 }
                 let end = if reverse { 0 } else { segment.length_mm };
-                search.relax(state, State::Arrival(arc, next), cost, travel(end))?;
+                search.relax(
+                    state,
+                    State::Arrival(arc, next, next_phase),
+                    cost,
+                    travel(end),
+                )?;
             }
         }
-        bail!("no path for {mode:?}")
+        bail!(RouteError::NoPath)
     }
 }

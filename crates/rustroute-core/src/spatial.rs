@@ -1,5 +1,5 @@
 //! Index complete segment envelopes, then project onto individual shape pieces.
-use super::{Coord, Graph, Mode, SegmentId, VertexId};
+use super::{Coord, Graph, Mode, Policy, RouteError, SegmentId, VertexId};
 use anyhow::{Context, Result, ensure};
 use rstar::{
     AABB, RTree,
@@ -56,16 +56,22 @@ impl Graph {
 
     /// Nearest physical segment open in at least one direction for this mode.
     pub fn snap(&self, point: Coord, mode: Mode, radius_m: f64) -> Option<Snap> {
+        self.default_policy(mode).snap(point, radius_m)
+    }
+}
+
+impl Policy<'_> {
+    pub fn snap(&self, point: Coord, radius_m: f64) -> Option<Snap> {
         let mut best = None;
-        self.candidates(point, mode, radius_m, |snap| prefer(&mut best, snap));
+        self.candidates(point, radius_m, |snap| prefer(&mut best, snap));
         best
     }
 
-    fn candidates(&self, point: Coord, mode: Mode, radius_m: f64, mut visit: impl FnMut(Snap)) {
+    fn candidates(&self, point: Coord, radius_m: f64, mut visit: impl FnMut(Snap)) {
         if !point.valid() || !radius_m.is_finite() || radius_m < 0. {
             return;
         }
-        let index = self.spatial.get_or_init(|| self.index());
+        let index = self.graph.spatial.get_or_init(|| self.graph.index());
         let dy = radius_m / 110_000. + 1e-7;
         let cos = point.lat().to_radians().cos();
         let dx = dy / (point.lat().abs() + dy).min(90.).to_radians().cos();
@@ -79,12 +85,11 @@ impl Graph {
 
         for entry in index.locate_in_envelope_intersecting(bounds) {
             let id = entry.data;
-            let s = &self.segments()[id.0 as usize];
-            if s.speeds.iter().all(|d| d[mode as usize] == 0) {
+            if !self.eligible(id) {
                 continue;
             }
             let mut station = 0;
-            for pair in self.shape(id).windows(2) {
+            for pair in self.graph.shape(id).windows(2) {
                 let (a, b) = (pair[0], pair[1]);
                 let len = a.distance_mm(b) as u32;
                 let lon = delta(b.lon() - a.lon());
@@ -114,7 +119,7 @@ impl Graph {
     // Union the endpoints of every segment accessible in either direction.
     // These are necessary connectivity tests only. Search still checks turns,
     // direction and barriers on the chosen pair.
-    fn components(&self, mode: Mode) -> Vec<u32> {
+    fn components(&self) -> Vec<u32> {
         fn root(ids: &mut [u32], mut v: u32) -> u32 {
             while ids[v as usize] != v {
                 let next = ids[v as usize];
@@ -123,9 +128,9 @@ impl Graph {
             }
             v
         }
-        let mut ids: Vec<_> = (0..self.vertices().len() as u32).collect();
-        for s in self.segments() {
-            if s.speeds.iter().any(|d| d[mode as usize] > 0) {
+        let mut ids: Vec<_> = (0..self.graph.vertices().len() as u32).collect();
+        for (i, s) in self.graph.segments().iter().enumerate() {
+            if self.eligible(SegmentId(i as u32)) {
                 let a = root(&mut ids, s.from.0);
                 let b = root(&mut ids, s.to.0);
                 ids[a.max(b) as usize] = a.min(b);
@@ -141,14 +146,17 @@ impl Graph {
         &self,
         from: Coord,
         to: Coord,
-        mode: Mode,
         radius_m: f64,
     ) -> Result<[Snap; 2]> {
-        let components = self.components[mode as usize].get_or_init(|| self.components(mode));
+        let cache = self
+            .private_components
+            .as_ref()
+            .unwrap_or(&self.graph.components[self.mode as usize]);
+        let components = cache.get_or_init(|| self.components());
         let by_component = |point| {
             let mut candidates = BTreeMap::new();
-            self.candidates(point, mode, radius_m, |snap| {
-                let v = self.segments()[snap.segment.0 as usize].from;
+            self.candidates(point, radius_m, |snap| {
+                let v = self.graph.segments()[snap.segment.0 as usize].from;
                 prefer(
                     candidates.entry(components[v.0 as usize]).or_default(),
                     snap,
@@ -164,9 +172,9 @@ impl Graph {
             candidates
         };
         let a = by_component(from);
-        ensure!(!a.is_empty(), "no snap at origin");
+        ensure!(!a.is_empty(), RouteError::NoOriginSnap);
         let b = by_component(to);
-        ensure!(!b.is_empty(), "no snap at destination");
+        ensure!(!b.is_empty(), RouteError::NoDestinationSnap);
         a.into_iter()
             .filter_map(|(id, start)| Some([start?, b.get(&id).copied().flatten()?]))
             .min_by_key(|[x, y]| {
@@ -176,7 +184,7 @@ impl Graph {
                     y.segment,
                 )
             })
-            .context("no path between nearby components")
+            .context(RouteError::NoPath)
     }
 }
 

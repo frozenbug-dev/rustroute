@@ -39,6 +39,7 @@ fn diamond(closed: bool) -> Graph {
     let mut graph = b.build().unwrap();
     graph
         .set_restrictions(vec![Restriction {
+            condition: None,
             relation: 1,
             only: false,
             modes: Mode::Car.bit(),
@@ -166,6 +167,7 @@ fn all_pairs_match_exhaustive_paths_with_overlapping_rules() {
                     .enumerate()
                     .filter(|(i, _)| mask & (1 << i) != 0)
                     .map(|(i, (only, modes, arcs))| Restriction {
+                        condition: None,
                         only: *only,
                         modes: *modes,
                         arcs: arcs.clone(),
@@ -235,4 +237,94 @@ fn long_segment_snaps_across_the_antimeridian() {
         )
         .unwrap();
     assert!((11_119_000..11_120_000).contains(&route.distance_mm));
+}
+
+#[test]
+fn legacy_graph_preserves_static_routes_and_requires_rebuild_for_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v1.rr");
+    let mut g = diamond(false);
+    g.data.legacy = true;
+    g.save(&path).unwrap();
+    let g = Graph::open(&path).unwrap();
+    assert_eq!(g.format_version(), 1);
+    let route = g
+        .route_vertices(VertexId(0), VertexId(4), Mode::Car)
+        .unwrap();
+    assert_eq!(route.duration_ms, 5);
+    assert_eq!(route.weight, 5);
+    let context = TripContext {
+        wet: Some(false),
+        ..TripContext::default()
+    };
+    let err = g.policy(&Profile::new(Mode::Car), &context).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<RouteError>(),
+        Some(&RouteError::RebuildRequired)
+    );
+}
+
+#[test]
+fn one_hundred_metres_and_composed_bounds() {
+    let graph = diamond(false);
+    let profile = |rules| {
+        serde_json::from_value::<Profile>(serde_json::json!({
+            "schema":1,"base":"car","rules":rules
+        }))
+        .unwrap()
+    };
+    let factor = serde_json::json!({"when":{"field":"way","eq":10},"weight_factor":1.4});
+    let custom = profile(vec![factor.clone()]);
+    let metric = custom.program().unwrap().apply(1, 36).unwrap();
+    assert_eq!(metric.cost(0, 100_000), (10_000, 14_000));
+    assert_eq!(metric.cost(100_000, 0), metric.cost(0, 100_000));
+    for n in [64, 65] {
+        assert!(
+            graph
+                .policy(&profile(vec![factor.clone(); n]), &TripContext::default())
+                .is_err()
+        );
+    }
+    let one = serde_json::json!({"when":{"field":"way","eq":10},"delay_ms":1});
+    let policy = graph
+        .policy(&profile(vec![one.clone(); 64]), &TripContext::default())
+        .unwrap();
+    assert_eq!(
+        policy
+            .route_vertices(VertexId(0), VertexId(1), false)
+            .unwrap()
+            .duration_ms,
+        65
+    );
+    assert!(
+        graph
+            .policy(&profile(vec![one; 65]), &TripContext::default())
+            .is_err()
+    );
+}
+
+#[test]
+fn connected_queries_keep_custom_access_separate_from_the_default_cache() {
+    let graph = diamond(false);
+    let custom: Profile = serde_json::from_str(
+        r#"{"schema":1,"base":"bike","rules":[
+        {"when":{"field":"way","in":[11,13]},"forbid":true}
+    ]}"#,
+    )
+    .unwrap();
+    let policy = graph.policy(&custom, &TripContext::default()).unwrap();
+    let origin = graph.vertices()[0].coord;
+    let target = graph.vertices()[4].coord;
+    for _ in 0..2 {
+        let err = policy.route(origin, target, 0., true, false).unwrap_err();
+        assert_eq!(err.downcast_ref::<RouteError>(), Some(&RouteError::NoPath));
+        assert!(policy.private_components.as_ref().unwrap().get().is_some());
+        assert_eq!(
+            graph
+                .route_connected(origin, target, Mode::Bike, 0.)
+                .unwrap()
+                .weight,
+            3
+        );
+    }
 }

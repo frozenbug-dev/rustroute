@@ -54,7 +54,9 @@ def restriction(n, chain, kind, via_node=False, **attrs):
     # Deliberately put the to member first.
     roles = sid("to") + sid("via") * (len(chain) - 2) + sid("from")
     types = bytes([1] + [int(not via_node)] * (len(chain) - 2) + [1])
-    return field(4, field(1, n) + tags({"type": "restriction", "restriction": kind, **attrs}) +
+    if kind is not None:
+        attrs["restriction"] = kind
+    return field(4, field(1, n) + tags({"type": "restriction", **attrs}) +
                  field(8, roles) + field(9, deltas([chain[-1], *chain[1:-1], chain[0]])) +
                  field(10, types))
 
@@ -62,7 +64,7 @@ def restriction(n, chain, kind, via_node=False, **attrs):
 # Two approaches to node 4. A bicycle can use the shorter route.
 nodes = (node(1, 0, 0) + node(2, 1, 0) + node(3, 1, 2) + node(4, 2, 0) +
          node(5, 3, 0) + node(6, 9, 0) + node(7, 10, 0))
-ways = way(10, [1, 2]) + way(11, [2, 4]) + way(12, [1, 3]) + way(13, [3, 4])
+ways = way(10, [1, 2], surface="gravel", cycleway="lane") + way(11, [2, 4]) + way(12, [1, 3]) + way(13, [3, 4])
 ways += way(14, [4, 5]) + way(15, [6, 7])
 rels = restriction(101, [11, 4, 14], "no_right_turn", True, **{"except": "bicycle"})
 
@@ -90,6 +92,26 @@ rels += restriction(104, [70, 71, 70], "no_u_turn", True)
 # Distinct nodes with equal coordinates are not a junction.
 nodes += node(80, 80, 0) + node(81, 81, 0) + node(82, 81, 0) + node(83, 82, 0)
 ways += way(80, [80, 81]) + way(81, [82, 83])
+
+# Destination-only streets can serve a trip endpoint but cannot join two public roads.
+nodes += b"".join(node(i, i, 0) for i in range(90, 95))
+ways += way(90, [90, 91]) + way(91, [91, 92], access="destination")
+ways += way(92, [92, 93], access="destination") + way(93, [93, 94])
+# A delivery road and gate, then a private road. Purpose cannot override private.
+nodes += node(100, 100, 0) + node(101, 101, 0, barrier="gate", access="delivery")
+nodes += node(102, 102, 0) + node(103, 103, 0)
+ways += way(100, [100, 101, 102], access="delivery")
+ways += way(102, [102, 103], access="private", foot="yes")
+# Conditional grants, direction, speed, a node closure and a conditional-only turn.
+nodes += b"".join(node(i, i, 0) for i in range(110, 117) if i != 113)
+nodes += node(113, 113, 0, barrier="gate", **{"access:conditional": "no @ (wet)"})
+ways += way(110, [110, 111], access="no", **{
+    "access:conditional": "yes @ (Mo-Fr 08:00-17:00); no @ (Mo 12:00-13:00)"})
+ways += way(111, [111, 112], **{"oneway:conditional": "no @ (wet)",
+                                "maxspeed:conditional": "10 @ (wet)"})
+ways += way(112, [112, 113, 114]) + way(114, [114, 115]) + way(115, [115, 116])
+rels += restriction(105, [114, 115, 115], None, True,
+                    **{"restriction:conditional": "no_straight_on @ (wet)"})
 
 header = blob(b"OSMHeader", field(4, b"OsmSchema-V0.6"))
 table = field(1, b"".join(field(1, s.encode()) for s in strings))

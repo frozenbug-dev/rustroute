@@ -1,0 +1,484 @@
+//! Generic defaults and mode-specific OSM access hierarchy.
+use crate::{ALL, Mode, Purpose, Speeds, condition::Snapshot};
+use std::collections::BTreeMap;
+
+pub type Facts = BTreeMap<String, String>;
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Access {
+    pub speed: [u8; 2],
+    pub destination: [bool; 2],
+    pub unresolved: [bool; 2],
+}
+
+pub(crate) fn pairs(facts: &Facts) -> Vec<(&str, &str)> {
+    facts
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Tags<'a>(pub &'a [(&'a str, &'a str)]);
+
+pub const MODES: [Mode; 3] = [Mode::Car, Mode::Bike, Mode::Walk];
+
+pub fn modes(key: &str) -> u8 {
+    match key {
+        "motorcar" | "motor_vehicle" => Mode::Car.bit(),
+        "bicycle" => Mode::Bike.bit(),
+        "foot" => Mode::Walk.bit(),
+        "vehicle" => Mode::Bike.bit() | Mode::Car.bit(),
+        "access" => ALL,
+        _ => 0,
+    }
+}
+
+fn hierarchy(mode: Mode) -> &'static [&'static str] {
+    match mode {
+        Mode::Car => &["motorcar", "motor_vehicle", "vehicle", "access"],
+        Mode::Bike => &["bicycle", "vehicle", "access"],
+        Mode::Walk => &["foot", "access"],
+    }
+}
+
+impl<'a> Tags<'a> {
+    pub fn get(self, key: &str) -> Option<&'a str> {
+        self.0.iter().find(|t| t.0 == key).map(|t| t.1)
+    }
+
+    pub fn conditional(self) -> bool {
+        self.0.iter().any(|t| t.0.ends_with(":conditional"))
+    }
+
+    pub fn facts(self) -> Facts {
+        self.0
+            .iter()
+            .filter(|(k, _)| {
+                let root = k.split(':').next().unwrap_or_default();
+                modes(root) != 0
+                    || matches!(
+                        root,
+                        "highway"
+                            | "motorroad"
+                            | "junction"
+                            | "oneway"
+                            | "cycleway"
+                            | "maxspeed"
+                            | "surface"
+                            | "smoothness"
+                            | "tracktype"
+                            | "lit"
+                            | "toll"
+                            | "timezone"
+                            | "barrier"
+                            | "area"
+                            | "indoor"
+                            | "crossing"
+                    )
+            })
+            .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+            .collect()
+    }
+
+    pub fn contextual(self) -> bool {
+        self.0
+            .iter()
+            .any(|&(k, v)| k.ends_with(":conditional") || (modes(k) != 0 && v == "delivery"))
+    }
+
+    fn relevant(key: &str, mode: Mode) -> bool {
+        let mut keys = key.split(':');
+        match keys.next() {
+            Some("maxspeed") => mode == Mode::Car,
+            Some("oneway") => keys
+                .next()
+                .map_or(mode != Mode::Walk, |k| modes(k) & mode.bit() != 0),
+            Some(k) => modes(k) & mode.bit() != 0,
+            None => false,
+        }
+    }
+
+    fn evaluate(
+        self,
+        mode: Mode,
+        snapshot: &Snapshot,
+        node: bool,
+        reverse: bool,
+    ) -> Result<Access, ()> {
+        let mut updated = Vec::new();
+        let tags = if self.conditional() {
+            updated.extend_from_slice(self.0);
+            for &(k, v) in self.0 {
+                let Some(key) = k.strip_suffix(":conditional") else {
+                    continue;
+                };
+                if !Self::relevant(key, mode) {
+                    continue;
+                }
+                if !node && key.ends_with(if reverse { ":forward" } else { ":backward" }) {
+                    continue;
+                }
+                let dir = key
+                    .strip_suffix(":forward")
+                    .or_else(|| key.strip_suffix(":backward"))
+                    .unwrap_or(key);
+                if (node && key != dir)
+                    || !(modes(dir) != 0
+                        || dir == "maxspeed"
+                        || key == "oneway"
+                        || key.strip_prefix("oneway:").is_some_and(|k| modes(k) != 0))
+                {
+                    return Err(());
+                }
+                if let Some(value) = snapshot.select(v, self.get("timezone"))? {
+                    if !supported_value(dir, value) {
+                        return Err(());
+                    }
+                    updated.retain(|(k, _)| *k != key);
+                    updated.push((key, value));
+                }
+            }
+            Tags(&updated)
+        } else {
+            self
+        };
+        if node {
+            let permitted =
+                tags.allowed(mode, "", tags.barrier() & mode.bit() != 0, snapshot.purpose);
+            return Ok(Access {
+                speed: [u8::from(permitted == Some(false)); 2],
+                ..Access::default()
+            });
+        }
+        Ok(tags.way_access(mode, snapshot.purpose).unwrap_or_default())
+    }
+
+    pub(crate) fn resolve(self, mode: Mode, snapshot: &Snapshot, node: bool) -> Access {
+        let resolve = |reverse| {
+            self.evaluate(mode, snapshot, node, reverse)
+                .unwrap_or(Access {
+                    unresolved: [true; 2],
+                    ..Access::default()
+                })
+        };
+        let mut result = resolve(false);
+        if !node && self.conditional() {
+            let other = resolve(true);
+            result.speed[1] = other.speed[1];
+            result.destination[1] = other.destination[1];
+            result.unresolved[1] = other.unresolved[1];
+        }
+        result
+    }
+
+    // Some(true) denotes a destination-only movement.
+    fn allowed(self, mode: Mode, dir: &str, default: bool, purpose: Purpose) -> Option<bool> {
+        for &key in hierarchy(mode) {
+            let specific = self
+                .0
+                .iter()
+                .find(|t| t.0.strip_prefix(key) == Some(dir) && !dir.is_empty())
+                .map(|t| t.1);
+            if let Some(value) = specific.or_else(|| self.get(key)) {
+                let grant = matches!(
+                    value,
+                    "yes" | "designated" | "official" | "permissive" | "discouraged"
+                );
+                // Blanket access on e.g. a staircase does not imply car access.
+                if !default && matches!(key, "access" | "vehicle") {
+                    return None;
+                }
+                return match value {
+                    "destination" => Some(true),
+                    "delivery" if purpose == Purpose::Delivery => Some(false),
+                    _ => grant.then_some(false),
+                };
+            }
+        }
+        default.then_some(false)
+    }
+
+    fn barrier(self) -> u8 {
+        match self.get("barrier") {
+            None
+            | Some(
+                "no" | "entrance" | "cattle_grid" | "toll_booth" | "border_control" | "lift_gate"
+                | "gate",
+            ) => ALL,
+            Some("bollard" | "cycle_barrier" | "block" | "bus_trap" | "swing_gate" | "chain") => {
+                Mode::Bike.bit() | Mode::Walk.bit()
+            }
+            Some("stile" | "turnstile" | "kissing_gate") => Mode::Walk.bit(),
+            Some(_) => 0,
+        }
+    }
+
+    pub fn pass(self) -> u8 {
+        if self.contextual() {
+            return 0;
+        }
+        let mut pass = 0;
+        for mode in MODES {
+            if self.allowed(mode, "", self.barrier() & mode.bit() != 0, Purpose::General)
+                == Some(false)
+            {
+                pass |= mode.bit();
+            }
+        }
+        pass
+    }
+
+    fn directions(self, mode: Mode, highway: &str) -> [bool; 2] {
+        let override_tag = match mode {
+            Mode::Car => self
+                .get("oneway:motorcar")
+                .or_else(|| self.get("oneway:motor_vehicle"))
+                .or_else(|| self.get("oneway:vehicle")),
+            Mode::Bike => self
+                .get("oneway:bicycle")
+                .or_else(|| self.get("oneway:vehicle")),
+            Mode::Walk => self.get("oneway:foot"),
+        };
+        if mode == Mode::Walk && override_tag.is_none() {
+            return [true; 2];
+        }
+        let implied = highway == "motorway" || self.get("junction") == Some("roundabout");
+        let mut directions = match override_tag.or_else(|| self.get("oneway")) {
+            Some("yes" | "true" | "1") => [true, false],
+            Some("-1" | "reverse") => [false, true],
+            Some("no" | "false" | "0") => [true, true],
+            Some(_) => [false, false],
+            None => [true, !implied],
+        };
+        if mode == Mode::Bike && override_tag.is_none() {
+            for &(k, v) in self.0 {
+                if matches!(
+                    k,
+                    "cycleway" | "cycleway:left" | "cycleway:right" | "cycleway:both"
+                ) && v.starts_with("opposite")
+                {
+                    directions = [true, true];
+                }
+                if matches!(
+                    k,
+                    "cycleway:left:oneway" | "cycleway:right:oneway" | "cycleway:both:oneway"
+                ) {
+                    match v {
+                        "no" => directions = [true, true],
+                        "-1" => directions[1] = true,
+                        "yes" => directions[0] = true,
+                        _ => (),
+                    }
+                }
+            }
+        }
+        directions
+    }
+
+    fn defaults(self) -> Option<[u8; 3]> {
+        let highway = self.get("highway")?;
+        if self.get("area") == Some("yes") || self.get("indoor") == Some("yes") {
+            return None;
+        }
+        let mut defaults = match highway {
+            "motorway" => [105, 0, 0],
+            "motorway_link" => [50, 0, 0],
+            "trunk" => [80, 16, 5],
+            "primary" => [65, 16, 5],
+            "secondary" => [55, 16, 5],
+            "tertiary" | "trunk_link" | "primary_link" | "secondary_link" | "tertiary_link" => {
+                [45, 16, 5]
+            }
+            "residential" | "unclassified" | "road" => [30, 16, 5],
+            "service" => [15, 14, 5],
+            "living_street" => [10, 12, 5],
+            "track" => [12, 11, 5],
+            "cycleway" => [0, 18, 0],
+            "path" => [0, 12, 5],
+            "pedestrian" | "footway" | "bridleway" => [0, 0, 5],
+            "steps" => [0, 0, 3],
+            _ => return None,
+        };
+        if self.get("motorroad") == Some("yes") {
+            defaults[1..].fill(0);
+        }
+        Some(defaults)
+    }
+
+    fn way_access(self, mode: Mode, purpose: Purpose) -> Option<Access> {
+        let defaults = self.defaults()?;
+        let mut access = Access::default();
+        let m = mode as usize;
+        let directions = self.directions(mode, self.get("highway")?);
+        for (i, dir) in [":forward", ":backward"].into_iter().enumerate() {
+            if !directions[i] {
+                continue;
+            }
+            let Some(destination) = self.allowed(mode, dir, defaults[m] != 0, purpose) else {
+                continue;
+            };
+            access.destination[i] = destination;
+            let mut speed = if defaults[m] > 0 {
+                defaults[m]
+            } else {
+                [10, 10, 5][m]
+            };
+            if mode == Mode::Car {
+                let cap = self
+                    .get(["maxspeed:forward", "maxspeed:backward"][i])
+                    .or_else(|| self.get("maxspeed"))
+                    .and_then(limit);
+                if let Some(cap) = cap {
+                    speed = speed.min(cap);
+                }
+            }
+            access.speed[i] = speed;
+        }
+        Some(access)
+    }
+
+    /// Retain potential directions at import. Every query resolves actual permission.
+    pub fn potential(self) -> Option<Speeds> {
+        let defaults = self.defaults()?;
+        let mut speeds = [[0; 3]; 2];
+        for mode in MODES {
+            let m = mode as usize;
+            let mut possible = self.way_access(mode, Purpose::Delivery)?.speed;
+            if self.0.iter().any(|(k, _)| {
+                k.strip_suffix(":conditional")
+                    .is_some_and(|k| Self::relevant(k, mode))
+            }) {
+                possible = [defaults[m].max(1); 2];
+            }
+            for i in 0..2 {
+                speeds[i][m] = possible[i];
+            }
+        }
+        (speeds != [[0; 3]; 2]).then_some(speeds)
+    }
+
+    #[cfg(test)]
+    fn speeds(self) -> Option<Speeds> {
+        let mut speeds = [[0; 3]; 2];
+        for mode in MODES {
+            let access = self.resolve(mode, &Snapshot::default(), false);
+            for (i, row) in speeds.iter_mut().enumerate() {
+                if !access.destination[i] {
+                    row[mode as usize] = access.speed[i];
+                }
+            }
+        }
+        (speeds != [[0; 3]; 2]).then_some(speeds)
+    }
+}
+
+fn supported_value(key: &str, value: &str) -> bool {
+    match key {
+        "maxspeed" => limit(value).is_some(),
+        k if k.starts_with("oneway") => matches!(
+            value,
+            "yes" | "true" | "1" | "-1" | "reverse" | "no" | "false" | "0"
+        ),
+        _ => matches!(
+            value,
+            "yes"
+                | "designated"
+                | "official"
+                | "permissive"
+                | "discouraged"
+                | "destination"
+                | "delivery"
+                | "no"
+                | "private"
+                | "dismount"
+                | "use_sidepath"
+        ),
+    }
+}
+
+fn limit(value: &str) -> Option<u8> {
+    let value = value.trim();
+    if value == "walk" {
+        return Some(5);
+    }
+    let kmh = if let Some(mph) = value.strip_suffix("mph") {
+        mph.trim().parse::<f64>().ok()? * 1.609_344
+    } else {
+        value.trim_end_matches("km/h").trim().parse().ok()?
+    };
+    (kmh.is_finite() && kmh >= 0.).then_some(kmh as u8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn specificity_direction_and_speed() {
+        let tags = Tags(&[
+            ("highway", "primary"),
+            ("access", "private"),
+            ("vehicle", "yes"),
+            ("bicycle:backward", "no"),
+            ("motor_vehicle", "no"),
+            ("motorcar", "yes"),
+            ("maxspeed", "50"),
+            ("maxspeed:forward", "20 mph"),
+        ]);
+        assert_eq!(tags.speeds(), Some([[32, 16, 0], [50, 0, 0]]));
+        assert_eq!(
+            Tags(&[("highway", "steps"), ("bicycle", "dismount")]).speeds(),
+            Some([[0, 0, 3]; 2])
+        );
+        assert_eq!(
+            Tags(&[("highway", "service"), ("access", "destination")]).speeds(),
+            None
+        );
+        assert_eq!(
+            Tags(&[("highway", "service"), ("access:conditional", "no @ (wet)")]).speeds(),
+            None
+        );
+    }
+
+    #[test]
+    fn roundabout_and_mode_specific_direction() {
+        let tags = Tags(&[
+            ("highway", "residential"),
+            ("junction", "roundabout"),
+            ("oneway:bicycle", "no"),
+            ("oneway:foot", "-1"),
+        ]);
+        assert_eq!(tags.speeds(), Some([[30, 16, 0], [0, 16, 5]]));
+        let tags = Tags(&[
+            ("highway", "residential"),
+            ("oneway", "yes"),
+            ("cycleway", "opposite_lane"),
+        ]);
+        assert_eq!(tags.speeds(), Some([[30, 16, 5], [0, 16, 5]]));
+        assert_eq!(
+            Tags(&[("highway", "motorway")]).speeds(),
+            Some([[105, 0, 0], [0; 3]])
+        );
+    }
+
+    #[test]
+    fn barrier_exceptions() {
+        let tags = Tags(&[("barrier", "gate"), ("access", "private"), ("foot", "yes")]);
+        assert_eq!(tags.pass(), Mode::Walk.bit());
+        assert_eq!(Tags(&[("barrier", "wall")]).pass(), 0);
+    }
+    #[test]
+    fn unresolved_direction_keeps_the_other_direction_and_modes_open() {
+        let tags = Tags(&[
+            ("highway", "residential"),
+            ("motorcar:forward:conditional", "no @ (PH)"),
+        ]);
+        let car = tags.resolve(Mode::Car, &Snapshot::default(), false);
+        assert_eq!(car.speed, [0, 30]);
+        assert_eq!(car.unresolved, [true, false]);
+        let bike = tags.resolve(Mode::Bike, &Snapshot::default(), false);
+        assert_eq!(bike.speed, [16, 16]);
+        assert_eq!(bike.unresolved, [false, false]);
+    }
+}

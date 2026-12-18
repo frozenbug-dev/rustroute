@@ -17,8 +17,8 @@ Cargo workspace, edition 2024, MSRV 1.90 (`rust-version`), `publish = false` eve
 
 | Crate | Role |
 |---|---|
-| `rustroute-core` | Directed graph builder, E7 coordinates, RR storage, snapping, turn restrictions and static Dijkstra |
-| `rustroute-osm` | PBF inspection and survey, static access rules, external sort, graph and restriction extraction |
+| `rustroute-core` | Directed graph builder, E7 coordinates, RR storage, OSM access, profiles, snapping, turn restrictions and snapshot Dijkstra |
+| `rustroute-osm` | PBF inspection and survey, road class interning, external sort, graph and restriction extraction |
 | `rustroute-cli` | The `rustroute` binary (clap) with `inspect`, `build`, `validate` and `route`. Synthetic PBF under `tests/fixtures/` |
 
 Outside `crates/`:
@@ -40,9 +40,10 @@ Tools are managed through mise (`mise.toml`).
 ## Implementation notes
 
 - The build sorts occurrences by node, then way and reference index. Restriction resolution relies on the resulting segments being grouped in ascending way ID order. Keep the original inclusive reference positions.
-- Segment IDs encode the two possible directed arc IDs as `2 * segment + reverse`. An all-zero speed row means the arc is absent. Speeds are km/h for car, bike and walk. Source stations always increase with OSM reference order.
-- Search state includes the incoming arc and the longest active restriction prefix. Suffix links preserve overlapping obligations. Keep the exhaustive interpreter in the core tests independent of the compiled rules.
-- RR v1 is little endian with a CRC32 trailer. Keep publication atomic, validate input before indexing and bump the format version for incompatible changes. The sort budget excludes the graph and per-query memory.
+- Segment IDs encode the two possible directed arc IDs as `2 * segment + reverse`. An all-zero speed row means the arc is absent. Speeds are km/h for car, bike and walk. RR v2 rows encode potential adjacency. Use `Graph::policy` to resolve actual access, speeds and profile rules. Source stations always increase with OSM reference order.
+- Search state includes the incoming arc, the longest active restriction prefix and the destination-access phase. Minimize weight, then duration and distance. Suffix links preserve overlapping obligations. Keep the exhaustive interpreter in the core tests independent of the compiled rules.
+- RR v2 is little endian with a CRC32 trailer. Keep the v1 reader for static routes. Keep publication atomic, validate input before indexing and bump the format version for incompatible changes. The sort budget excludes the graph and per-query memory.
+- Keep schema 1 contracts in `schemas/` aligned with the route CLI and the integration tests.
 - Use `python3 crates/rustroute-cli/tests/fixtures/generate.py` to regenerate the synthetic PBF. Ordinary workspace tests need no real extracts.
 
 ## Conventions

@@ -1,4 +1,8 @@
-//! A directed static routing graph with shared shapes and turn-aware search.
+//! A directed routing graph with shared shapes and turn-aware snapshot search.
+pub mod access;
+mod condition;
+mod policy;
+mod profile;
 mod search;
 mod spatial;
 mod storage;
@@ -6,11 +10,15 @@ mod storage;
 mod tests;
 mod turns;
 
+use access::Facts;
 use anyhow::{Context, Result, ensure};
+pub use condition::{Purpose, TripContext};
+pub use policy::{Coverage, Explanation, Policy, Rejection, RouteError};
+pub use profile::{Profile, Turn};
 pub use search::{Route, Traversal};
 use serde::{Deserialize, Serialize};
 pub use spatial::Snap;
-pub use turns::Restriction;
+pub use turns::{Restriction, TurnCondition};
 
 /// Fixed-point WGS84 degrees at OSM resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -67,7 +75,8 @@ impl Mode {
 }
 
 /// Speeds in whole km/h for car, bike and walk, in forward then reverse order.
-/// A zero entry excludes that mode and direction.
+/// A zero entry excludes that mode and direction. In RR v2 these are
+/// potential speeds used to build adjacency. Always route through a policy.
 pub type Speeds = [[u8; 3]; 2];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -113,6 +122,7 @@ pub struct Segment {
     pub to: VertexId,
     pub length_mm: u32,
     pub speeds: Speeds,
+    class: u32,
     offset: u32,
 }
 
@@ -139,6 +149,9 @@ pub struct Diagnostics {
 
 #[derive(Debug, Default)]
 pub struct GraphBuilder {
+    legacy: bool,
+    classes: Vec<(Facts, Speeds)>,
+    nodes: std::collections::BTreeMap<i64, Facts>,
     vertices: Vec<Vertex>,
     segments: Vec<Segment>,
     points: Vec<Coord>,
@@ -147,6 +160,38 @@ pub struct GraphBuilder {
 }
 
 impl GraphBuilder {
+    pub fn contextual_node(&mut self, node: i64, facts: Facts) {
+        self.nodes.insert(node, facts);
+    }
+
+    /// Class zero is reserved for unclassified, manually constructed segments.
+    pub fn add_class(&mut self, facts: Facts) -> Result<u32> {
+        let speeds = access::Tags(&access::pairs(&facts))
+            .potential()
+            .context("unroutable road class")?;
+        let id = u32::try_from(self.classes.len() + 1)?;
+        self.classes.push((facts, speeds));
+        Ok(id)
+    }
+
+    pub fn classified_segment(
+        &mut self,
+        from: VertexId,
+        to: VertexId,
+        span: Span,
+        interior: &[Coord],
+        class: u32,
+    ) -> Result<SegmentId> {
+        let speeds = self
+            .classes
+            .get(class.checked_sub(1).context("missing road class")? as usize)
+            .context("invalid road class")?
+            .1;
+        let id = self.segment(from, to, span, interior, speeds)?;
+        self.segments[id.0 as usize].class = class;
+        Ok(id)
+    }
+
     pub fn vertex(&mut self, node: i64, coord: Coord, pass: u8) -> Result<VertexId> {
         ensure!(coord.valid() && pass <= ALL, "invalid node {node}");
         let id = VertexId(u32::try_from(self.vertices.len()).context("too many vertices")?);
@@ -203,6 +248,7 @@ impl GraphBuilder {
             to,
             length_mm,
             speeds,
+            class: 0,
             offset,
         });
         Ok(id)
@@ -260,6 +306,19 @@ pub struct Graph {
 }
 
 impl Graph {
+    pub fn format_version(&self) -> u32 {
+        if self.data.legacy {
+            1
+        } else {
+            storage::VERSION
+        }
+    }
+
+    pub fn facts(&self, id: SegmentId) -> Option<&Facts> {
+        let class = self.segments().get(id.0 as usize)?.class;
+        Some(&self.data.classes.get(class.checked_sub(1)? as usize)?.0)
+    }
+
     pub fn source_sha256(&self) -> String {
         use std::fmt::Write;
         let mut hex = String::with_capacity(64);
@@ -296,6 +355,10 @@ impl Graph {
         &self.data.segments[arc.segment().0 as usize]
     }
     pub fn set_restrictions(&mut self, rules: Vec<Restriction>) -> Result<()> {
+        ensure!(
+            !self.data.legacy || rules.iter().all(|r| r.condition.is_none()),
+            RouteError::RebuildRequired
+        );
         self.turns = turns::Turns::compile(self, &rules)?;
         self.rules = rules;
         Ok(())

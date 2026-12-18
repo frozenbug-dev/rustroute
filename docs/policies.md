@@ -1,0 +1,109 @@
+# Routing policies
+
+A trip fixes the graph, mode, profile and context for the entire search. The default objective is elapsed time. The router minimizes weight, breaking ties by duration and then distance. Changing a profile or the weather input requires a new query. RR v2 keeps the same graph for all of them.
+
+Start with the [Monaco bicycle example](../examples/monaco-bike.json) and the [build instructions](../README.md#try-monaco). On the pinned Monaco extract the default bike trip takes 224,990 ms. The example reduces travel on secondary streets and adds five left-turn waits. It takes 262,692 ms and has a weight of 297,939. These are illustrative estimates.
+
+## Supplying a policy
+
+Pass a [schema 1 request](../schemas/route-request-v1.json) with `--request trip.json`. Alternatively, pass the nested `profile` and `context` objects as separate JSON files with the coordinate flags.
+
+```sh
+target/release/rustroute route data/out/monaco.rr \
+  --from 7.4212,43.7379 --to 7.4281,43.7412 --connected \
+  --profile bike.json --context trip-context.json --explain
+```
+
+Each JSON file is limited to 1 MiB. The inline request requires a mode. With flags, the mode defaults to the profile base or to car when both are omitted. An explicit mode must match the profile base. A Rust caller can deserialize `Profile` and `TripContext`, call `graph.policy(&profile, &context)?` once and reuse the result for multiple `route`, `route_vertices` and `snap` calls.
+
+A standalone `bike.json` can include named polygons. The example coordinates use longitude first.
+
+```json
+{
+  "schema": 1,
+  "base": "bike",
+  "zones": {
+    "slow": [[7.423, 43.738], [7.425, 43.738], [7.425, 43.740], [7.423, 43.740]]
+  },
+  "rules": [
+    {"id": "slow-zone", "when": {"field": "zone", "eq": "slow"}, "speed_cap_kph": 12},
+    {"id": "gravel", "when": {"field": "surface", "eq": "gravel"}, "weight_factor": 1.4},
+    {"id": "avoid-uturn", "when": {"field": "turn", "eq": "uturn"}, "penalty_ms": 15000},
+    {"id": "steps", "when": {"field": "highway", "eq": "steps"}, "forbid": true}
+  ]
+}
+```
+
+## Matching rules
+
+A profile has up to 64 ordered rules. IDs are unique, nonblank and at most 64 UTF-8 bytes. Omitted IDs become `rule-1`, `rule-2` and so on. Each `when` uses exactly one of `eq`, `in` (1–64 values) or `missing: true`. Matching is exact and case sensitive. Text values are limited to 128 UTF-8 bytes.
+
+| Field | Values |
+|---|---|
+| `highway`, `surface`, `smoothness`, `tracktype`, `toll`, `lit`, `junction` | OSM tag strings. Only these fields support `missing`. |
+| `way` | Integer OSM way ID, covering all its segments and directions |
+| `facility` | `cycleway` for a dedicated way, then `track` or `lane` for recognized cycleway tags on either side. The fallback is `mixed_traffic`. This is a coarse way classification without lane or side selection. |
+| `turn` | `straight`, `left`, `right` or `uturn` at entry to the outgoing arc. The angle comes from adjacent shape pieces. Under 30° counts as straight and 150° or more counts as a U-turn. The first traversal has no turn. |
+| `zone` | A named simple polygon. A rule applies to the whole graph segment if any part of its shape intersects or touches the polygon, even on a partial traversal. |
+
+Use up to 16 zones, each with 3–256 WGS84 positions. The last point connects to the first automatically. Holes, self-intersections and edges crossing the antimeridian are unsupported. Each zone must be used. Supplying an undefined name fails validation.
+
+## Cost and access
+
+| Action | Effect |
+|---|---|
+| `forbid: true` | Remove the movement. This action must stand alone. |
+| `speed_factor` | Multiply estimated speed by a factor from 0.001 to 1. |
+| `speed_cap_kph` | Cap the resulting speed at 1–255 whole km/h. The lowest matching cap wins. |
+| `weight_factor` | Multiply the travel contribution to weight by a factor from 0.001 to 100. |
+| `delay_ms` | Add a physical wait to duration and weight. |
+| `penalty_ms` | Add a preference penalty to weight only. |
+
+All matching rules contribute. A prohibition wins, and no rule can grant access. Snapping and component selection filter out ineligible roads. The search also checks arrival history, barriers and legal turns. A trip can begin or end inside a destination-only network. It may use contiguous restricted segments before its first public segment and after its last public segment. Delivery access requires `purpose: "delivery"`. Private access remains closed unless a more specific OSM mode tag grants it.
+
+Factors multiply in rule order using six decimal places, rounded half up. Validation assumes any subset might match. The minimum combined speed and weight factors are 0.001, and the maximum combined weight factor is 1,000. Delays and penalties are nonnegative 32-bit integer milliseconds, summed once per matching directed segment traversal, including partial traversals. A way can be split at several junctions.
+
+For a uniform segment, compute travel time from distance and effective speed. Compute travel weight from that time before rounding. Take differences of rounded cumulative values at the two stations for each component, then add delays to both and penalties to weight. At 36 km/h, 100 m takes 10,000 ms. A factor of 1.4 gives 14,000 weight units. A further 2,000 ms physical wait produces 12,000 ms duration and 16,000 weight.
+
+## Trip context
+
+A standalone `trip-context.json` can contain any of the following options. Supply the instant and time zone together.
+
+```json
+{
+  "purpose": "general",
+  "instant": "2026-06-08T06:30:00Z",
+  "timezone": "Europe/Monaco",
+  "wet": false,
+  "strict": false
+}
+```
+
+- `purpose` defaults to `general`. The other supported value is `delivery`.
+- `instant` is an RFC 3339 timestamp with offset. The bundled IANA database converts it to civil time in `timezone`. An explicit OSM `timezone` tag on a relevant object takes precedence. The router does not infer time-zone boundaries.
+- `wet` is an optional observation. Missing weather and clock inputs mean unknown. All conditions use one fixed snapshot, including on long routes.
+- Supported conditions include `wet`, weekdays and ranges such as `Mo-Fr,Su`, a single time interval such as `22:00-06:00`, or both weekday and time. Time ranges include the start and exclude the end. An overnight interval belongs to the weekday it starts on. In semicolon-separated clauses the last matching value wins.
+- Supported keys cover common access tags on ways and gates, one-way direction, car speed limits and switching a single turn restriction on or off with `none`. For example, `access:conditional=no @ (wet)` and `restriction:conditional=no_left_turn @ (Mo-Fr 07:00-09:00)`. Full opening-hours syntax, public holidays and changes between different turn kinds are outside this subset.
+- Unknown conditions on supported access, direction and speed keys close the affected movements. An uncertain turn rule stays active if its sequence was resolved. Check `coverage` for counts and example OSM IDs. Road counts use shared classes, and turn counts use resolved sequences. Graph diagnostics separately count incomplete imports, including unsupported relations that cannot be enforced.
+- `strict: true` rejects the entire query for missing references, incomplete or unsupported turn relations or unresolved conditions for the selected mode anywhere in the graph. The separate `build --strict` check rejects any nonzero import diagnostic, including the presence of conditional tags.
+
+## Reading results and errors
+
+A successful result includes a GeoJSON line, snaps and per-traversal costs. See the [response fields](../README.md#how-points-are-matched). With `explain: true` or `--explain`, each traversal includes source facts, matching rule IDs, turn class, destination-only status, base and effective speeds, weight factor, delay and penalty. At junctions on the chosen route, `rejected` lists outgoing graph arcs excluded by the current policy or turn history and any matched ban IDs.
+
+After CLI argument parsing, a failed route exits with a nonzero status and writes a [schema 1 error](../schemas/route-error-v1.json) to stdout. Failed searches leave any existing output file intact. Use the code for program logic. Human-readable messages can change.
+
+```json
+{"schema": 1, "error": {"code": "no_path", "message": "finding route: no path between locations"}}
+```
+
+| Code | Meaning |
+|---|---|
+| `invalid_request` | Invalid input file, schema, coordinates, profile or context |
+| `graph_error` | Graph could not be opened or validated |
+| `rebuild_required` | A policy needs attributes absent from an RR v1 file |
+| `incomplete_coverage` | Strict routing rejected the graph or context |
+| `no_origin_snap`, `no_destination_snap` | No eligible segment within the requested radius at that end |
+| `no_path` | No legal connection between the selected endpoints |
+| `search_error` | Search failed, for example on arithmetic overflow |
+| `output_error` | Could not safely publish the requested output |
