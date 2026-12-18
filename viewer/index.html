@@ -63,7 +63,7 @@
   <div class="row"><label></label><label style="flex:1"><input id="connected" type="checkbox" checked> connected snapping</label></div>
   <div class="row"><label for="base">Base</label><select id="base"></select></div>
   <p class="hint">Click to place <b>A</b>, then <b>B</b>. Drag the pins to reroute. Shift-click moves A.
-    Drop a route JSON from <code>rustroute route -o</code> onto the map to show it.
+    Drop a route JSON from <code>rustroute route -o</code> or a GeoJSON FeatureCollection onto the map to show it.
     <button class="link" id="clear">Clear</button></p>
   <div id="stats"></div>
 </div>
@@ -107,6 +107,7 @@
   for (const k of Object.keys(BASES)) $('base').add(new Option(k, k));
   $('base').value = BASES.custom ? 'custom' : 'positron';
   const map = new maplibregl.Map({ container: 'map', style: BASES[$('base').value], center: CENTERS.monaco, zoom: 14, hash: false });
+  window.viewerMap = map; // for viewer/shoot.mjs
   map.addControl(new maplibregl.NavigationControl(), 'top-right');
   map.addControl(new maplibregl.ScaleControl(), 'bottom-right');
 
@@ -124,7 +125,43 @@
       paint: { 'circle-radius': 2, 'circle-color': '#fff', 'circle-stroke-color': ['get', 'color'], 'circle-stroke-width': 1 } });
     map.addLayer({ id: 'snap-points', type: 'circle', source: 'snaps', filter: ['==', ['geometry-type'], 'Point'],
       paint: { 'circle-radius': 4, 'circle-color': '#fff', 'circle-stroke-color': '#333', 'circle-stroke-width': 2 } });
+    // Any GeoJSON FeatureCollection, e.g. the OR-Tools example output. Lines are coloured by
+    // `vehicle`, points labelled by `stop`.
+    map.addSource('overlay', { type: 'geojson', data: state.overlay ?? empty });
+    const palette = ['match', ['get', 'vehicle'], 0, '#e8590c', 1, '#1971c2', 2, '#2f9e44', 3, '#9c36b5', '#495057'];
+    map.addLayer({ id: 'overlay-casing', type: 'line', source: 'overlay', filter: ['==', ['geometry-type'], 'LineString'],
+      layout: { 'line-join': 'round', 'line-cap': 'round' }, paint: { 'line-color': '#fff', 'line-width': 8 } });
+    map.addLayer({ id: 'overlay-lines', type: 'line', source: 'overlay', filter: ['==', ['geometry-type'], 'LineString'],
+      layout: { 'line-join': 'round', 'line-cap': 'round' }, paint: { 'line-color': palette, 'line-width': 4 } });
+    map.addLayer({ id: 'overlay-points', type: 'circle', source: 'overlay', filter: ['==', ['geometry-type'], 'Point'],
+      paint: { 'circle-radius': ['case', ['has', 'depot'], 9, 6], 'circle-color': ['case', ['has', 'depot'], '#212529', '#fff'],
+        'circle-stroke-color': '#212529', 'circle-stroke-width': 2 } });
+    map.addLayer({ id: 'overlay-labels', type: 'symbol', source: 'overlay', filter: ['==', ['geometry-type'], 'Point'],
+      layout: { 'text-field': ['get', 'stop'], 'text-size': 12, 'text-offset': [0, 1.2], 'text-anchor': 'top',
+        'text-font': ['Noto Sans Bold'] },
+      paint: { 'text-color': '#212529', 'text-halo-color': '#fff', 'text-halo-width': 1.5 } });
     if (state.route) draw(state.route);
+  }
+
+  function showOverlay(fc, name) {
+    state.overlay = fc;
+    map.getSource('overlay')?.setData(fc);
+    const coords = fc.features.flatMap(f => f.geometry.type === 'Point' ? [f.geometry.coordinates] : f.geometry.coordinates ?? []);
+    if (coords.length) {
+      const b = coords.reduce((b, p) => b.extend(p), new maplibregl.LngLatBounds(coords[0], coords[0]));
+      map.fitBounds(b, { padding: { top: 60, bottom: 60, left: 320, right: 60 }, maxZoom: 17, duration: 0 });
+    }
+    const legs = fc.features.filter(f => f.geometry.type === 'LineString');
+    const vehicles = [...new Set(legs.map(f => f.properties?.vehicle))].filter(v => v !== undefined);
+    $('stats').innerHTML = `<div class="big">${escape(name)}</div>
+      <div class="muted">${legs.length} legs${vehicles.length ? `, ${vehicles.length} vehicles` : ''}</div>
+      ${vehicles.map(v => {
+        const mine = legs.filter(f => f.properties.vehicle === v);
+        const s = mine.reduce((t, f) => t + (f.properties.duration_ms ?? 0), 0) / 1000;
+        return `<div><span style="color:${['#e8590c', '#1971c2', '#2f9e44', '#9c36b5'][v] ?? '#495057'}">●</span>
+          vehicle ${v}: ${mine.map(f => escape(f.properties.from)).join(' → ')} → ${escape(mine.at(-1)?.properties.to ?? '')}
+          <span class="muted">(${Math.floor(s / 60)} min ${Math.round(s % 60)} s driving)</span></div>`;
+      }).join('')}`;
   }
   // A style change drops our layers; put them back.
   map.on('style.load', addOverlay);
@@ -248,6 +285,7 @@
     if (!file) return;
     try {
       const r = JSON.parse(await file.text());
+      if (r.type === 'FeatureCollection') return showOverlay(r, file.name);
       if (r.geometry?.type !== 'LineString' || !r.snaps) throw new Error('not a rustroute route JSON');
       state.seq++; // ignore any in-flight request
       place('a', r.snaps[0].location); place('b', r.snaps[1].location);
@@ -276,6 +314,17 @@
   if (init.b) place('b', init.b);
   if (!init.a) flyToGraph();
   if (map.loaded()) update(); else map.once('load', () => update());
+  // ?overlay=<file in data/out> shows a saved FeatureCollection, e.g. ortools-vrp.geojson.
+  if (params.get('overlay')) {
+    try {
+      const res = await fetch('/out/' + encodeURIComponent(params.get('overlay')));
+      if (!res.ok) throw new Error((await res.json()).error ?? res.statusText);
+      const fc = await res.json();
+      if (map.loaded()) showOverlay(fc, params.get('overlay')); else map.once('load', () => showOverlay(fc, params.get('overlay')));
+    } catch (err) {
+      $('stats').innerHTML = `<div class="err">overlay: ${escape(err.message)}</div>`;
+    }
+  }
 </script>
 </body>
 </html>

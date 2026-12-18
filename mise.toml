@@ -39,9 +39,13 @@ depends = ["lint"]
 run = "cargo test --workspace"
 
 [tasks."smoke:monaco"]
-description = "Compare spilled and in-memory builds, validate the graph and route in all modes"
+description = "Compare spilled and in-memory builds, route in all modes and cross-check exports with matrices"
 depends = ["data:monaco"]
-run = "python3 bench/measure.py data/in/monaco.osm.pbf 7.4212,43.7379 7.4281,43.7412 --sort-mib 1 --compare"
+run = [
+  "python3 bench/measure.py data/in/monaco.osm.pbf 7.4212,43.7379 7.4281,43.7412 --sort-mib 1 --compare",
+  "target/release/rustroute build data/in/monaco.osm.pbf -o data/out/monaco.rr",
+  "python3 bench/export_check.py data/out/monaco.rr",
+]
 
 [tasks."bench:romania"]
 description = "Measure graph construction and three Bucharest routes"
@@ -51,3 +55,12 @@ run = "python3 bench/measure.py data/in/romania.osm.pbf 26.0975,44.435 26.0874,4
 [tasks.viewer]
 description = "Route viewer on :8090: MapLibre map that routes against the graphs in data/out/"
 run = ["cargo build --release", "python3 viewer/serve.py"]
+
+[tasks."example:ortools"]
+description = "Solve a two-van Monaco delivery problem with OR-Tools on a rustroute matrix, then replay it"
+depends = ["data:monaco"]
+run = [
+  "cargo build --release",
+  "test -f data/out/monaco.rr || target/release/rustroute build data/in/monaco.osm.pbf -o data/out/monaco.rr",
+  "mise x uv@0.13.13 -- uv run --no-project --python 3.13 --with ortools==9.15.6755 python examples/ortools/vrp.py data/out/monaco.rr",
+]

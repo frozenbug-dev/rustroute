@@ -36,21 +36,24 @@ pub struct Traversal {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
-enum State {
+pub(super) enum State {
     Start,
     Arrival(ArcId, u32, Phase),
-    Goal,
+    Goal(u32),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Default)]
-struct Cost {
-    weight: u64,
-    ms: u64,
-    mm: u64,
+/// Totals for one path, compared by weight, then duration, then distance.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Default, Serialize)]
+pub struct Cost {
+    pub weight: u64,
+    #[serde(rename = "duration_ms")]
+    pub ms: u64,
+    #[serde(rename = "distance_mm")]
+    pub mm: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Step {
+pub(super) struct Step {
     arc: ArcId,
     start: u32,
     end: u32,
@@ -59,19 +62,103 @@ struct Step {
 }
 
 #[derive(Debug)]
-struct Label {
+pub(super) struct Label {
     cost: Cost,
     previous: State,
     step: Option<Step>,
 }
 
-#[derive(Default)]
-struct Search {
-    queue: BinaryHeap<Reverse<(Cost, State)>>,
-    labels: HashMap<State, Label>,
+/// Where a search keeps its best known cost per state. Routes keep back pointers;
+/// matrices keep costs only, in a dense per-arc table for the common history-free case.
+pub(super) trait Labels {
+    fn cost(&self, state: State) -> Option<Cost>;
+    fn record(&mut self, to: State, cost: Cost, from: State, step: Option<Step>);
 }
 
-impl Search {
+impl Labels for HashMap<State, Label> {
+    fn cost(&self, state: State) -> Option<Cost> {
+        self.get(&state).map(|l| l.cost)
+    }
+    fn record(&mut self, to: State, cost: Cost, previous: State, step: Option<Step>) {
+        self.insert(
+            to,
+            Label {
+                cost,
+                previous,
+                step,
+            },
+        );
+    }
+}
+
+/// Reusable cost-only labels for many-target searches.
+#[derive(Debug)]
+pub(super) struct Lean {
+    dense: Vec<Cost>,
+    touched: Vec<u32>,
+    sparse: HashMap<State, Cost>,
+    goals: Vec<Option<Cost>>,
+}
+
+const UNSET: Cost = Cost {
+    weight: u64::MAX,
+    ms: u64::MAX,
+    mm: u64::MAX,
+};
+
+impl Lean {
+    pub(super) fn new(arcs: usize) -> Self {
+        Self {
+            dense: vec![UNSET; arcs],
+            touched: Vec::new(),
+            sparse: HashMap::new(),
+            goals: Vec::new(),
+        }
+    }
+    fn reset(&mut self, targets: usize) {
+        for &i in &self.touched {
+            self.dense[i as usize] = UNSET;
+        }
+        self.touched.clear();
+        self.sparse.clear();
+        self.goals.clear();
+        self.goals.resize(targets, None);
+    }
+}
+
+impl Labels for Lean {
+    fn cost(&self, state: State) -> Option<Cost> {
+        match state {
+            State::Arrival(arc, 0, Phase::Public) => {
+                Some(self.dense[arc.0 as usize]).filter(|c| *c != UNSET)
+            }
+            State::Goal(i) => self.goals[i as usize],
+            _ => self.sparse.get(&state).copied(),
+        }
+    }
+    fn record(&mut self, to: State, cost: Cost, _: State, _: Option<Step>) {
+        match to {
+            State::Arrival(arc, 0, Phase::Public) => {
+                let slot = &mut self.dense[arc.0 as usize];
+                if *slot == UNSET {
+                    self.touched.push(arc.0);
+                }
+                *slot = cost;
+            }
+            State::Goal(i) => self.goals[i as usize] = Some(cost),
+            _ => {
+                self.sparse.insert(to, cost);
+            }
+        }
+    }
+}
+
+struct Search<L> {
+    queue: BinaryHeap<Reverse<(Cost, State)>>,
+    labels: L,
+}
+
+impl<L: Labels> Search<L> {
     fn relax(&mut self, from: State, to: State, base: Cost, step: Option<Step>) -> Result<()> {
         let cost = if let Some(step) = step {
             Cost {
@@ -88,20 +175,15 @@ impl Search {
         } else {
             base
         };
-        if self.labels.get(&to).is_none_or(|old| cost < old.cost) {
-            self.labels.insert(
-                to,
-                Label {
-                    cost,
-                    previous: from,
-                    step,
-                },
-            );
+        if self.labels.cost(to).is_none_or(|old| cost < old) {
+            self.labels.record(to, cost, from, step);
             self.queue.push(Reverse((cost, to)));
         }
         Ok(())
     }
+}
 
+impl Search<HashMap<State, Label>> {
     fn result(
         &self,
         policy: &Policy<'_>,
@@ -111,8 +193,8 @@ impl Search {
     ) -> Route {
         let graph = policy.graph;
         let mode = policy.mode;
-        let cost = self.labels[&State::Goal].cost;
-        let mut state = State::Goal;
+        let cost = self.labels[&State::Goal(0)].cost;
+        let mut state = State::Goal(0);
         let mut trace = Vec::new();
         while state != State::Start {
             let label = &self.labels[&state];
@@ -246,15 +328,55 @@ impl Policy<'_> {
         locations: [[f64; 2]; 2],
         explain: bool,
     ) -> Result<Route> {
-        let mut search = Search::default();
+        let mut search = Search {
+            queue: BinaryHeap::new(),
+            labels: HashMap::new(),
+        };
+        let (settled, found) = self.explore(&mut search, from, &[to])?;
+        if found == 0 {
+            bail!(RouteError::NoPath)
+        }
+        Ok(search.result(self, locations, settled, explain))
+    }
+
+    /// Least-weight totals from one position to each target, or `None` if unreachable.
+    pub(super) fn costs(
+        &self,
+        scratch: &mut Lean,
+        from: Position,
+        targets: &[Position],
+    ) -> Result<Vec<Option<Cost>>> {
+        scratch.reset(targets.len());
+        let mut search = Search {
+            queue: BinaryHeap::new(),
+            labels: std::mem::replace(scratch, Lean::new(0)),
+        };
+        let result = self.explore(&mut search, from, targets);
+        *scratch = search.labels;
+        result?;
+        Ok(scratch.goals.clone())
+    }
+
+    /// Settle states until every target goal is settled or the queue empties.
+    fn explore<L: Labels>(
+        &self,
+        search: &mut Search<L>,
+        from: Position,
+        targets: &[Position],
+    ) -> Result<(usize, usize)> {
         search.relax(State::Start, State::Start, Cost::default(), None)?;
         let mut settled = 0;
+        let mut found = 0;
         while let Some(Reverse((cost, state))) = search.queue.pop() {
-            if search.labels[&state].cost != cost {
+            if search.labels.cost(state) != Some(cost) {
                 continue;
             }
-            if state == State::Goal {
-                return Ok(search.result(self, locations, settled, explain));
+            if let State::Goal(_) = state {
+                found += 1;
+                if found == targets.len() {
+                    break;
+                }
+                continue;
             }
             settled += 1;
             let (position, history, phase, incoming) = match state {
@@ -265,11 +387,12 @@ impl Policy<'_> {
                     phase,
                     Some(arc),
                 ),
-                State::Goal => unreachable!(),
+                State::Goal(_) => unreachable!(),
             };
-            if position == to {
-                search.relax(state, State::Goal, cost, None)?;
-                continue;
+            for (i, &to) in targets.iter().enumerate() {
+                if position == to {
+                    search.relax(state, State::Goal(i as u32), cost, None)?;
+                }
             }
             let candidates;
             let arcs = match position {
@@ -311,11 +434,13 @@ impl Policy<'_> {
                         weight,
                     })
                 };
-                if let Position::Interior(id, end) = to
-                    && arc.segment() == id
-                    && (if reverse { end < start } else { end > start })
-                {
-                    search.relax(state, State::Goal, cost, travel(end))?;
+                for (i, &to) in targets.iter().enumerate() {
+                    if let Position::Interior(id, end) = to
+                        && arc.segment() == id
+                        && (if reverse { end < start } else { end > start })
+                    {
+                        search.relax(state, State::Goal(i as u32), cost, travel(end))?;
+                    }
                 }
                 let end = if reverse { 0 } else { segment.length_mm };
                 search.relax(
@@ -326,6 +451,6 @@ impl Policy<'_> {
                 )?;
             }
         }
-        bail!(RouteError::NoPath)
+        Ok((settled, found))
     }
 }

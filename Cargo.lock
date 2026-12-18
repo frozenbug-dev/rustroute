@@ -872,6 +872,7 @@ dependencies = [
  "crc32fast",
  "geo",
  "jiff",
+ "rayon",
  "rstar",
  "serde",
  "serde_json",

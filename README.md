@@ -43,6 +43,16 @@ target/release/rustroute route data/out/monaco.rr \
 
 Open the output in the viewer or inspect `trace[].explanation` to see which rules applied. The router minimizes `weight`. Use `duration_ms` for the estimated travel time. See [routing policies](docs/policies.md) for rule syntax, zones, conditional access, limits and examples. The schema 1 [request](schemas/route-request-v1.json) and [error](schemas/route-error-v1.json) contracts are available as JSON Schema.
 
+### Matrices and exports for optimizers
+
+```sh
+target/release/rustroute matrix data/out/monaco.rr --request examples/monaco-stops.json
+target/release/rustroute export data/out/monaco.rr --view evaluated --mode car -o data/out/monaco-car-states
+mise run example:ortools   # two vans, time windows, OR-Tools, every leg replayed
+```
+
+Matrix cells give weight, duration and distance of one path, with `ok`, `unreachable` or `no_snap` status. Exports are CSV tables of the raw graph (`base`) or of the legal states and transitions for one profile (`evaluated`). See [optimizer interfaces](docs/optimizer.md).
+
 ### See it on a map
 
 ```sh

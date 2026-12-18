@@ -1,6 +1,8 @@
 //! A directed routing graph with shared shapes and turn-aware snapshot search.
 pub mod access;
 mod condition;
+pub mod export;
+mod matrix;
 mod policy;
 mod profile;
 mod search;
@@ -13,9 +15,10 @@ mod turns;
 use access::Facts;
 use anyhow::{Context, Result, ensure};
 pub use condition::{Purpose, TripContext};
-pub use policy::{Coverage, Explanation, Policy, Rejection, RouteError};
+pub use matrix::{Cell, CellStatus, Matrix, State, Transition};
+pub use policy::{Coverage, Explanation, Phase, Policy, Rejection, RouteError};
 pub use profile::{Profile, Turn};
-pub use search::{Route, Traversal};
+pub use search::{Cost, Route, Traversal};
 use serde::{Deserialize, Serialize};
 pub use spatial::Snap;
 pub use turns::{Restriction, TurnCondition};

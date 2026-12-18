@@ -328,3 +328,67 @@ fn connected_queries_keep_custom_access_separate_from_the_default_cache() {
         );
     }
 }
+
+#[test]
+fn matrix_cells_match_pairwise_routes_and_name_failures() {
+    let graph = diamond(false);
+    let coords: Vec<Coord> = graph.vertices().iter().map(|v| v.coord).collect();
+    // A far point cannot snap; vertex 5 is isolated so it snaps nowhere either.
+    let mut stops = coords.clone();
+    stops.push(Coord::from_degrees(10., 10.));
+    let all: Vec<usize> = (0..stops.len()).collect();
+    for mode in [Mode::Car, Mode::Bike] {
+        let policy = graph.default_policy(mode);
+        let m = policy.matrix(&stops, &all, &all, 0.).unwrap();
+        for (i, row) in m.cells.iter().enumerate() {
+            for (j, cell) in row.iter().enumerate() {
+                if i >= coords.len() - 1 || j >= coords.len() - 1 {
+                    assert_eq!(cell.status, CellStatus::NoSnap, "{i}->{j}");
+                    continue;
+                }
+                match graph.route_vertices(VertexId(i as u32), VertexId(j as u32), mode) {
+                    Ok(r) => {
+                        assert_eq!(cell.status, CellStatus::Ok);
+                        let c = cell.cost.unwrap();
+                        assert_eq!(
+                            (c.weight, c.ms, c.mm),
+                            (r.weight, r.duration_ms, r.distance_mm)
+                        );
+                    }
+                    Err(_) => assert_eq!(cell.status, CellStatus::Unreachable, "{i}->{j}"),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn successor_walk_agrees_with_the_router() {
+    // Independent Dijkstra over the public state API, as an embedded solver would run it.
+    use std::collections::{BinaryHeap, HashMap};
+    let graph = diamond(false);
+    for mode in [Mode::Car, Mode::Bike] {
+        let policy = graph.default_policy(mode);
+        let mut best: HashMap<State, u64> = HashMap::new();
+        let mut heap = BinaryHeap::new();
+        policy.departures(VertexId(0), |t| {
+            heap.push(std::cmp::Reverse((t.weight, t.to)));
+        });
+        let mut answer = None;
+        while let Some(std::cmp::Reverse((w, s))) = heap.pop() {
+            if best.contains_key(&s) {
+                continue;
+            }
+            best.insert(s, w);
+            if policy.head(s) == VertexId(4) {
+                answer = Some(w);
+                break;
+            }
+            policy.successors(s, |t| heap.push(std::cmp::Reverse((w + t.weight, t.to))));
+        }
+        let r = graph
+            .route_vertices(VertexId(0), VertexId(4), mode)
+            .unwrap();
+        assert_eq!(answer, Some(r.weight));
+    }
+}

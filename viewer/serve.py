@@ -41,6 +41,8 @@ def main():
                 return self.reply(200, {"graphs": graphs})
             if url.path == "/api/route":
                 return self.route(parse_qs(url.query))
+            if url.path.startswith("/out/"):
+                return self.output(url.path.removeprefix("/out/"))
             return super().do_GET()
 
         def route(self, q):
@@ -68,6 +70,18 @@ def main():
                 msg = lines[-1] if lines else run.stderr.strip()[-500:]
                 return self.reply(422, {"error": msg.removeprefix("Error: ")})
             body = run.stdout.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def output(self, name):
+            # Only JSON results written directly into the graphs directory.
+            files = {p.name: p for p in args.graphs.glob("*") if p.suffix in (".json", ".geojson")}
+            if name not in files:
+                return self.reply(404, {"error": f"no {name!r} in {args.graphs}"})
+            body = files[name].read_bytes()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))

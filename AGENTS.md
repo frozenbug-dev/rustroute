@@ -17,13 +17,14 @@ Cargo workspace, edition 2024, MSRV 1.90 (`rust-version`), `publish = false` eve
 
 | Crate | Role |
 |---|---|
-| `rustroute-core` | Directed graph builder, E7 coordinates, RR storage, OSM access, profiles, snapping, turn restrictions and snapshot Dijkstra |
+| `rustroute-core` | Directed graph builder, E7 coordinates, RR storage, OSM access, profiles, snapping, turn restrictions, snapshot Dijkstra, many-target matrices, the public `State`/successor API and CSV exports |
 | `rustroute-osm` | PBF inspection and survey, road class interning, external sort, graph and restriction extraction |
-| `rustroute-cli` | The `rustroute` binary (clap) with `inspect`, `build`, `validate` and `route`. Synthetic PBF under `tests/fixtures/` |
+| `rustroute-cli` | The `rustroute` binary (clap) with `inspect`, `build`, `validate`, `route`, `matrix` and `export`. Synthetic PBF under `tests/fixtures/` |
 
 Outside `crates/`:
 
-- `viewer/`: `index.html` (MapLibre GL JS 6.19 route viewer) and `serve.py` (stdlib dev server that shells out to the release binary). `mise run viewer` serves it on `:8090`.
+- `viewer/`: `index.html` (MapLibre GL JS 6.19 route viewer), `serve.py` (stdlib dev server that shells out to the release binary; `/out/<file>` serves JSON results from `data/out/`) and `shoot.mjs` (Playwright screenshots into `docs/screenshots/`). `mise run viewer` serves it on `:8090`.
+- `examples/`: request files, `export/shortest.py` (independent Dijkstra over an evaluated export) and `ortools/vrp.py` (`mise run example:ortools`).
 - `.github/workflows/`: `ci.yml` (`mise run check`), `docker.yml` (the image).
 - `data/`: git-ignored. Holds `in/` (downloads) and `out/`.
 
@@ -43,7 +44,8 @@ Tools are managed through mise (`mise.toml`).
 - Segment IDs encode the two possible directed arc IDs as `2 * segment + reverse`. An all-zero speed row means the arc is absent. Speeds are km/h for car, bike and walk. RR v2 rows encode potential adjacency. Use `Graph::policy` to resolve actual access, speeds and profile rules. Source stations always increase with OSM reference order.
 - Search state includes the incoming arc, the longest active restriction prefix and the destination-access phase. Minimize weight, then duration and distance. Suffix links preserve overlapping obligations. Keep the exhaustive interpreter in the core tests independent of the compiled rules.
 - RR v2 is little endian with a CRC32 trailer. Keep the v1 reader for static routes. Keep publication atomic, validate input before indexing and bump the format version for incompatible changes. The sort budget excludes the graph and per-query memory.
-- Keep schema 1 contracts in `schemas/` aligned with the route CLI and the integration tests.
+- Keep schema 1 contracts in `schemas/` aligned with the route and matrix CLI and the integration tests.
+- Route, matrix and export all go through `Policy::transition`. The matrix runs `Policy::explore` with many targets; keep a single search implementation so matrix cells equal routes.
 - Use `python3 crates/rustroute-cli/tests/fixtures/generate.py` to regenerate the synthetic PBF. Ordinary workspace tests need no real extracts.
 
 ## Conventions

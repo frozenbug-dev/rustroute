@@ -72,7 +72,7 @@ struct Request {
     connected: bool,
 }
 
-fn coordinate([lon, lat]: [f64; 2]) -> Result<Coord> {
+pub(super) fn coordinate([lon, lat]: [f64; 2]) -> Result<Coord> {
     ensure!(
         (-180.0..=180.0).contains(&lon) && (-90.0..=90.0).contains(&lat),
         "invalid longitude,latitude"
@@ -108,7 +108,7 @@ struct LineString<'a> {
     coordinates: &'a [[f64; 2]],
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+pub(super) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     const LIMIT: u64 = 1 << 20;
     let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut bytes = Vec::new();
@@ -150,7 +150,7 @@ fn request(args: &RouteArgs) -> Result<Request> {
 
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Failure {
+pub(super) enum Failure {
     GraphError,
     SearchError,
     OutputError,
@@ -161,14 +161,18 @@ impl std::fmt::Display for Failure {
         f.write_str(match self {
             Self::GraphError => "opening graph",
             Self::SearchError => "finding route",
-            Self::OutputError => "writing route",
+            Self::OutputError => "writing output",
             Self::InvalidRequest => "invalid request",
         })
     }
 }
 
 pub(super) fn run(args: &RouteArgs) -> Result<()> {
-    let result = route(args);
+    report(route(args))
+}
+
+/// Print a schema 1 error to stdout for a failed command, then return the failure.
+pub(super) fn report(result: Result<()>) -> Result<()> {
     if let Err(e) = &result {
         let code = if let Some(error) = e.downcast_ref::<RouteError>() {
             json!(error)

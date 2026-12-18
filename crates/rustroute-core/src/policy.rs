@@ -11,8 +11,9 @@ use std::{collections::HashMap, sync::OnceLock};
 
 // A destination-only network may be traversed as a contiguous prefix and/or
 // suffix. Once a trip re-enters it from a public road it must finish there.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
-pub(super) enum Phase {
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
     Origin,
     Public,
     Destination,

@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "rustroute matrix request v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "mode", "stops", "stop_behavior"],
+  "properties": {
+    "schema": {"const": 1},
+    "mode": {"$ref": "route-request-v1.json#/$defs/mode"},
+    "stops": {
+      "type": "array", "minItems": 1,
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["id", "location"],
+        "properties": {
+          "id": {"type": "string", "description": "Caller label, echoed in sources and destinations. Duplicates are allowed."},
+          "location": {"$ref": "route-request-v1.json#/$defs/position"}
+        }
+      }
+    },
+    "sources": {"type": "array", "items": {"type": "integer", "minimum": 0}, "description": "Indices into stops. Defaults to all."},
+    "destinations": {"type": "array", "items": {"type": "integer", "minimum": 0}, "description": "Indices into stops. Defaults to all."},
+    "radius_m": {"type": "number", "minimum": 0, "default": 100},
+    "stop_behavior": {
+      "const": "reset_at_service",
+      "description": "Each leg starts without turn history, as at a service stop where the vehicle may leave in any legal direction."
+    },
+    "context": {"$ref": "route-request-v1.json#/$defs/context"},
+    "profile": {"$ref": "route-request-v1.json#/$defs/profile"}
+  }
+}

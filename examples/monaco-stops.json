@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "mode": "car",
+  "stop_behavior": "reset_at_service",
+  "stops": [
+    {"id": "depot", "location": [7.4212, 43.7379]},
+    {"id": "casino", "location": [7.4281, 43.7412]},
+    {"id": "port-hercule", "location": [7.4236, 43.7351]},
+    {"id": "jardin-exotique", "location": [7.4122, 43.7317]},
+    {"id": "open-sea", "location": [7.4500, 43.7200]}
+  ]
+}

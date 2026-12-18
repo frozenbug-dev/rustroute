@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
+mod matrix;
 mod route;
+use matrix::{ExportArgs, MatrixArgs};
 use route::RouteArgs;
 use rustroute_core::{Graph, SegmentId};
 use rustroute_osm::BuildOptions;
@@ -53,6 +55,10 @@ enum Command {
     Validate { graph: PathBuf },
     /// Find a least-weight path between two longitude,latitude points.
     Route(RouteArgs),
+    /// Compute weight, duration and distance between stops for an optimizer.
+    Matrix(MatrixArgs),
+    /// Write the graph as CSV tables for external solvers.
+    Export(ExportArgs),
 }
 
 fn parent(path: &Path) -> &Path {
@@ -180,5 +186,7 @@ fn main() -> Result<()> {
             write_json(io::stdout().lock(), &summary(&graph))
         }
         Command::Route(args) => route::run(&args),
+        Command::Matrix(args) => matrix::run(&args),
+        Command::Export(args) => matrix::export(&args),
     }
 }

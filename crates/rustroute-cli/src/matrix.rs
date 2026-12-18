@@ -1,0 +1,241 @@
+//! Schema 1 stop matrices and evaluated or base graph exports.
+use super::{
+    parent, protect,
+    route::{Failure, coordinate, read_json, report},
+    write_json,
+};
+use anyhow::{Context, Result, ensure};
+use clap::{Args, ValueEnum};
+use rustroute_core::{CellStatus, Graph, Mode, Profile, Snap, TripContext};
+use serde::{Deserialize, Serialize};
+use std::{io, path::PathBuf};
+
+/// Dense matrices beyond this many cells should be split into row blocks by the caller.
+const MAX_CELLS: usize = 4_000_000;
+
+#[derive(Args)]
+pub(super) struct MatrixArgs {
+    graph: PathBuf,
+    /// Read a schema 1 matrix request in JSON.
+    #[arg(long)]
+    request: PathBuf,
+    /// Write JSON to a file. Defaults to stdout.
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Stop {
+    id: String,
+    location: [f64; 2],
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum StopBehavior {
+    ResetAtService,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    schema: u32,
+    mode: Mode,
+    stops: Vec<Stop>,
+    /// Indices into `stops`. Defaults to all stops.
+    sources: Option<Vec<usize>>,
+    destinations: Option<Vec<usize>>,
+    radius_m: Option<f64>,
+    profile: Option<Profile>,
+    #[serde(default)]
+    context: TripContext,
+    stop_behavior: StopBehavior,
+}
+
+#[derive(Serialize)]
+struct StopOut<'a> {
+    id: &'a str,
+    snap: Option<Snap>,
+}
+
+#[derive(Serialize)]
+struct Response<'a> {
+    schema: u32,
+    mode: Mode,
+    objective: &'static str,
+    stop_behavior: StopBehavior,
+    snapshot: Snapshot,
+    stops: Vec<StopOut<'a>>,
+    sources: Vec<&'a str>,
+    destinations: Vec<&'a str>,
+    weight: Vec<Vec<Option<u64>>>,
+    duration_ms: Vec<Vec<Option<u64>>>,
+    distance_mm: Vec<Vec<Option<u64>>>,
+    status: Vec<Vec<CellStatus>>,
+}
+
+#[derive(Serialize)]
+struct Snapshot {
+    source_sha256: String,
+    graph_format: u32,
+    profile_sha256: String,
+    time_model: &'static str,
+}
+
+pub(super) fn run(args: &MatrixArgs) -> Result<()> {
+    report(matrix(args))
+}
+
+fn matrix(args: &MatrixArgs) -> Result<()> {
+    let mut request: Request = read_json(&args.request)?;
+    ensure!(request.schema == 1, "unsupported request schema");
+    ensure!(!request.stops.is_empty(), "at least one stop is required");
+    let all: Vec<usize> = (0..request.stops.len()).collect();
+    let sources = request.sources.clone().unwrap_or_else(|| all.clone());
+    let destinations = request.destinations.clone().unwrap_or(all);
+    ensure!(
+        sources
+            .iter()
+            .chain(&destinations)
+            .all(|&i| i < request.stops.len()),
+        "stop index out of range"
+    );
+    ensure!(
+        sources.len().saturating_mul(destinations.len()) <= MAX_CELLS,
+        "matrix exceeds {MAX_CELLS} cells; request row blocks"
+    );
+    let coords = request
+        .stops
+        .iter()
+        .map(|s| coordinate(s.location))
+        .collect::<Result<Vec<_>>>()?;
+    let profile = request
+        .profile
+        .take()
+        .unwrap_or_else(|| Profile::new(request.mode));
+    ensure!(profile.base == request.mode, "profile base must match mode");
+    let radius = request.radius_m.unwrap_or(100.);
+    ensure!(radius.is_finite() && radius >= 0., "invalid snap radius");
+    let graph = Graph::open(&args.graph).context(Failure::GraphError)?;
+    let policy = graph.policy(&profile, &request.context)?;
+    let m = policy
+        .matrix(&coords, &sources, &destinations, radius)
+        .context(Failure::SearchError)?;
+    let pick = |f: fn(&rustroute_core::Cost) -> u64| {
+        m.cells
+            .iter()
+            .map(|row| row.iter().map(|c| c.cost.as_ref().map(f)).collect())
+            .collect()
+    };
+    let response = Response {
+        schema: 1,
+        mode: request.mode,
+        objective: "weight",
+        stop_behavior: request.stop_behavior,
+        snapshot: Snapshot {
+            source_sha256: graph.source_sha256(),
+            graph_format: graph.format_version(),
+            profile_sha256: profile.digest(),
+            time_model: "snapshot",
+        },
+        stops: request
+            .stops
+            .iter()
+            .zip(&m.snaps)
+            .map(|(s, &snap)| StopOut { id: &s.id, snap })
+            .collect(),
+        sources: sources
+            .iter()
+            .map(|&i| request.stops[i].id.as_str())
+            .collect(),
+        destinations: destinations
+            .iter()
+            .map(|&i| request.stops[i].id.as_str())
+            .collect(),
+        weight: pick(|c| c.weight),
+        duration_ms: pick(|c| c.ms),
+        distance_mm: pick(|c| c.mm),
+        status: m
+            .cells
+            .iter()
+            .map(|row| row.iter().map(|c| c.status).collect())
+            .collect(),
+    };
+    (|| {
+        if let Some(output) = &args.output {
+            protect(&args.graph, output)?;
+            protect(&args.request, output)?;
+            let mut file = tempfile::NamedTempFile::new_in(parent(output))?;
+            write_json(&mut file, &response)?;
+            file.persist(output)?;
+            Ok(())
+        } else {
+            write_json(io::stdout().lock(), &response)
+        }
+    })()
+    .context(Failure::OutputError)
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub(super) enum View {
+    /// Topology, attributes and restriction sequences, without evaluating a policy.
+    Base,
+    /// Legal states and transitions for one mode, profile and context.
+    Evaluated,
+}
+
+#[derive(Args)]
+pub(super) struct ExportArgs {
+    graph: PathBuf,
+    #[arg(long, value_enum)]
+    view: View,
+    /// Mode for the evaluated view. Defaults to the profile base, else car.
+    #[arg(long, value_parser = ["car", "bike", "walk"])]
+    mode: Option<String>,
+    /// Schema 1 routing profile for the evaluated view.
+    #[arg(long)]
+    profile: Option<PathBuf>,
+    /// Trip context for the evaluated view.
+    #[arg(long)]
+    context: Option<PathBuf>,
+    /// Output directory. It is replaced atomically.
+    #[arg(short, long)]
+    output: PathBuf,
+}
+
+pub(super) fn export(args: &ExportArgs) -> Result<()> {
+    protect(&args.graph, &args.output)?;
+    let graph = Graph::open(&args.graph)?;
+    match args.view {
+        View::Base => {
+            ensure!(
+                args.mode.is_none() && args.profile.is_none() && args.context.is_none(),
+                "--mode, --profile and --context apply to the evaluated view"
+            );
+            graph.export_base(&args.output)?;
+        }
+        View::Evaluated => {
+            let profile: Option<Profile> = args.profile.as_deref().map(read_json).transpose()?;
+            let mode = match args.mode.as_deref() {
+                Some("bike") => Mode::Bike,
+                Some("walk") => Mode::Walk,
+                Some("car") => Mode::Car,
+                _ => profile.as_ref().map_or(Mode::Car, |p| p.base),
+            };
+            let profile = profile.unwrap_or_else(|| Profile::new(mode));
+            ensure!(profile.base == mode, "profile base must match mode");
+            let context: TripContext = args
+                .context
+                .as_deref()
+                .map(read_json)
+                .transpose()?
+                .unwrap_or_default();
+            let policy = graph.policy(&profile, &context)?;
+            policy.export_evaluated(&args.output, &profile, &context)?;
+        }
+    }
+    let manifest = std::fs::read_to_string(args.output.join("manifest.json"))?;
+    let tables: serde_json::Value = serde_json::from_str(&manifest)?;
+    write_json(io::stdout().lock(), &tables["tables"])
+}
