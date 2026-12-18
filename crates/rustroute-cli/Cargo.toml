@@ -1,0 +1,22 @@
+[package]
+name = "rustroute-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "rustroute"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+mimalloc.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+rustroute-osm.workspace = true
+
+[lints]
+workspace = true
