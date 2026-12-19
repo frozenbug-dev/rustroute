@@ -66,4 +66,4 @@ Contraction hierarchies or landmarks (ALT) would cut long queries further. They 
 
 ## The viewer
 
-`python3 viewer/serve.py --serve romania=http://127.0.0.1:8091` sends that graph's routes to a running server instead of starting the CLI for each one. It falls back to the CLI when the server's live setting differs from the viewer's toggle or when a fixed instant is asked for. A live Bucharest route with steps and lanes takes about 0.1 s that way instead of 1.4 s.
+`RUSTROUTE_SERVE=romania=http://127.0.0.1:8091 mise run viewer` sends that graph's routes to a running server instead of starting the CLI for each one. It falls back to the CLI when the server's live setting differs from the viewer's toggle or when a fixed instant is asked for. A live Bucharest route with steps and lanes takes about 0.1 s that way instead of 1.4 s.

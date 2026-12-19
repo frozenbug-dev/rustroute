@@ -1,6 +1,7 @@
 [tools]
 rust = { version = "latest", components = "rustfmt,clippy" }
 taplo = "latest"
+node = "26"
 cargo-deny = "latest"
 
 [tasks."data:monaco"]
@@ -54,8 +55,14 @@ depends = ["data:romania"]
 run = "python3 bench/measure.py data/in/romania.osm.pbf 26.0975,44.435 26.0874,44.446"
 
 [tasks.viewer]
-description = "Route viewer on :8090: MapLibre map that routes against the graphs in data/out/"
-run = ["cargo build --release", "python3 viewer/serve.py"]
+description = "Route viewer on :8090 (TanStack Start): routes against the graphs in data/out/, review and export routes"
+dir = "viewer"
+run = ["cargo build --release", "npm ci --no-fund --no-audit", "npm run dev"]
+
+[tasks."viewer:check"]
+description = "Typecheck and build the viewer"
+dir = "viewer"
+run = ["npm ci --no-fund --no-audit", "npm run typecheck", "npm run build"]
 
 [tasks."example:ortools"]
 description = "Solve a two-van Monaco delivery problem with OR-Tools on a rustroute matrix, then replay it"

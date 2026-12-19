@@ -23,7 +23,7 @@ Cargo workspace, edition 2024, MSRV 1.90 (`rust-version`), `publish = false` eve
 
 Outside `crates/`:
 
-- `viewer/`: `index.html` (MapLibre GL JS 6.19 route viewer), `serve.py` (stdlib dev server that shells out to the release binary, or forwards to `rustroute serve` with `--serve NAME=URL`; `/out/<file>` serves JSON results from `data/out/`) and `shoot.mjs` (Playwright screenshots into `docs/screenshots/`). `mise run viewer` serves it on `:8090`.
+- `viewer/`: a TanStack Start app (TanStack Query, React Aria Components, MapLibre 6 through `@vis.gl/react-maplibre`). `src/server/rustroute.server.ts` shells out to the release binary or forwards to `rustroute serve` (`RUSTROUTE_SERVE=NAME=URL,...`) and writes review reports to `data/out/reports/`; `src/routes/index.tsx` is the page and keeps its state in search params; `/out/<file>` serves JSON results from `data/out/`. `shoot.mjs` takes Playwright screenshots into `docs/screenshots/`. `mise run viewer` serves it on `:8090`; `mise run viewer:check` typechecks and builds it (not part of `mise run check`). A review report (`schema: rustroute-review/1`) holds the request, the flagged arcs with their OSM ways, lane choices and steps, dropped points, notes and the full route JSON, plus a PNG of the map.
 - `compose.yaml`: Martin serving `../rustile` street tiles, styles and sprites on `:3001` for the viewer's `rustile` base.
 - `examples/`: request files, `live/bucharest.json` (a sample feed), `predict/bucharest-typical.json` (typical speeds), `trip/old-town.json` (park and walk), `export/shortest.py` (independent Dijkstra over an evaluated export) and `ortools/vrp.py` (`mise run example:ortools`).
 - `.github/workflows/`: `ci.yml` (`mise run check`), `docker.yml` (the image).
