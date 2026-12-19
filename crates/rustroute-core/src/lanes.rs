@@ -213,6 +213,42 @@ struct Options {
     /// The way also carries traffic the other way: its line is the road's centre, not
     /// this carriageway's.
     two_way: bool,
+    /// For a walk, the strip on the left of travel, used where the outside of a ring is on
+    /// that side.
+    walk_left: Option<Candidate>,
+}
+
+/// Where a pedestrian walks along a road, on its left and on its right looking along
+/// travel: the sidewalk or path strip on that side, else just inside that edge.
+fn walk_sides(s: &CrossSection, order: &[usize], reverse: bool) -> [Option<Candidate>; 2] {
+    let candidate = |i: usize, edge: f64| {
+        let centre = if reverse { -s.offset(i) } else { s.offset(i) };
+        let inset = if edge == 0. {
+            0.
+        } else {
+            edge * (s.parts[i].width / 2. - EDGE_M).max(0.)
+        };
+        Candidate {
+            strip: i,
+            offset: centre + inset,
+            kind: s.parts[i].strip,
+            turn: None,
+            closed: false,
+        }
+    };
+    let walkable = |i: &&usize| matches!(s.parts[**i].strip, Strip::Sidewalk | Strip::Path);
+    let left = order
+        .iter()
+        .find(walkable)
+        .map(|&i| candidate(i, 0.))
+        .or_else(|| order.first().map(|&i| candidate(i, -1.)));
+    let right = order
+        .iter()
+        .rev()
+        .find(walkable)
+        .map(|&i| candidate(i, 0.))
+        .or_else(|| order.last().map(|&i| candidate(i, 1.)));
+    [left, right]
 }
 
 fn tagged(facts: &Facts) -> bool {
@@ -230,11 +266,13 @@ impl Policy<'_> {
                 lanes: vec![],
                 tagged: false,
                 two_way: false,
+                walk_left: None,
             };
         };
         let section = CrossSection::read(facts);
         let mut lanes = Vec::new();
         let mut two_way = false;
+        let mut walk_left = None;
         if let Some(s) = &section {
             let dir = if arc.reverse() {
                 Direction::Backward
@@ -283,27 +321,9 @@ impl Policy<'_> {
                     }
                 }
                 Mode::Walk => {
-                    let mut walk = pick(&|k| matches!(k, Strip::Sidewalk | Strip::Path));
-                    // Either sidewalk will do; draw the one on the right.
-                    walk.drain(..walk.len().saturating_sub(1));
-                    // Without one, the pedestrian keeps to the right edge of the road.
-                    if walk.is_empty()
-                        && let Some(&i) = order.last()
-                    {
-                        let centre = if arc.reverse() {
-                            -s.offset(i)
-                        } else {
-                            s.offset(i)
-                        };
-                        walk.push(Candidate {
-                            strip: i,
-                            offset: centre + (s.parts[i].width / 2. - EDGE_M).max(0.),
-                            kind: s.parts[i].strip,
-                            turn: None,
-                            closed: false,
-                        });
-                    }
-                    walk
+                    let [left, right] = walk_sides(s, &order, arc.reverse());
+                    walk_left = left;
+                    right.into_iter().collect()
                 }
             };
             // Every lane in this direction, bus lanes included, as `*:lanes` counts them.
@@ -321,6 +341,7 @@ impl Policy<'_> {
             lanes,
             tagged: tagged(facts),
             two_way,
+            walk_left,
         }
     }
 
@@ -329,11 +350,58 @@ impl Policy<'_> {
     pub fn lane_path(&self, route: &Route) -> LanePath {
         let graph = self.graph;
         let n = route.trace.len();
-        let options: Vec<Options> = route
+        let mut options: Vec<Options> = route
             .trace
             .iter()
             .map(|t| self.lane_options(t.arc))
             .collect();
+        // A pedestrian round a ring keeps to its outside, whichever way round it walks:
+        // the side away from the centre, which the turn of the whole pass gives. That is
+        // the traffic's right where it drives on the right and its left elsewhere.
+        if self.mode == Mode::Walk {
+            let ring: Vec<bool> = route
+                .trace
+                .iter()
+                .map(|t| graph.roundabout(t.arc))
+                .collect();
+            let lat = route
+                .geometry
+                .first()
+                .map_or(0., |p| p[1].to_radians().cos());
+            let mut i = 0;
+            while i < n {
+                if !ring[i] {
+                    i += 1;
+                    continue;
+                }
+                let end = (i..n).find(|&k| !ring[k]).unwrap_or(n);
+                let first = if i == 0 { 0 } else { route.ends[i - 1] };
+                let last = route.ends[end - 1].min(route.geometry.len() - 1);
+                let xy: Vec<[f64; 2]> = route.geometry[first..=last]
+                    .iter()
+                    .map(|p| [p[0] * lat, p[1]])
+                    .collect();
+                let turn: f64 = xy
+                    .windows(3)
+                    .map(|w| {
+                        let (u, v) = (
+                            [w[1][0] - w[0][0], w[1][1] - w[0][1]],
+                            [w[2][0] - w[1][0], w[2][1] - w[1][1]],
+                        );
+                        (u[0] * v[1] - u[1] * v[0]).atan2(u[0] * v[0] + u[1] * v[1])
+                    })
+                    .sum();
+                // Turning right: the centre is on the right, the outside on the left.
+                if turn < -0.1 {
+                    for o in &mut options[i..end] {
+                        if let Some(left) = o.walk_left.take() {
+                            o.lanes = vec![left];
+                        }
+                    }
+                }
+                i = end;
+            }
+        }
         let width = |i: usize| options[i].lanes.len().max(1);
         let keep_right = KEEP_RIGHT[self.mode as usize];
         let keep_right_km = KEEP_RIGHT_PER_KM[self.mode as usize];
