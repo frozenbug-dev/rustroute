@@ -1,12 +1,13 @@
 //! Schema 1 stop matrices and evaluated or base graph exports.
 use super::{
+    live::LiveFlags,
     parent, protect,
     route::{Failure, coordinate, read_json, report},
     write_json,
 };
 use anyhow::{Context, Result, ensure};
 use clap::{Args, ValueEnum};
-use rustroute_core::{CellStatus, Graph, Mode, Profile, Snap, TripContext};
+use rustroute_core::{CellStatus, Graph, Mode, Profile, Snap, TripContext, live::Report};
 use serde::{Deserialize, Serialize};
 use std::{io, path::PathBuf};
 
@@ -19,6 +20,8 @@ pub(super) struct MatrixArgs {
     /// Read a schema 1 matrix request in JSON.
     #[arg(long)]
     request: PathBuf,
+    #[command(flatten)]
+    live: LiveFlags,
     /// Write JSON to a file. Defaults to stdout.
     #[arg(short, long)]
     output: Option<PathBuf>,
@@ -81,6 +84,8 @@ struct Snapshot {
     graph_format: u32,
     profile_sha256: String,
     time_model: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live: Option<Report>,
 }
 
 pub(super) fn run(args: &MatrixArgs) -> Result<()> {
@@ -119,6 +124,7 @@ fn matrix(args: &MatrixArgs) -> Result<()> {
     ensure!(radius.is_finite() && radius >= 0., "invalid snap radius");
     let graph = Graph::open(&args.graph).context(Failure::GraphError)?;
     let policy = graph.policy(&profile, &request.context)?;
+    let (policy, live) = args.live.attach(&graph, policy, &request.context)?;
     let m = policy
         .matrix(&coords, &sources, &destinations, radius)
         .context(Failure::SearchError)?;
@@ -138,6 +144,7 @@ fn matrix(args: &MatrixArgs) -> Result<()> {
             graph_format: graph.format_version(),
             profile_sha256: profile.digest(),
             time_model: "snapshot",
+            live,
         },
         stops: request
             .stops
@@ -199,6 +206,8 @@ pub(super) struct ExportArgs {
     /// Trip context for the evaluated view.
     #[arg(long)]
     context: Option<PathBuf>,
+    #[command(flatten)]
+    live: LiveFlags,
     /// Output directory. It is replaced atomically.
     #[arg(short, long)]
     output: PathBuf,
@@ -210,8 +219,11 @@ pub(super) fn export(args: &ExportArgs) -> Result<()> {
     match args.view {
         View::Base => {
             ensure!(
-                args.mode.is_none() && args.profile.is_none() && args.context.is_none(),
-                "--mode, --profile and --context apply to the evaluated view"
+                args.mode.is_none()
+                    && args.profile.is_none()
+                    && args.context.is_none()
+                    && args.live.live.is_none(),
+                "--mode, --profile, --context and --live apply to the evaluated view"
             );
             graph.export_base(&args.output)?;
         }
@@ -232,6 +244,7 @@ pub(super) fn export(args: &ExportArgs) -> Result<()> {
                 .transpose()?
                 .unwrap_or_default();
             let policy = graph.policy(&profile, &context)?;
+            let (policy, _) = args.live.attach(&graph, policy, &context)?;
             policy.export_evaluated(&args.output, &profile, &context)?;
         }
     }

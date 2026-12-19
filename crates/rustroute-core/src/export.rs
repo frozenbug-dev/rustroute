@@ -82,6 +82,8 @@ struct Manifest<'a> {
     mode: Option<crate::Mode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     context: Option<&'a crate::TripContext>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live: Option<&'a crate::live::Report>,
     time_model: &'static str,
     units: Units,
     coordinates: &'static str,
@@ -299,6 +301,9 @@ fn manifest(
         mode: policy.map(|p| p.0.mode),
         context: policy.map(|p| p.2),
         time_model: "snapshot",
+        live: policy
+            .and_then(|p| p.0.live())
+            .map(crate::live::Live::report),
         units: UNITS,
         coordinates: "WGS84 lat_e7/lon_e7 integers",
         diagnostics: graph.diagnostics(),

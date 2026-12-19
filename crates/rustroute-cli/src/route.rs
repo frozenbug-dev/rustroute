@@ -1,10 +1,10 @@
 //! Schema 1 file and flag interfaces share validation and response handling.
-use super::{parent, protect, write_json};
+use super::{live::LiveFlags, parent, protect, write_json};
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use rustroute_core::{
     Coord, Coverage, Diagnostics, Graph, Mode, Profile, RouteError, Snap, Traversal, TripContext,
-    guidance::Step,
+    guidance::Step, live::Report,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -50,6 +50,8 @@ pub(super) struct RouteArgs {
     /// Include turn-by-turn steps, intersections and lane guidance.
     #[arg(long)]
     steps: bool,
+    #[command(flatten)]
+    live: LiveFlags,
     /// Write JSON to a file. Defaults to stdout.
     #[arg(short, long)]
     output: Option<PathBuf>,
@@ -106,6 +108,8 @@ struct Response<'a> {
     trace: &'a [Traversal],
     #[serde(skip_serializing_if = "Option::is_none")]
     legs: Option<[Leg; 1]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live: Option<Report>,
     settled: usize,
 }
 
@@ -219,6 +223,7 @@ fn route(args: &RouteArgs) -> Result<()> {
     ensure!(radius.is_finite() && radius >= 0., "invalid snap radius");
     let graph = Graph::open(&args.graph).context(Failure::GraphError)?;
     let policy = graph.policy(&profile, &request.context)?;
+    let (policy, live) = args.live.attach(&graph, policy, &request.context)?;
     let result = policy
         .route(
             from,
@@ -255,6 +260,7 @@ fn route(args: &RouteArgs) -> Result<()> {
                 steps: policy.directions(&result),
             }]
         }),
+        live,
         settled: result.settled,
     };
     publish(args, &response).context(Failure::OutputError)

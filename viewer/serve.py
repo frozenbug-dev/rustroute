@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, urlparse
 ROOT = Path(__file__).resolve().parent.parent
 COORD = re.compile(r"^-?\d+(\.\d+)?,-?\d+(\.\d+)?$")
 MODES = {"car", "bike", "walk"}
+INSTANT = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d)?Z$")
 
 
 def main():
@@ -38,9 +39,13 @@ def main():
             url = urlparse(self.path)
             if url.path == "/api/graphs":
                 graphs = sorted(p.stem for p in args.graphs.glob("*.rr"))
-                return self.reply(200, {"graphs": graphs})
+                # A live store for graph X lives in data/out/X.live/ (see `rustroute live`).
+                live = [g for g in graphs if (args.graphs / f"{g}.live").is_dir()]
+                return self.reply(200, {"graphs": graphs, "live": live})
             if url.path == "/api/route":
                 return self.route(parse_qs(url.query))
+            if url.path == "/api/live":
+                return self.live(parse_qs(url.query))
             if url.path.startswith("/out/"):
                 return self.output(url.path.removeprefix("/out/"))
             return super().do_GET()
@@ -63,9 +68,35 @@ def main():
                 cmd += ["--radius-m", radius]
             if one("connected") == "1":
                 cmd.append("--connected")
+            if one("live") == "1":
+                flags = self.live_flags(graph, one("at"))
+                if flags is None:
+                    return self.reply(400, {"error": "no live store or bad instant"})
+                cmd += flags
+            self.run(cmd)
+
+        def live_flags(self, graph, at):
+            store = args.graphs / f"{graph}.live"
+            if not store.is_dir() or (at and not INSTANT.match(at)):
+                return None
+            return ["--live", str(store)] + (["--live-at", at] if at else [])
+
+        def live(self, q):
+            graph, at = q.get("graph", [None])[0], q.get("at", [None])[0]
+            names = {p.stem: p for p in args.graphs.glob("*.rr")}
+            flags = self.live_flags(graph, at) if graph in names else None
+            if flags is None:
+                return self.reply(400, {"error": "unknown graph, no live store or bad instant"})
+            self.run([str(args.bin), "live", "show", str(names[graph])] + flags)
+
+        def run(self, cmd):
             run = subprocess.run(cmd, capture_output=True, text=True,
                                  env={"RUST_LOG": "warn", "PATH": "/usr/bin:/bin"})
             if run.returncode != 0:
+                try:
+                    return self.reply(422, {"error": json.loads(run.stdout)["error"]["message"]})
+                except (ValueError, KeyError, TypeError):
+                    pass
                 lines = [l for l in run.stderr.strip().splitlines() if l.startswith("Error")]
                 msg = lines[-1] if lines else run.stderr.strip()[-500:]
                 return self.reply(422, {"error": msg.removeprefix("Error: ")})

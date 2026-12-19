@@ -2,12 +2,16 @@
 use crate::{
     ArcId, Graph, Mode, Profile, SegmentId, TripContext, VertexId,
     access::{self, Access, Facts, Tags},
+    live::Live,
     profile::{self, Metric, Program, Turn},
     turns::Turns,
 };
 use anyhow::{Result, ensure};
 use serde::Serialize;
-use std::{collections::HashMap, sync::OnceLock};
+use std::{
+    collections::HashMap,
+    sync::{Arc, OnceLock},
+};
 
 // A destination-only network may be traversed as a contiguous prefix and/or
 // suffix. Once a trip re-enters it from a public road it must finish there.
@@ -78,6 +82,7 @@ pub(super) enum Denied {
     Restriction,
     Destination,
     Profile(u64),
+    Closed,
 }
 
 impl Denied {
@@ -88,6 +93,7 @@ impl Denied {
             Self::Restriction => "turn_restriction",
             Self::Destination => "destination_only",
             Self::Profile(_) => "profile",
+            Self::Closed => "live_closure",
         }
     }
 }
@@ -104,6 +110,11 @@ pub struct Explanation {
     pub weight_factor: f64,
     pub delay_ms: u64,
     pub penalty_ms: u64,
+    /// Live observations that changed this traversal.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub live: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub wet: bool,
 }
 
 #[derive(Debug)]
@@ -124,6 +135,7 @@ pub struct Policy<'g> {
     nodes: HashMap<i64, bool>,
     turns: Option<Turns>,
     coverage: Coverage,
+    live: Option<Arc<Live>>,
 }
 
 #[derive(Debug)]
@@ -227,6 +239,7 @@ impl Graph {
             turns,
             private_components: (!built_in).then(OnceLock::new),
             coverage,
+            live: None,
         })
     }
 
@@ -241,6 +254,19 @@ impl Policy<'_> {
         &self.coverage
     }
 
+    /// Evaluate every movement against a pinned live snapshot compiled for this graph.
+    #[must_use]
+    pub fn with_live(mut self, live: Arc<Live>) -> Self {
+        // Closures change connectivity, so never share the mode's component cache.
+        self.private_components = Some(OnceLock::new());
+        self.live = Some(live);
+        self
+    }
+
+    pub fn live(&self) -> Option<&Live> {
+        self.live.as_deref()
+    }
+
     pub(super) fn pass(&self, id: VertexId) -> bool {
         let v = self.graph.vertices()[id.0 as usize];
         v.pass & self.mode.bit() != 0 || self.nodes.get(&v.node).copied().unwrap_or(false)
@@ -251,6 +277,12 @@ impl Policy<'_> {
     }
 
     pub(super) fn eligible(&self, id: SegmentId) -> bool {
+        if let Some(live) = &self.live
+            && live.closed(id.arc(false), self.mode)
+            && live.closed(id.arc(true), self.mode)
+        {
+            return false;
+        }
         // Preferences, caps and delays cannot change whether a point is snappable.
         if !self.program.has_bans {
             let segment = &self.graph.segments()[id.0 as usize];
@@ -282,11 +314,22 @@ impl Policy<'_> {
         if base == 0 {
             return Err(Denied::Access);
         }
+        if self.live.as_ref().is_some_and(|l| l.closed(arc, self.mode)) {
+            return Err(Denied::Closed);
+        }
         let mask = mask | self.program.dynamic(self.graph, incoming, arc);
-        let metric = self
+        let mut metric = self
             .program
             .apply(mask, base)
             .ok_or(Denied::Profile(mask))?;
+        if let Some(live) = &self.live {
+            metric.speed = live.speed(self.graph, arc, self.mode, metric.speed).max(1);
+            if let Some(prev) = incoming
+                && let Some(turn) = live.turn(prev, arc, self.mode)
+            {
+                metric.delay += turn.map_err(|()| Denied::Closed)?;
+            }
+        }
         Ok(Movement {
             metric,
             destination,
@@ -352,6 +395,12 @@ impl Policy<'_> {
             weight_factor: metric.weight as f64 / profile::SCALE as f64,
             delay_ms: metric.delay,
             penalty_ms: metric.penalty,
+            live: self
+                .live
+                .as_ref()
+                .map(|l| l.sources(arc).to_vec())
+                .unwrap_or_default(),
+            wet: self.live.as_ref().is_some_and(|l| l.is_wet(arc.segment())),
         }
     }
 }

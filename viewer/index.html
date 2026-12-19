@@ -73,6 +73,7 @@
   </div>
   <div class="row"><label for="radius">Radius</label><input id="radius" type="number" min="1" value="100"> m</div>
   <div class="row"><label></label><label style="flex:1"><input id="connected" type="checkbox" checked> connected snapping</label></div>
+  <div class="row" id="live-row" hidden><label></label><label style="flex:1"><input id="live" type="checkbox"> live traffic <span id="live-info" class="muted"></span></label></div>
   <div class="row"><label for="base">Base</label><select id="base"></select></div>
   <p class="hint">Click to place <b>A</b>, then <b>B</b>. Drag the pins to reroute. Shift-click moves A.
     Drop a route JSON from <code>rustroute route -o</code> or a GeoJSON FeatureCollection onto the map to show it.
@@ -106,7 +107,8 @@
     const h = new URLSearchParams(location.hash.slice(1));
     const pt = s => s?.split(',').map(Number).filter(Number.isFinite);
     const a = pt(h.get('a')), b = pt(h.get('b'));
-    return { graph: h.get('graph'), mode: h.get('mode'), a: a?.length === 2 ? a : null, b: b?.length === 2 ? b : null };
+    return { graph: h.get('graph'), mode: h.get('mode'), a: a?.length === 2 ? a : null, b: b?.length === 2 ? b : null,
+      live: h.get('live') === '1', at: h.get('at') };
   }
   function writeHash() {
     const h = new URLSearchParams();
@@ -115,6 +117,8 @@
     const f = p => p.map(v => v.toFixed(6)).join(',');
     if (state.a) h.set('a', f(state.a));
     if (state.b) h.set('b', f(state.b));
+    if (state.live) h.set('live', '1');
+    if (state.live && state.at) h.set('at', state.at);
     const v = new URLSearchParams(location.hash.slice(1)).get('view');
     if (v) h.set('view', v);
     if (new URLSearchParams(location.hash.slice(1)).has('step')) h.set('step', new URLSearchParams(location.hash.slice(1)).get('step'));
@@ -175,6 +179,13 @@
 
   function addOverlay() {
     if (map.getSource('route')) return;
+    // Live closures (red) and slowed arcs (orange) from `rustroute live show`, under the route.
+    map.addSource('live', { type: 'geojson', data: state.liveData ?? empty });
+    map.addLayer({ id: 'live-casing', type: 'line', source: 'live', layout: { 'line-join': 'round', 'line-cap': 'round' },
+      paint: { 'line-color': '#fff', 'line-width': ['interpolate', ['linear'], ['zoom'], 12, 5, 18, 14] } });
+    map.addLayer({ id: 'live', type: 'line', source: 'live', layout: { 'line-join': 'round', 'line-cap': 'round' },
+      paint: { 'line-color': ['get', 'stroke'], 'line-width': ['interpolate', ['linear'], ['zoom'], 12, 3, 18, 10],
+        'line-dasharray': ['case', ['==', ['get', 'kind'], 'closure'], ['literal', [1, 1]], ['literal', [1, 0]]] } });
     map.addSource('route', { type: 'geojson', data: empty });
     map.addSource('snaps', { type: 'geojson', data: empty });
     map.addLayer({ id: 'snap-lines', type: 'line', source: 'snaps', filter: ['==', ['geometry-type'], 'LineString'],
@@ -266,8 +277,20 @@
   }
   $('modes').onclick = e => { if (e.target.dataset.mode) { setMode(e.target.dataset.mode); update(); } };
   $('connected').onchange = $('radius').onchange = () => update();
+  $('live').onchange = () => { state.live = $('live').checked; update(); };
+  async function refreshLive() {
+    const data = state.live ? await (await fetch('/api/live?' + new URLSearchParams(
+      { graph: state.graph, ...(state.at ? { at: state.at } : {}) }))).json() : empty;
+    state.liveData = data.features ? data : empty;
+    map.getSource('live')?.setData(state.liveData);
+    const r = data.live;
+    $('live-info').textContent = r ? `rev ${r.revision}: ${r.closed_arcs} closed, ${r.speed_arcs} slowed` +
+      (r.wet_segments ? `, rain on ${r.wet_segments}` : '') + (r.quarantined.length ? `, ${r.quarantined.length} unmatched` : '') : '';
+  }
   $('graph').onchange = () => {
     state.graph = $('graph').value; state.fitted = false;
+    $('live-row').hidden = !state.liveGraphs?.includes(state.graph);
+    if ($('live-row').hidden) { state.live = false; $('live').checked = false; }
     if (!state.a) flyToGraph();
     update();
   };
@@ -284,7 +307,9 @@
     const q = new URLSearchParams({
       graph: state.graph, mode: state.mode, from: state.a.join(','), to: state.b.join(','),
       connected: $('connected').checked ? '1' : '0', radius_m: String(Math.max(1, Math.round($('radius').value || 100))),
+      ...(state.live ? { live: '1', ...(state.at ? { at: state.at } : {}) } : {}),
     });
+    refreshLive().catch(err => { $('live-info').textContent = err.message; });
     $('stats').innerHTML = '<span class="muted">Routing…</span>';
     try {
       const res = await fetch('/api/route?' + q);
@@ -345,6 +370,7 @@
     $('stats').innerHTML = `
       <div class="big">${km} km · ${dur}</div>
       <div class="muted">${r.mode}, avg ${kmh} km/h · ${r.settled.toLocaleString()} states settled</div>
+      ${r.live ? `<div class="muted">live revision ${r.live.revision} at ${escape(r.live.effective_time)}</div>` : ''}
       <div class="muted">snaps: A ${r.snaps[0].distance_m.toFixed(1)} m, B ${r.snaps[1].distance_m.toFixed(1)} m off-network</div>
       ${issues.length ? `<div class="warn">Graph diagnostics: ${issues.map(escape).join(', ')}</div>` : ''}
       ${stepList(r)}
@@ -420,11 +446,15 @@
   const init = readHash();
   setMode(MODE_COLOR[init.mode] ? init.mode : 'car');
   try {
-    const { graphs } = await (await fetch('/api/graphs')).json();
+    const { graphs, live = [] } = await (await fetch('/api/graphs')).json();
+    state.liveGraphs = live;
     for (const g of graphs) $('graph').add(new Option(g, g));
     if (!graphs.length) $('stats').innerHTML = '<div class="err">No graphs in data/out/. Run <code>rustroute build</code> first.</div>';
     state.graph = graphs.includes(init.graph) ? init.graph : graphs[0] ?? null;
     $('graph').value = state.graph ?? '';
+    state.live = init.live && live.includes(state.graph); state.at = init.at;
+    $('live').checked = state.live;
+    $('live-row').hidden = !live.includes(state.graph);
   } catch {
     $('stats').innerHTML = '<div class="err">No API: start the viewer with <code>mise run viewer</code>. Dropping a route JSON still works.</div>';
   }

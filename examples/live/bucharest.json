@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "source": "example-city-feed",
+  "issued_at": "2026-12-19T07:00:00Z",
+  "observations": [
+    {
+      "id": "roadworks-berzei",
+      "type": "closure",
+      "modes": ["car"],
+      "way": 231253159,
+      "direction": "forward",
+      "valid_from": "2026-12-19T07:00:00Z",
+      "valid_until": "2026-12-19T18:00:00Z",
+      "reason": "roadworks"
+    },
+    {
+      "id": "queue-kogalniceanu",
+      "type": "speed",
+      "modes": ["car"],
+      "way": 170778293,
+      "direction": "forward",
+      "speed_kmh": 8,
+      "observed_at": "2026-12-19T07:55:00Z",
+      "valid_until": "2026-12-19T09:00:00Z"
+    },
+    {
+      "id": "rain-bucharest",
+      "type": "weather",
+      "bbox": [25.95, 44.35, 26.25, 44.54],
+      "precipitation_mm_h": 3.5,
+      "valid_from": "2026-12-19T06:00:00Z",
+      "valid_until": "2026-12-19T12:00:00Z"
+    }
+  ]
+}

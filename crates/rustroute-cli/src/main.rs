@@ -5,8 +5,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
+mod live;
 mod matrix;
 mod route;
+use live::LiveArgs;
 use matrix::{ExportArgs, MatrixArgs};
 use route::RouteArgs;
 use rustroute_core::{Graph, SegmentId};
@@ -59,6 +61,8 @@ enum Command {
     Matrix(MatrixArgs),
     /// Write the graph as CSV tables for external solvers.
     Export(ExportArgs),
+    /// Publish, inspect and roll back live traffic, closure and weather revisions.
+    Live(LiveArgs),
 }
 
 fn parent(path: &Path) -> &Path {
@@ -188,5 +192,6 @@ fn main() -> Result<()> {
         Command::Route(args) => route::run(&args),
         Command::Matrix(args) => matrix::run(&args),
         Command::Export(args) => matrix::export(&args),
+        Command::Live(args) => live::run(&args),
     }
 }

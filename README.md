@@ -61,6 +61,16 @@ target/release/rustroute route data/out/monaco.rr --from 7.4212,43.7379 --to 7.4
 
 `--steps` (or `"steps": true` in a request) adds legs with maneuvers, roundabout exits, intersections and lane guidance from `turn:lanes`. Lane tags only guide: turn restrictions decide the route, and a lane tag that contradicts it is reported as a conflict. See [directions](docs/directions.md).
 
+### Live traffic, closures and weather
+
+```sh
+target/release/rustroute live publish examples/live/bucharest.json --store data/out/romania.live --graph data/out/romania.rr
+target/release/rustroute route data/out/romania.rr --from 26.0975,44.435 --to 26.0874,44.446 --mode car \
+  --live data/out/romania.live --live-at 2026-12-19T08:00:00Z
+```
+
+Feeds of speeds, closures, turn delays and rain are merged into numbered revisions that are published atomically and can be rolled back. A route, matrix or export pins one revision and one instant. Live data never grants access, and observations that do not match the graph are quarantined. See [live costs](docs/live.md).
+
 ### See it on a map
 
 ```sh
