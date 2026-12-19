@@ -132,7 +132,9 @@ struct Class {
 /// infrastructure: riding in mixed traffic weighs more per second, so a cycleway wins over
 /// a somewhat shorter road. Never below 1, so A* stays admissible.
 fn bias(mode: Mode, facts: &Facts) -> u64 {
-    let factor = if mode != Mode::Bike || facts.get("bicycle").is_some_and(|v| v == "designated") {
+    let factor = if mode == Mode::Walk {
+        walk_bias(facts)
+    } else if mode != Mode::Bike || facts.get("bicycle").is_some_and(|v| v == "designated") {
         1.
     } else {
         match profile::facility(facts) {
@@ -146,6 +148,47 @@ fn bias(mode: Mode, facts: &Facts) -> u64 {
         }
     };
     (factor * profile::SCALE as f64).round() as u64
+}
+
+/// A pedestrian keeps to sidewalks and footways: a road whose sidewalk is mapped as its
+/// own way (`sidewalk=separate`, `foot=use_sidepath`) weighs much more, so the route
+/// takes that way and only crosses or briefly follows the road where nothing else
+/// connects. A road with its sidewalk on the way's tags is walked on that sidewalk.
+fn walk_bias(facts: &Facts) -> f64 {
+    let highway = facts.get("highway").map_or("", String::as_str);
+    if matches!(
+        highway,
+        "footway" | "pedestrian" | "path" | "steps" | "corridor" | "living_street" | "track"
+    ) {
+        return 1.;
+    }
+    if facts.get("foot").is_some_and(|v| v == "use_sidepath") {
+        return 2.;
+    }
+    let sides: Vec<&str> = [
+        "sidewalk",
+        "sidewalk:both",
+        "sidewalk:left",
+        "sidewalk:right",
+    ]
+    .iter()
+    .filter_map(|k| facts.get(*k).map(String::as_str))
+    .collect();
+    let minor = matches!(highway, "residential" | "unclassified" | "service" | "road");
+    if sides
+        .iter()
+        .any(|v| matches!(*v, "both" | "left" | "right" | "yes"))
+    {
+        1.
+    } else if sides.contains(&"separate") {
+        1.6
+    } else if sides.iter().any(|v| matches!(*v, "no" | "none")) {
+        if minor { 1.2 } else { 1.5 }
+    } else if minor {
+        1.1
+    } else {
+        1.3
+    }
 }
 
 #[derive(Debug)]

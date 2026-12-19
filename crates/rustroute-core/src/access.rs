@@ -232,6 +232,14 @@ impl<'a> Tags<'a> {
                 Mode::Bike.bit() | Mode::Walk.bit()
             }
             Some("stile" | "turnstile" | "kissing_gate") => Mode::Walk.bit(),
+            // Kerbs sit where sidewalks meet crossings: a pedestrian steps over any of
+            // them, a bike rolls over all but a raised one, a car only over a flush or
+            // lowered one (a driveway).
+            Some("kerb") => match self.get("kerb") {
+                Some("flush" | "lowered" | "no") => ALL,
+                Some("raised") => Mode::Walk.bit(),
+                _ => Mode::Bike.bit() | Mode::Walk.bit(),
+            },
             Some(_) => 0,
         }
     }
@@ -508,6 +516,17 @@ mod tests {
         let tags = Tags(&[("barrier", "gate"), ("access", "private"), ("foot", "yes")]);
         assert_eq!(tags.pass(), Mode::Walk.bit());
         assert_eq!(Tags(&[("barrier", "wall")]).pass(), 0);
+    }
+    #[test]
+    fn kerbs_pass_by_height() {
+        let kerb = |k: &'static str| Tags(&[("barrier", "kerb"), ("kerb", k)]).pass();
+        assert_eq!(kerb("lowered"), ALL);
+        assert_eq!(kerb("flush"), ALL);
+        assert_eq!(kerb("raised"), Mode::Walk.bit());
+        assert_eq!(
+            Tags(&[("barrier", "kerb")]).pass(),
+            Mode::Bike.bit() | Mode::Walk.bit()
+        );
     }
     #[test]
     fn unresolved_direction_keeps_the_other_direction_and_modes_open() {

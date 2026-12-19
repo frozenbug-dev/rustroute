@@ -37,6 +37,8 @@ const KEEP_RIGHT: [f64; 3] = [0.05, 1., 0.];
 const KEEP_RIGHT_PER_KM: [f64; 3] = [1., 0., 0.];
 /// A lane further than this from every lane across a straight join has ended there.
 const GONE_M: f64 = 2.2;
+/// A pedestrian on a road without a sidewalk walks this far inside its right edge.
+const EDGE_M: f64 = 0.5;
 /// How far back arrows still tell which lanes carry on where a road narrows straight on.
 const CARRY_MM: u64 = 100_000;
 /// Strips closer than this across a join count as the same position.
@@ -284,6 +286,23 @@ impl Policy<'_> {
                     let mut walk = pick(&|k| matches!(k, Strip::Sidewalk | Strip::Path));
                     // Either sidewalk will do; draw the one on the right.
                     walk.drain(..walk.len().saturating_sub(1));
+                    // Without one, the pedestrian keeps to the right edge of the road.
+                    if walk.is_empty()
+                        && let Some(&i) = order.last()
+                    {
+                        let centre = if arc.reverse() {
+                            -s.offset(i)
+                        } else {
+                            s.offset(i)
+                        };
+                        walk.push(Candidate {
+                            strip: i,
+                            offset: centre + (s.parts[i].width / 2. - EDGE_M).max(0.),
+                            kind: s.parts[i].strip,
+                            turn: None,
+                            closed: false,
+                        });
+                    }
                     walk
                 }
             };
