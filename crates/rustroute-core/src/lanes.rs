@@ -19,22 +19,34 @@ const CHANGE: f64 = 1.;
 /// A change needs this much road; shorter traversals pay extra per change.
 const CHANGE_ROOM_MM: u64 = 30_000;
 const LATE_CHANGE: f64 = 2.;
+/// On a ring, where ways are short and spiralling out is expected.
+const RING_CHANGE_ROOM_MM: u64 = 10_000;
 /// Car keeps right except to pass or turn; a bike on the carriageway keeps far right.
 const KEEP_RIGHT: [f64; 3] = [0.05, 1., 0.];
 /// Per lane away from the side of an untagged left or right turn.
 const SIDE: f64 = 3.;
-/// Per lane away from the roundabout lane for the remaining sweep, per traversal.
-const RING_LANE: f64 = 2.;
+/// Per lane inside the deepest lane the remaining roundabout sweep calls for, per traversal.
+const RING_LANE: f64 = 1.;
+/// Per lane further out than that: allowed, but the further round, the further in.
+const RING_OUTSIDE: f64 = 0.5;
+/// Per lane lost crossing a junction into a narrower road on the turn side: the lane
+/// counted from that side does not exist, so the change belongs before the junction.
+const SQUEEZE: f64 = 4.;
 /// Lateral distance over which a drawn lane change is spread.
 const CHANGE_DRAW_M: f64 = 25.;
 /// Cut back on each side of a junction whose drawn ends do not meet, replaced by a curve.
-const JOIN_M: f64 = 6.;
-const JOIN_STEPS: usize = 8;
+const JOIN_M: f64 = 8.;
+const JOIN_STEPS: usize = 12;
+/// Spacing of the drawn lane-change curve.
+const CHANGE_SAMPLE_M: f64 = 1.5;
+/// Heading change between neighbouring strips that is drawn as a curve even if they meet.
+const JOIN_BEND_DEG: f64 = 15.;
 
-/// The lane to hold on each ring traversal: the further round, the further in. The sweep
-/// from entry to exit (right-hand traffic) picks the lane counted from the outside,
-/// `ceil(sweep / 360 * lanes)`, held for the whole pass; the exit junction then joins it to
-/// the exit road. `None` off rings and on a ring the route never leaves.
+/// The deepest lane each ring traversal should use (right-hand traffic): the further the
+/// exit, the further in. The remaining sweep to the exit picks the lane counted from the
+/// outside, `ceil(sweep / 360 * lanes)`, so the vehicle spirals out as the exit nears and
+/// changes lanes inside the ring rather than across the exit. `None` off rings and on a
+/// ring the route never leaves.
 fn ring_targets(
     graph: &crate::Graph,
     route: &Route,
@@ -43,29 +55,27 @@ fn ring_targets(
 ) -> Vec<Option<usize>> {
     let n = route.trace.len();
     let mut out = vec![None; n];
-    for first in 0..n {
-        if !ring[first] || (first > 0 && ring[first - 1]) {
+    for i in 0..n {
+        let width = lanes(i);
+        if !ring[i] || width < 2 {
             continue;
         }
-        let Some(exit) = (first + 1..n).find(|&k| !ring[k]) else {
+        let Some(exit) = (i + 1..n).find(|&k| !ring[k]) else {
             continue;
         };
-        // Net turning from the first ring traversal to the exit road, right positive.
-        let mut turn = 0.;
-        for k in first..exit {
+        // Net turning from the middle of this traversal to the exit road, right positive.
+        let first = route.trace[i].arc;
+        let mut turn = signed(graph.arrival(first) - graph.departure(first)) / 2.;
+        turn += signed(graph.departure(route.trace[i + 1].arc) - graph.arrival(first));
+        for k in i + 1..exit {
             let arc = route.trace[k].arc;
             turn += signed(graph.arrival(arc) - graph.departure(arc));
             turn += signed(graph.departure(route.trace[k + 1].arc) - graph.arrival(arc));
         }
         // Leaving at once is a quarter right turn; each degree of left turning adds sweep.
         let sweep = (90. - turn).clamp(0., 360.);
-        for (i, slot) in out.iter_mut().enumerate().take(exit).skip(first) {
-            let width = lanes(i);
-            if width >= 2 {
-                let from_outside = ((sweep / 360. * width as f64).ceil() as usize).clamp(1, width);
-                *slot = Some(width - from_outside);
-            }
-        }
+        let from_outside = ((sweep / 360. * width as f64).ceil() as usize).clamp(1, width);
+        out[i] = Some(width - from_outside);
     }
     out
 }
@@ -277,15 +287,44 @@ impl Policy<'_> {
                 cost
             })
             .collect();
-        // Natural lane on traversal i + 1 when leaving traversal i in lane j.
+        let ring_cost = |target: Option<usize>, k: usize| {
+            target.map_or(0., |t| {
+                if k < t {
+                    RING_LANE * (t - k) as f64
+                } else {
+                    RING_OUTSIDE * (k - t) as f64
+                }
+            })
+        };
+        let angle_at = |i: usize| {
+            signed(graph.departure(route.trace[i + 1].arc) - graph.arrival(route.trace[i].arc))
+        };
+        // Lanes lost leaving traversal i in lane j: the same lane counted from the turn side
+        // does not exist on the next road.
+        let squeeze = |i: usize, j: usize| -> usize {
+            let (from, to) = (width(i), width(i + 1));
+            if from <= to || options[i + 1].lanes.is_empty() {
+                return 0;
+            }
+            let angle = angle_at(i);
+            if angle > 30. || (ring[i] && !ring[i + 1]) {
+                (from - 1 - j).saturating_sub(to - 1)
+            } else if angle < -30. {
+                j.saturating_sub(to - 1)
+            } else {
+                0
+            }
+        };
+        // Natural lane on traversal i + 1 when leaving traversal i in lane j: the same lane,
+        // counted from the side of the turn.
         let entry = |i: usize, j: usize| -> usize {
             let (from, to) = (width(i), width(i + 1));
             if from == to {
                 return j;
             }
-            let angle =
-                signed(graph.departure(route.trace[i + 1].arc) - graph.arrival(route.trace[i].arc));
-            if angle > 30. {
+            let angle = angle_at(i);
+            // Leaving a ring is a right turn whatever the bend at the exit node.
+            if angle > 30. || (ring[i] && !ring[i + 1]) {
                 (to - 1).saturating_sub(from - 1 - j)
             } else if angle < -30. {
                 j.min(to - 1)
@@ -299,19 +338,18 @@ impl Policy<'_> {
             let k = natural.abs_diff(j) as f64;
             let t = &route.trace[i];
             let room = u64::from(t.start_mm.abs_diff(t.end_mm));
-            k * CHANGE
-                + if room < CHANGE_ROOM_MM {
-                    k * LATE_CHANGE
-                } else {
-                    0.
-                }
+            // Ring ways are short by nature and spiralling out is expected there.
+            let needed = if ring[i] {
+                RING_CHANGE_ROOM_MM
+            } else {
+                CHANGE_ROOM_MM
+            };
+            k * CHANGE + if room < needed { k * LATE_CHANGE } else { 0. }
         };
         // Viterbi over traversals.
         let mut best: Vec<Vec<f64>> = vec![
             (0..width(0))
-                .map(|j| {
-                    prefer(0, j) + ring_lane[0].map_or(0., |t| RING_LANE * t.abs_diff(j) as f64)
-                })
+                .map(|j| prefer(0, j) + ring_cost(ring_lane[0], j))
                 .collect(),
         ];
         let mut back: Vec<Vec<usize>> = vec![vec![0; width(0)]];
@@ -322,9 +360,11 @@ impl Policy<'_> {
                 let leave = score + arrows[i][j];
                 let natural = entry(i, j);
                 for (k, slot) in row.iter_mut().enumerate() {
-                    let ring_cost =
-                        ring_lane[i + 1].map_or(0., |t| RING_LANE * t.abs_diff(k) as f64);
-                    let c = leave + changes_cost(i + 1, natural, k) + prefer(i + 1, k) + ring_cost;
+                    let c = leave
+                        + squeeze(i, j) as f64 * SQUEEZE
+                        + changes_cost(i + 1, natural, k)
+                        + prefer(i + 1, k)
+                        + ring_cost(ring_lane[i + 1], k);
                     if c < *slot {
                         *slot = c;
                         from[k] = j;
@@ -362,7 +402,7 @@ impl Policy<'_> {
         let mut changes = 0;
         for i in 0..n.saturating_sub(1) {
             if !options[i + 1].lanes.is_empty() {
-                changes += entry(i, chosen[i]).abs_diff(chosen[i + 1]);
+                changes += entry(i, chosen[i]).abs_diff(chosen[i + 1]) + squeeze(i, chosen[i]);
             }
         }
         // Offset each traversal's geometry (a change eases in over the first metres), then
@@ -413,6 +453,17 @@ fn offset_line(xy: &[[f64; 2]], from: f64, to: f64) -> Vec<[f64; 2]> {
     if xy.len() < 2 {
         return xy.to_vec();
     }
+    let ease = CHANGE_DRAW_M
+        .min(cumulative(xy).last().copied().unwrap_or(0.) * 0.8)
+        .max(1e-9);
+    // Sample the change densely so its curve survives sparse OSM vertices.
+    let owned;
+    let xy = if (from - to).abs() > 1e-3 {
+        owned = densify(xy, ease, CHANGE_SAMPLE_M);
+        &owned[..]
+    } else {
+        xy
+    };
     let along = cumulative(xy);
     let normal = |a: [f64; 2], b: [f64; 2]| {
         let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
@@ -420,7 +471,6 @@ fn offset_line(xy: &[[f64; 2]], from: f64, to: f64) -> Vec<[f64; 2]> {
         // Right of travel.
         [dy / len, -dx / len]
     };
-    let ease = CHANGE_DRAW_M.min(along[along.len() - 1] / 2.).max(1e-9);
     (0..xy.len())
         .map(|k| {
             let n = if k == 0 {
@@ -440,11 +490,35 @@ fn offset_line(xy: &[[f64; 2]], from: f64, to: f64) -> Vec<[f64; 2]> {
                     [unit[0] * scale, unit[1] * scale]
                 }
             };
+            // Smoothstep: a cubic with flat ends, so the change leaves and joins each lane
+            // parallel to it.
             let t = (along[k] / ease).min(1.);
-            let d = from + (to - from) * t;
+            let d = from + (to - from) * t * t * (3. - 2. * t);
             [xy[k][0] + n[0] * d, xy[k][1] + n[1] * d]
         })
         .collect()
+}
+
+/// Extra vertices every `step` metres over the first `until` metres.
+fn densify(xy: &[[f64; 2]], until: f64, step: f64) -> Vec<[f64; 2]> {
+    let mut out = vec![xy[0]];
+    let mut run = 0.;
+    for w in xy.windows(2) {
+        let len = (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+        if run < until && len > step {
+            let parts = (len.min(until - run + step) / step).ceil() as usize;
+            for s in 1..parts {
+                let t = (s as f64 * step / len).min(1.);
+                out.push([
+                    w[0][0] + (w[1][0] - w[0][0]) * t,
+                    w[0][1] + (w[1][1] - w[0][1]) * t,
+                ]);
+            }
+        }
+        out.push(w[1]);
+        run += len;
+    }
+    out
 }
 
 fn cumulative(xy: &[[f64; 2]]) -> Vec<f64> {
@@ -465,23 +539,34 @@ fn cut(xy: &[[f64; 2]], d: f64) -> ([f64; 2], usize) {
     ([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t], k)
 }
 
-/// Concatenate offset traversals. Where one strip's end does not meet the next one's start
-/// (a lane shift across a junction, or a bend between offset lines), cut both back by up to
-/// [`JOIN_M`] and bridge them with a quadratic curve through the middle of the gap, so the
-/// line cannot fold back on itself.
+/// Concatenate offset traversals. Where one strip's end does not meet the next one's start,
+/// or the two meet at a bend (a turn, a lane shift across a junction, a one-way
+/// carriageway joining a two-way way), cut both back by up to [`JOIN_M`] and bridge them
+/// with a cubic Bézier whose handles follow each strip, so the line leaves one strip and
+/// joins the next tangentially and cannot fold back on itself.
 fn join(parts: Vec<Vec<[f64; 2]>>) -> Vec<[f64; 2]> {
+    let unit = |a: [f64; 2], b: [f64; 2]| {
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let len = dx.hypot(dy).max(1e-9);
+        [dx / len, dy / len]
+    };
     let mut out: Vec<[f64; 2]> = Vec::new();
     // Length of the last part still in `out`, so a cut never reaches into an earlier one.
     let mut last_len = 0.;
     for part in parts.into_iter().filter(|p| !p.is_empty()) {
         let len = cumulative(&part).last().copied().unwrap_or(0.);
-        let Some(&end) = out.last() else {
+        if out.len() < 2 || part.len() < 2 {
             out.extend(&part);
             last_len = len;
             continue;
-        };
-        let start = part[0];
-        if (end[0] - start[0]).hypot(end[1] - start[1]) < 0.05 || part.len() < 2 || out.len() < 2 {
+        }
+        let (end, start) = (out[out.len() - 1], part[0]);
+        let (din, dout) = (unit(out[out.len() - 2], end), unit(start, part[1]));
+        let bend = (din[0] * dout[1] - din[1] * dout[0])
+            .atan2(din[0] * dout[0] + din[1] * dout[1])
+            .to_degrees()
+            .abs();
+        if (end[0] - start[0]).hypot(end[1] - start[1]) < 0.05 && bend < JOIN_BEND_DEG {
             out.extend(&part);
             last_len = len;
             continue;
@@ -490,9 +575,11 @@ fn join(parts: Vec<Vec<[f64; 2]>>) -> Vec<[f64; 2]> {
         let back = JOIN_M.min(0.4 * last_len);
         let mut run = 0.;
         let mut a = out[0];
+        let mut ta = din;
         while out.len() >= 2 {
             let (p, q) = (out[out.len() - 1], out[out.len() - 2]);
             let step = (p[0] - q[0]).hypot(p[1] - q[1]);
+            ta = unit(q, p);
             if run + step >= back {
                 let t = ((back - run) / step.max(1e-9)).clamp(0., 1.);
                 a = [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t];
@@ -506,13 +593,19 @@ fn join(parts: Vec<Vec<[f64; 2]>>) -> Vec<[f64; 2]> {
         // Cut the head of the part.
         let ahead = JOIN_M.min(0.4 * len);
         let (b, k) = cut(&part, ahead);
-        let control = [end[0].midpoint(start[0]), end[1].midpoint(start[1])];
+        let tb = unit(part[k - 1], part[k]);
+        let h = (b[0] - a[0]).hypot(b[1] - a[1]) / 3.;
+        let (c1, c2) = (
+            [a[0] + ta[0] * h, a[1] + ta[1] * h],
+            [b[0] - tb[0] * h, b[1] - tb[1] * h],
+        );
         for s in 1..JOIN_STEPS {
             let t = s as f64 / JOIN_STEPS as f64;
-            let (u, v, w) = ((1. - t) * (1. - t), 2. * t * (1. - t), t * t);
+            let u = 1. - t;
+            let w = [u * u * u, 3. * u * u * t, 3. * u * t * t, t * t * t];
             out.push([
-                u * a[0] + v * control[0] + w * b[0],
-                u * a[1] + v * control[1] + w * b[1],
+                w[0] * a[0] + w[1] * c1[0] + w[2] * c2[0] + w[3] * b[0],
+                w[0] * a[1] + w[1] * c1[1] + w[2] * c2[1] + w[3] * b[1],
             ]);
         }
         out.push(b);
@@ -537,10 +630,10 @@ mod tests {
             "{line:?}"
         );
         // The shift is spread over a curve, not a jump at the junction.
-        let bridge: Vec<_> = line.iter().filter(|p| p[0] > 24. && p[0] < 37.).collect();
+        let bridge: Vec<_> = line.iter().filter(|p| p[0] > 22. && p[0] < 38.).collect();
         assert!(bridge.len() >= JOIN_STEPS - 1, "{line:?}");
         assert!(
-            bridge.windows(2).all(|w| (w[1][1] - w[0][1]).abs() < 0.5),
+            bridge.windows(2).all(|w| (w[1][1] - w[0][1]).abs() < 0.75),
             "{line:?}"
         );
         // Meeting ends are left alone.

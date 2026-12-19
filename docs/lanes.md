@@ -40,22 +40,23 @@ A separately mapped cycleway or sidewalk is its own way, so the bike or walker i
 
 The road route is fixed first. A Viterbi pass over the traversals then picks one strip each, minimising:
 
-- **Lane changes.** At a junction the vehicle enters the natural lane: the same index when the counts match, counted from the right after a right turn, from the left after a left turn, proportional otherwise. Each lane away from it costs one change. A traversal shorter than 30 m charges extra per change, so changes happen early.
+- **Same lane across junctions.** At a junction the vehicle keeps its lane: the same index when the counts match, counted from the right after a right turn (and when leaving a ring), from the left after a left turn, proportional otherwise. Each lane away from it costs one change, made along the next way. A traversal shorter than 30 m (10 m on a ring) charges extra per change, so changes happen early.
+- **No squeezing.** Turning into a narrower road from a lane that does not exist there (the third lane from the right into a two-lane road) costs 4 per missing lane, so the change happens before the junction.
 - **Arrows.** Leaving a traversal in a lane whose `turn:lanes` arrows do not serve the routed movement costs 8 changes. It uses the same tiered matching as [directions](directions.md): a slight right looks for `slight_right`, then `right`, then `through`.
 - **Turn side.** Without `turn:lanes`, leaving in a lane away from the side of a left or right turn costs 3 changes per lane, so a right turn comes from the rightmost lane.
-- **Roundabouts.** Arrows on a ring's own ways describe exits, so they are ignored inside the ring. Arrows on the approach are matched against the whole roundabout manoeuvre (entry to exit), not the bend into the ring. On the ring the lane follows the sweep to the exit: `ceil(sweep / 360 × lanes)` counted from the outside, held for the whole pass, at 2 changes per lane away. Leaving after 270° of a four-lane ring uses the third lane from the outside.
+- **Roundabouts.** Arrows on a ring's own ways describe exits, so they are ignored inside the ring. Arrows on the approach are matched against the whole roundabout manoeuvre (entry to exit), not the bend into the ring. On each ring way the remaining sweep to the exit sets the deepest lane, `ceil(sweep / 360 × lanes)` counted from the outside. Being further in costs 1 per lane and further out 0.5, so the vehicle spirals out as the exit nears and reaches a lane the exit road has before leaving. On Piața Universității (4 lanes in, 4 on the ring, 2 on Carol I) the route enters in the left-arrow lane, moves out round the ring and leaves from the outer lanes.
 - **Keep right.** A car pays a little for every lane from the right; a bike on the carriageway pays more.
 
 **Turn restrictions win.** Lane tags never change the road route. If no lane's arrows serve a movement the route makes, the tags are presumed wrong: every lane stays open and the junction counts as a conflict. Arrows are soft costs, so a mistagged lane cannot make a route impossible.
 
 ## Drawing
 
-Each traversal's geometry is offset by its strip offset, with mitred corners. When the chosen lane differs from the natural entry lane, the line eases across over the first 25 m. Where one strip's end does not meet the next one's start (a turn, or a shift between OSM lines such as a one-way carriageway joining a two-way way), both are cut back by up to 6 m and bridged with a curve, which reads as the turn path, because rustile trims strips at junctions, and cannot fold back on itself.
+Each traversal's geometry is offset by its strip offset, with mitred corners. A lane change is drawn as a smoothstep S (a cubic with flat ends) over up to 25 m, sampled every 1.5 m. At a junction where the strips do not meet or bend by more than 15°, both are cut back by up to 8 m and bridged by a cubic Bézier whose handles follow each strip, so the line leaves one strip and joins the next tangentially. That reads as the turn path, because rustile trims strips at junctions, and it cannot fold back on itself.
 
 ![Rightmost through lane before the fork, beside the bus lane](screenshots/m7-lane-fork.png)
 ![Lane change on Strada Buzești before Piața Victoriei](screenshots/m7-victoriei-lanes.png)
 ![A bike on the Calea Victoriei cycle track and in the right lane](screenshots/m7-bike-strips.png)
-![Piața Universității: left arrow lane on the approach, third lane from the outside round the ring](screenshots/lanes-roundabout.png)
+![Piața Universității: left-arrow lane on the approach, spiralling out round the ring to the two-lane exit](screenshots/lanes-roundabout.png)
 ![Right lane along Carol I for the right turn at Piața C. A. Rosetti](screenshots/lanes-turn-side.png)
 ![A one-way carriageway joining a two-way way on Calea Călărașilor, bridged by a curve](screenshots/lanes-join.png)
 
