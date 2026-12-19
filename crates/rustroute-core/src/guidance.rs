@@ -160,7 +160,7 @@ impl Graph {
         (get("name"), get("ref"))
     }
 
-    fn roundabout(&self, arc: ArcId) -> bool {
+    pub(crate) fn roundabout(&self, arc: ArcId) -> bool {
         self.facts(arc.segment())
             .and_then(|f| f.get("junction"))
             .is_some_and(|j| j == "roundabout" || j == "circular")
