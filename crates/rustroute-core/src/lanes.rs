@@ -19,16 +19,28 @@ const CHANGE: f64 = 1.;
 /// A change needs this much road; shorter traversals pay extra per change.
 const CHANGE_ROOM_MM: u64 = 30_000;
 const LATE_CHANGE: f64 = 2.;
-/// On a ring, where ways are short and spiralling out is expected.
+/// Per change on a ring way or on the way straight after a turn, so a vehicle settles in
+/// its lane before the junction or a little after it. Above the car's keep-right cost.
+const SETTLE: f64 = 0.25;
+/// On a ring, where ways are short.
 const RING_CHANGE_ROOM_MM: u64 = 10_000;
 /// Car keeps right except to pass or turn; a bike on the carriageway keeps far right.
 const KEEP_RIGHT: [f64; 3] = [0.05, 1., 0.];
+/// Approach arrows that lead into a ring and round it, for any exit after the first.
+const ONWARD: &[&str] = &[
+    "through",
+    "none",
+    "slight_left",
+    "left",
+    "sharp_left",
+    "reverse",
+];
 /// Per lane away from the side of an untagged left or right turn.
 const SIDE: f64 = 3.;
-/// Per lane inside the deepest lane the remaining roundabout sweep calls for, per traversal.
+/// Per lane inside the lane the roundabout sweep calls for, per ring way.
 const RING_LANE: f64 = 1.;
-/// Per lane further out than that: allowed, but the further round, the further in.
-const RING_OUTSIDE: f64 = 0.5;
+/// Per lane outside it, per ring way: the further round, the further in.
+const RING_OUTSIDE: f64 = 1.;
 /// Per lane lost crossing a junction into a narrower road on the turn side: the lane
 /// counted from that side does not exist, so the change belongs before the junction.
 const SQUEEZE: f64 = 4.;
@@ -42,10 +54,10 @@ const CHANGE_SAMPLE_M: f64 = 1.5;
 /// Heading change between neighbouring strips that is drawn as a curve even if they meet.
 const JOIN_BEND_DEG: f64 = 15.;
 
-/// The deepest lane each ring traversal should use (right-hand traffic): the further the
-/// exit, the further in. The remaining sweep to the exit picks the lane counted from the
-/// outside, `ceil(sweep / 360 * lanes)`, so the vehicle spirals out as the exit nears and
-/// changes lanes inside the ring rather than across the exit. `None` off rings and on a
+/// The lane to hold round a ring (right-hand traffic): the further the exit, the further
+/// in. The sweep from entry to exit picks the lane counted from the outside,
+/// `round(sweep / 360 * lanes)` (at least the outer lane), held for the whole pass. A
+/// narrower exit road is handled by the squeeze cost at the exit. `None` off rings and on a
 /// ring the route never leaves.
 fn ring_targets(
     graph: &crate::Graph,
@@ -55,27 +67,29 @@ fn ring_targets(
 ) -> Vec<Option<usize>> {
     let n = route.trace.len();
     let mut out = vec![None; n];
-    for i in 0..n {
-        let width = lanes(i);
-        if !ring[i] || width < 2 {
+    for first in 0..n {
+        if !ring[first] || (first > 0 && ring[first - 1]) {
             continue;
         }
-        let Some(exit) = (i + 1..n).find(|&k| !ring[k]) else {
+        let Some(exit) = (first + 1..n).find(|&k| !ring[k]) else {
             continue;
         };
-        // Net turning from the middle of this traversal to the exit road, right positive.
-        let first = route.trace[i].arc;
-        let mut turn = signed(graph.arrival(first) - graph.departure(first)) / 2.;
-        turn += signed(graph.departure(route.trace[i + 1].arc) - graph.arrival(first));
-        for k in i + 1..exit {
+        // Net turning from the first ring traversal to the exit road, right positive.
+        let mut turn = 0.;
+        for k in first..exit {
             let arc = route.trace[k].arc;
             turn += signed(graph.arrival(arc) - graph.departure(arc));
             turn += signed(graph.departure(route.trace[k + 1].arc) - graph.arrival(arc));
         }
         // Leaving at once is a quarter right turn; each degree of left turning adds sweep.
         let sweep = (90. - turn).clamp(0., 360.);
-        let from_outside = ((sweep / 360. * width as f64).ceil() as usize).clamp(1, width);
-        out[i] = Some(width - from_outside);
+        for (i, slot) in out.iter_mut().enumerate().take(exit).skip(first) {
+            let width = lanes(i);
+            if width >= 2 {
+                let from_outside = ((sweep / 360. * width as f64).round() as usize).clamp(1, width);
+                *slot = Some(width - from_outside);
+            }
+        }
     }
     out
 }
@@ -240,7 +254,8 @@ impl Policy<'_> {
                     return cost;
                 }
                 // Entering a ring, the arrows describe the whole roundabout manoeuvre.
-                let toward = if !ring[i] && ring[i + 1] {
+                let entering = !ring[i] && ring[i + 1];
+                let toward = if entering {
                     ring_exit(i + 1).map_or(b, |e| route.trace[e].arc)
                 } else {
                     b
@@ -271,7 +286,15 @@ impl Policy<'_> {
                     })
                     .collect();
                 let serves = |tier: &[&str], l: &Vec<&str>| l.iter().any(|a| tier.contains(a));
-                match tiers(movement)
+                // Past the first exit, every lane that leads into the ring will do: the
+                // ring lane rule, not the arrow, says how far in to drive.
+                let onward: &[&[&str]] = &[ONWARD];
+                let candidates = if entering && !movement.ends_with("right") {
+                    onward
+                } else {
+                    tiers(movement)
+                };
+                match candidates
                     .iter()
                     .find(|tier| indications.iter().any(|l| serves(tier, l)))
                 {
@@ -338,13 +361,17 @@ impl Policy<'_> {
             let k = natural.abs_diff(j) as f64;
             let t = &route.trace[i];
             let room = u64::from(t.start_mm.abs_diff(t.end_mm));
-            // Ring ways are short by nature and spiralling out is expected there.
+            // Ring ways are short by nature.
             let needed = if ring[i] {
                 RING_CHANGE_ROOM_MM
             } else {
                 CHANGE_ROOM_MM
             };
-            k * CHANGE + if room < needed { k * LATE_CHANGE } else { 0. }
+            // Change before the ring or further along the road, not across the junction.
+            let settle = ring[i] || (i > 0 && (angle_at(i - 1).abs() > 30. || ring[i - 1]));
+            k * CHANGE
+                + if room < needed { k * LATE_CHANGE } else { 0. }
+                + if settle { k * SETTLE } else { 0. }
         };
         // Viterbi over traversals.
         let mut best: Vec<Vec<f64>> = vec![

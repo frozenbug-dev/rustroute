@@ -40,11 +40,11 @@ A separately mapped cycleway or sidewalk is its own way, so the bike or walker i
 
 The road route is fixed first. A Viterbi pass over the traversals then picks one strip each, minimising:
 
-- **Same lane across junctions.** At a junction the vehicle keeps its lane: the same index when the counts match, counted from the right after a right turn (and when leaving a ring), from the left after a left turn, proportional otherwise. Each lane away from it costs one change, made along the next way. A traversal shorter than 30 m (10 m on a ring) charges extra per change, so changes happen early.
+- **Same lane across junctions.** At a junction the vehicle keeps its lane: the same index when the counts match, counted from the right after a right turn (and when leaving a ring), from the left after a left turn, proportional otherwise. Each lane away from it costs one change, made along the next way. A traversal shorter than 30 m (10 m on a ring) charges extra per change.
 - **No squeezing.** Turning into a narrower road from a lane that does not exist there (the third lane from the right into a two-lane road) costs 4 per missing lane, so the change happens before the junction.
 - **Arrows.** Leaving a traversal in a lane whose `turn:lanes` arrows do not serve the routed movement costs 8 changes. It uses the same tiered matching as [directions](directions.md): a slight right looks for `slight_right`, then `right`, then `through`.
 - **Turn side.** Without `turn:lanes`, leaving in a lane away from the side of a left or right turn costs 3 changes per lane, so a right turn comes from the rightmost lane.
-- **Roundabouts.** Arrows on a ring's own ways describe exits, so they are ignored inside the ring. Arrows on the approach are matched against the whole roundabout manoeuvre (entry to exit), not the bend into the ring. On each ring way the remaining sweep to the exit sets the deepest lane, `ceil(sweep / 360 × lanes)` counted from the outside. Being further in costs 1 per lane and further out 0.5, so the vehicle spirals out as the exit nears and reaches a lane the exit road has before leaving. On Piața Universității (4 lanes in, 4 on the ring, 2 on Carol I) the route enters in the left-arrow lane, moves out round the ring and leaves from the outer lanes.
+- **Roundabouts.** Arrows on a ring's own ways describe exits, so they are ignored inside the ring. On the approach, a first exit is matched like a right turn; for any later exit every lane that leads into the ring (`through`, `left`, `reverse`, `none` and their slight and sharp forms) is valid, and the ring rule decides how far in. The ring lane is `round(sweep / 360 × lanes)` counted from the outside (at least the outer lane), held for the whole pass, at 1 per lane either side per ring way. Lane changes on a ring way or just after a turn cost 0.25 extra, so the vehicle settles before the ring and changes further along the exit road. On Piața Universității (4 lanes in, 4 on the ring, 2 on Carol I, about 200° round) the route uses the second lane from the right on the approach, round the ring and on Carol I.
 - **Keep right.** A car pays a little for every lane from the right; a bike on the carriageway pays more.
 
 **Turn restrictions win.** Lane tags never change the road route. If no lane's arrows serve a movement the route makes, the tags are presumed wrong: every lane stays open and the junction counts as a conflict. Arrows are soft costs, so a mistagged lane cannot make a route impossible.
@@ -56,7 +56,7 @@ Each traversal's geometry is offset by its strip offset, with mitred corners. A 
 ![Rightmost through lane before the fork, beside the bus lane](screenshots/m7-lane-fork.png)
 ![Lane change on Strada Buzești before Piața Victoriei](screenshots/m7-victoriei-lanes.png)
 ![A bike on the Calea Victoriei cycle track and in the right lane](screenshots/m7-bike-strips.png)
-![Piața Universității: left-arrow lane on the approach, spiralling out round the ring to the two-lane exit](screenshots/lanes-roundabout.png)
+![Piața Universității: second lane from the right on the approach, round the ring and on Carol I](screenshots/lanes-roundabout.png)
 ![Right lane along Carol I for the right turn at Piața C. A. Rosetti](screenshots/lanes-turn-side.png)
 ![A one-way carriageway joining a two-way way on Calea Călărașilor, bridged by a curve](screenshots/lanes-join.png)
 
