@@ -19,6 +19,9 @@ const CHANGE: f64 = 1.;
 /// A change needs this much road; shorter traversals pay extra per change.
 const CHANGE_ROOM_MM: u64 = 30_000;
 const LATE_CHANGE: f64 = 2.;
+/// Per lane beyond the first crossed on one traversal: two lanes at once is a harder move
+/// than one now and one further on.
+const EXTRA_LANE: f64 = 0.5;
 /// Per change on a ring way or on the way straight after a turn, so a vehicle settles in
 /// its lane before the junction or a little after it. Above the car's keep-right cost.
 const SETTLE: f64 = 0.25;
@@ -33,6 +36,8 @@ const KEEP_RIGHT: [f64; 3] = [0.05, 1., 0.];
 const KEEP_RIGHT_PER_KM: [f64; 3] = [1., 0., 0.];
 /// A lane further than this from every lane across a straight join has ended there.
 const GONE_M: f64 = 2.2;
+/// How far back arrows still tell which lanes carry on where a road narrows straight on.
+const CARRY_MM: u64 = 100_000;
 /// Strips closer than this across a join count as the same position.
 const SAME_M: f64 = 0.3;
 /// Approach arrows that lead into a ring and round it, for any exit after the first.
@@ -512,6 +517,25 @@ impl Policy<'_> {
                 nearest(i, j).map_or(0, |(_, gap)| usize::from(gap > GONE_M))
             }
         };
+        // Lanes of traversal i that serve the routed movement, by the arrows at the end of
+        // its way or of a way just before it of the same width, when exactly as many as
+        // the next traversal has lanes.
+        let carried = |i: usize| -> Option<Vec<usize>> {
+            let to = width(i + 1);
+            let mut walked = 0;
+            for k in (0..=i).rev() {
+                if width(k) != width(i) || walked > CARRY_MM {
+                    break;
+                }
+                let served: Vec<usize> = (0..width(k)).filter(|&j| arrows[k][j] == 0.).collect();
+                if served.len() < width(k) {
+                    return (served.len() == to).then_some(served);
+                }
+                let t = &route.trace[k];
+                walked += u64::from(t.start_mm.abs_diff(t.end_mm));
+            }
+            None
+        };
         // The same lane counted from the side of the turn.
         let counted = |i: usize, j: usize| -> usize {
             let (from, to) = (width(i), width(i + 1));
@@ -524,6 +548,10 @@ impl Policy<'_> {
                 j.min(to - 1)
             } else if from == 1 {
                 to - 1
+            } else if let Some(served) = (from > to).then(|| carried(i)).flatten() {
+                // Straight on into fewer lanes: the lanes whose arrows serve the movement
+                // carry on in order, the others ended at the junction.
+                served.iter().filter(|&&k| k < j).count().min(to - 1)
             } else {
                 ((j as f64) * (to - 1) as f64 / (from - 1) as f64).round() as usize
             }
@@ -563,6 +591,7 @@ impl Policy<'_> {
             // Change before the ring or further along the road, not across the junction.
             let settle = ring[i] || (i > 0 && (angle_at(i - 1).abs() > 30. || ring[i - 1]));
             k * CHANGE
+                + (k - 1.).max(0.) * EXTRA_LANE
                 + if room < needed { k * LATE_CHANGE } else { 0. }
                 + if settle { k * SETTLE } else { 0. }
         };
