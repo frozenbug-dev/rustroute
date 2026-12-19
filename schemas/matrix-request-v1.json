@@ -25,6 +25,8 @@
       "description": "Each leg starts without turn history, as at a service stop where the vehicle may leave in any legal direction."
     },
     "context": {"$ref": "route-request-v1.json#/$defs/context"},
-    "profile": {"$ref": "route-request-v1.json#/$defs/profile"}
+    "profile": {"$ref": "route-request-v1.json#/$defs/profile"},
+    "depart_at": {"$ref": "route-request-v1.json#/$defs/depart_at", "description": "Every source leaves at this instant; cells are earliest arrivals and the objective is arrival."},
+    "horizon_min": {"$ref": "route-request-v1.json#/$defs/horizon_min"}
   }
 }

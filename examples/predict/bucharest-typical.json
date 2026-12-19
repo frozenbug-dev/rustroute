@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "timezone": "Europe/Bucharest",
+  "profiles": {
+    "arterial": [
+      {"days": ["mo", "tu", "we", "th", "fr"], "from": "07:00", "to": "09:30", "speed_factor": 0.45},
+      {"days": ["mo", "tu", "we", "th"], "from": "16:30", "to": "19:30", "speed_factor": 0.5},
+      {"days": ["fr"], "from": "15:00", "to": "20:00", "speed_factor": 0.4},
+      {"days": ["sa"], "from": "11:00", "to": "14:00", "speed_factor": 0.75}
+    ],
+    "local": [
+      {"days": ["mo", "tu", "we", "th", "fr"], "from": "07:30", "to": "09:00", "speed_factor": 0.85},
+      {"days": ["mo", "tu", "we", "th", "fr"], "from": "17:00", "to": "19:00", "speed_factor": 0.85}
+    ]
+  },
+  "highways": {
+    "trunk": "arterial",
+    "trunk_link": "arterial",
+    "primary": "arterial",
+    "primary_link": "arterial",
+    "secondary": "arterial",
+    "tertiary": "local",
+    "residential": "local"
+  }
+}

@@ -74,6 +74,7 @@
   <div class="row"><label for="radius">Radius</label><input id="radius" type="number" min="1" value="100"> m</div>
   <div class="row"><label></label><label style="flex:1"><input id="connected" type="checkbox" checked> connected snapping</label></div>
   <div class="row" id="live-row" hidden><label></label><label style="flex:1"><input id="live" type="checkbox"> live traffic <span id="live-info" class="muted"></span></label></div>
+  <div class="row"><label for="depart">Depart</label><input id="depart" type="text" placeholder="now (snapshot)" title="RFC3339 UTC, e.g. 2026-12-16T06:15:00Z: earliest arrival with typical speeds" style="flex:1"></div>
   <div class="row"><label for="base">Base</label><select id="base"></select></div>
   <p class="hint">Click to place <b>A</b>, then <b>B</b>. Drag the pins to reroute. Shift-click moves A.
     Drop a route JSON from <code>rustroute route -o</code> or a GeoJSON FeatureCollection onto the map to show it.
@@ -109,7 +110,7 @@
     const pt = s => s?.split(',').map(Number).filter(Number.isFinite);
     const a = pt(h.get('a')), b = pt(h.get('b'));
     return { graph: h.get('graph'), mode: h.get('mode'), a: a?.length === 2 ? a : null, b: b?.length === 2 ? b : null,
-      live: h.get('live') === '1', at: h.get('at') };
+      live: h.get('live') === '1', at: h.get('at'), depart: h.get('depart') };
   }
   function writeHash() {
     const h = new URLSearchParams();
@@ -120,6 +121,7 @@
     if (state.b) h.set('b', f(state.b));
     if (state.live) h.set('live', '1');
     if (state.live && state.at) h.set('at', state.at);
+    if (state.depart) h.set('depart', state.depart);
     const v = new URLSearchParams(location.hash.slice(1)).get('view');
     if (v) h.set('view', v);
     if (new URLSearchParams(location.hash.slice(1)).has('step')) h.set('step', new URLSearchParams(location.hash.slice(1)).get('step'));
@@ -294,6 +296,7 @@
   $('modes').onclick = e => { if (e.target.dataset.mode) { setMode(e.target.dataset.mode); update(); } };
   $('connected').onchange = $('radius').onchange = () => update();
   $('live').onchange = () => { state.live = $('live').checked; update(); };
+  $('depart').onchange = () => { state.depart = $('depart').value.trim() || null; update(); };
   async function refreshLive() {
     const data = state.live ? await (await fetch('/api/live?' + new URLSearchParams(
       { graph: state.graph, ...(state.at ? { at: state.at } : {}) }))).json() : empty;
@@ -324,6 +327,7 @@
       graph: state.graph, mode: state.mode, from: state.a.join(','), to: state.b.join(','),
       connected: $('connected').checked ? '1' : '0', radius_m: String(Math.max(1, Math.round($('radius').value || 100))),
       ...(state.live ? { live: '1', ...(state.at ? { at: state.at } : {}) } : {}),
+      ...(state.depart ? { depart: state.depart } : {}),
     });
     refreshLive().catch(err => { $('live-info').textContent = err.message; });
     $('stats').innerHTML = '<span class="muted">Routing…</span>';
@@ -388,6 +392,7 @@
       <div class="big">${km} km · ${dur}</div>
       <div class="muted">${r.mode}, avg ${kmh} km/h · ${r.settled.toLocaleString()} states settled</div>
       ${r.lanes ? `<div class="muted">in lane from z${LANE_ZOOM}: ${r.lanes.changes} lane change${r.lanes.changes === 1 ? '' : 's'}${r.lanes.conflicts ? `, ${r.lanes.conflicts} arrow conflicts` : ''}</div>` : ''}
+      ${r.prediction ? `<div class="muted">departs ${escape(r.prediction.depart_at)}, arrives ${escape(r.arrive_at)} (time-dependent${r.prediction.live_revision ? `, live revision ${r.prediction.live_revision}` : ''})</div>` : ''}
       ${r.live ? `<div class="muted">live revision ${r.live.revision} at ${escape(r.live.effective_time)}</div>` : ''}
       <div class="muted">snaps: A ${r.snaps[0].distance_m.toFixed(1)} m, B ${r.snaps[1].distance_m.toFixed(1)} m off-network</div>
       ${issues.length ? `<div class="warn">Graph diagnostics: ${issues.map(escape).join(', ')}</div>` : ''}
@@ -471,6 +476,7 @@
     state.graph = graphs.includes(init.graph) ? init.graph : graphs[0] ?? null;
     $('graph').value = state.graph ?? '';
     state.live = init.live && live.includes(state.graph); state.at = init.at;
+    state.depart = init.depart; $('depart').value = init.depart ?? '';
     $('live').checked = state.live;
     $('live-row').hidden = !live.includes(state.graph);
   } catch {

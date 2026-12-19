@@ -139,6 +139,7 @@ pub struct Policy<'g> {
     turns: Option<Turns>,
     coverage: Coverage,
     live: Option<Arc<Live>>,
+    pub(super) prediction: Option<Arc<crate::predict::Prediction>>,
     push: Option<PushTable>,
     top_speed: OnceLock<u8>,
     /// Use A* towards the target for single routes. Matrices always run Dijkstra.
@@ -296,6 +297,7 @@ impl Graph {
             private_components: (!built_in).then(OnceLock::new),
             coverage,
             live: None,
+            prediction: None,
             push,
             top_speed: OnceLock::new(),
             accelerate: true,
@@ -340,10 +342,34 @@ impl Policy<'_> {
     /// Evaluate every movement against a pinned live snapshot compiled for this graph.
     #[must_use]
     pub fn with_live(mut self, live: Arc<Live>) -> Self {
+        debug_assert!(
+            self.prediction.is_none(),
+            "live data of a prediction comes from its timeline"
+        );
         // Closures change connectivity, so never share the mode's component cache.
         self.private_components = Some(OnceLock::new());
         self.live = Some(live);
         self
+    }
+
+    /// Search for the earliest arrival at the prediction's departure time. Live data then
+    /// comes from the prediction's timeline, so it must not also be attached as a snapshot.
+    pub fn with_prediction(mut self, prediction: Arc<crate::predict::Prediction>) -> Result<Self> {
+        anyhow::ensure!(
+            self.live.is_none(),
+            "a time-dependent query takes live data from its prediction"
+        );
+        anyhow::ensure!(
+            prediction.mode() == self.mode,
+            "prediction built for another mode"
+        );
+        self.private_components = Some(OnceLock::new());
+        self.prediction = Some(prediction);
+        Ok(self)
+    }
+
+    pub fn prediction(&self) -> Option<&crate::predict::Prediction> {
+        self.prediction.as_deref()
     }
 
     /// Choose plain Dijkstra (`false`) or A* (`true`, the default) for single routes.

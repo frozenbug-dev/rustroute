@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "rustroute typical speeds v1",
+  "description": "Typical speeds as fractions of the profile speed by local time of week, for departure-time routes. Factors only slow roads down. Bands are laid out for 48 hours after departure.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "timezone", "profiles"],
+  "properties": {
+    "schema": {"const": 1},
+    "timezone": {"type": "string", "minLength": 1, "description": "IANA zone the bands are written in"},
+    "modes": {"type": "array", "items": {"enum": ["car", "bike", "walk"]}, "default": ["car"]},
+    "profiles": {
+      "type": "object",
+      "additionalProperties": {"type": "array", "items": {"$ref": "#/$defs/band"}}
+    },
+    "highways": {
+      "type": "object", "description": "Profile name per highway value",
+      "additionalProperties": {"type": "string"}
+    },
+    "ways": {
+      "type": "array", "description": "Profile per oriented way span; overrides highways",
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["way", "profile"],
+        "properties": {
+          "way": {"type": "integer"},
+          "from_node": {"type": "integer"},
+          "to_node": {"type": "integer"},
+          "direction": {"enum": ["forward", "backward", "both"]},
+          "profile": {"type": "string"}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "band": {
+      "type": "object", "additionalProperties": false,
+      "required": ["days", "from", "to", "speed_factor"],
+      "properties": {
+        "days": {"type": "array", "minItems": 1, "items": {"enum": ["mo", "tu", "we", "th", "fr", "sa", "su"]}},
+        "from": {"type": "string", "pattern": "^([01][0-9]|2[0-4]):[0-5][0-9]$"},
+        "to": {"type": "string", "pattern": "^([01][0-9]|2[0-4]):[0-5][0-9]$", "description": "Exclusive; 24:00 ends the day"},
+        "speed_factor": {"type": "number", "exclusiveMinimum": 0, "maximum": 1}
+      }
+    }
+  }
+}

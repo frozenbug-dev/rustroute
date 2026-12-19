@@ -25,7 +25,7 @@ Outside `crates/`:
 
 - `viewer/`: `index.html` (MapLibre GL JS 6.19 route viewer), `serve.py` (stdlib dev server that shells out to the release binary, or forwards to `rustroute serve` with `--serve NAME=URL`; `/out/<file>` serves JSON results from `data/out/`) and `shoot.mjs` (Playwright screenshots into `docs/screenshots/`). `mise run viewer` serves it on `:8090`.
 - `compose.yaml`: Martin serving `../rustile` street tiles, styles and sprites on `:3001` for the viewer's `rustile` base.
-- `examples/`: request files, `live/bucharest.json` (a sample feed), `trip/old-town.json` (park and walk), `export/shortest.py` (independent Dijkstra over an evaluated export) and `ortools/vrp.py` (`mise run example:ortools`).
+- `examples/`: request files, `live/bucharest.json` (a sample feed), `predict/bucharest-typical.json` (typical speeds), `trip/old-town.json` (park and walk), `export/shortest.py` (independent Dijkstra over an evaluated export) and `ortools/vrp.py` (`mise run example:ortools`).
 - `.github/workflows/`: `ci.yml` (`mise run check`), `docker.yml` (the image).
 - `data/`: git-ignored. Holds `in/` (downloads) and `out/`.
 
@@ -53,6 +53,8 @@ Tools are managed through mise (`mise.toml`).
 - Guidance (`guidance.rs`) replays the route's states through `Policy::transition` for junction legality. It never changes the route. `turn:lanes` only produces lane hints: a lane arrow that contradicts a legal routed turn yields `lane_conflict`, never a different route. Name, ref, lane and destination tags reach guidance through `Tags::facts()`.
 - Routes run A* (`search.rs`, `Potential`). The potential must stay admissible: it uses the policy's top speed, the profile's largest speed factor and smallest weight factor, and live data may only add cost. `bench/astar_check.py` must report identical costs. Matrices stay on Dijkstra. Searches take a `Cancel` (deadline and flag) and check it every 4,096 settled states.
 - `serve.rs` shares prebuilt default policies per live snapshot (`Prebuilt`) and rebuilds them only when the live report changes. Requests with a profile or context build their own. Each request pins one `Arc<Prebuilt>`, so a refresh never changes a running request.
+- `predict.rs` answers `depart_at` by earliest arrival. Every arc's arrival function must stay FIFO: integrate speeds over time bands, keep closures closed once started, give turn delays their FIFO envelope and only ever lower speeds (A* stays admissible). The core oracle test walks every path in 100 ms steps; keep it independent of `Prediction`. Departure-time searches set weight to duration, and `Policy::with_prediction` excludes a snapshot `with_live`.
+- `GraphBuilder::with_limits` lowers table capacities for tests; capacity errors must name the table. `validate` reports `capacity`. See `docs/scale.md` before changing table widths.
 - Use `python3 crates/rustroute-cli/tests/fixtures/generate.py` to regenerate the synthetic PBF. Ordinary workspace tests need no real extracts.
 
 ## Conventions

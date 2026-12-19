@@ -392,3 +392,85 @@ fn successor_walk_agrees_with_the_router() {
         assert_eq!(answer, Some(r.weight));
     }
 }
+
+#[test]
+fn capacity_errors_name_the_overflowing_table() {
+    let limited = |limits: Limits| GraphBuilder::default().with_limits(limits);
+    let tiny = Limits {
+        vertices: 2,
+        ..Limits::default()
+    };
+    let mut b = limited(tiny);
+    vertex(&mut b, 1, 0, 0);
+    vertex(&mut b, 2, 1, 0);
+    let e = b
+        .vertex(
+            3,
+            Coord {
+                lat_e7: 0,
+                lon_e7: 2,
+            },
+            ALL,
+        )
+        .unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "capacity exceeded: the vertex table holds at most 2 entries"
+    );
+
+    let mut b = limited(Limits {
+        segments: 1,
+        ..Limits::default()
+    });
+    let (s, t) = (vertex(&mut b, 1, 0, 0), vertex(&mut b, 2, 1, 0));
+    link(&mut b, s, t, 10, 40);
+    let span = Span {
+        way: 11,
+        first: 0,
+        last: 1,
+    };
+    let e = b.segment(t, s, span, &[], [[40; 3], [0; 3]]).unwrap_err();
+    assert!(e.to_string().contains("segment table"), "{e}");
+
+    // Two endpoints per segment plus interior points.
+    let mut b = limited(Limits {
+        shape_points: 3,
+        ..Limits::default()
+    });
+    let (s, t) = (vertex(&mut b, 1, 0, 0), vertex(&mut b, 2, 1, 0));
+    link(&mut b, s, t, 10, 40);
+    let span = Span {
+        way: 11,
+        first: 0,
+        last: 1,
+    };
+    let e = b.segment(t, s, span, &[], [[40; 3], [0; 3]]).unwrap_err();
+    assert!(e.to_string().contains("shape point table"), "{e}");
+
+    let mut b = limited(Limits {
+        arcs: 1,
+        ..Limits::default()
+    });
+    let (s, t) = (vertex(&mut b, 1, 0, 0), vertex(&mut b, 2, 1, 0));
+    // Open in both directions: two arcs.
+    let span = Span {
+        way: 10,
+        first: 0,
+        last: 1,
+    };
+    b.segment(s, t, span, &[], [[40; 3], [40; 3]]).unwrap();
+    let e = b.build().unwrap_err();
+    assert!(e.to_string().contains("arc table"), "{e}");
+
+    let graph = diamond(false);
+    let used: Vec<(&str, u64)> = graph.capacity().iter().map(|c| (c.table, c.used)).collect();
+    assert_eq!(
+        &used[..4],
+        [
+            ("vertex", 6),
+            ("segment", 5),
+            ("arc", 5),
+            ("shape point", 10)
+        ]
+    );
+}

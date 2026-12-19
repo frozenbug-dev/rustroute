@@ -17,7 +17,9 @@
     "lanes": {"type": "boolean", "default": false, "description": "Choose a lane or strip per traversal and return the route drawn in it"},
     "steps": {"type": "boolean", "default": false, "description": "Add legs with turn-by-turn steps, intersections and lane guidance"},
     "context": {"$ref": "#/$defs/context"},
-    "profile": {"$ref": "#/$defs/profile"}
+    "profile": {"$ref": "#/$defs/profile"},
+    "depart_at": {"$ref": "#/$defs/depart_at"},
+    "horizon_min": {"$ref": "#/$defs/horizon_min"}
   },
   "$defs": {
     "mode": {"enum": ["car", "bike", "walk"]},
@@ -37,8 +39,11 @@
         "wet": {"type": "boolean"},
         "strict": {"type": "boolean", "default": false}
       },
-      "dependentRequired": {"instant": ["timezone"], "timezone": ["instant"]}
+      "dependentRequired": {"instant": ["timezone"]},
+      "description": "A timezone without an instant is only valid with depart_at, which supplies the instant."
     },
+    "depart_at": {"type": "string", "format": "date-time", "description": "Find the earliest arrival when leaving at this instant, with typical speeds and live observations evaluated when each road is reached. Needs a timezone from the context or the typical speed file. The objective becomes arrival time and weight equals duration_ms."},
+    "horizon_min": {"type": "integer", "minimum": 0, "maximum": 10080, "default": 60, "description": "Live observations count only this far past departure; later, typical speeds and the profile apply."},
     "profile": {
       "type": "object", "additionalProperties": false,
       "required": ["schema", "base"],

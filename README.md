@@ -2,7 +2,7 @@
 
 A Rust library and CLI for routing on OpenStreetMap extracts. Build one graph and query it by car, bicycle or on foot. The returned GeoJSON line can be drawn over tiles made by [rustile](https://github.com/frozenbug-dev/rustile).
 
-**Prototype.** The router evaluates a snapshot of user costs, live observations and a subset of OSM rules. Check the graph diagnostics before using a route. Unresolved restrictions can leave prohibited turns available. Predicted (time-dependent) travel times are not modeled yet.
+**Prototype.** The router evaluates a snapshot of user costs, live observations and a subset of OSM rules. Check the graph diagnostics before using a route. Unresolved restrictions can leave prohibited turns available. Departure-time routes use hand-written typical speeds; calibrated historical speeds are not included.
 
 ## Try Monaco
 
@@ -78,6 +78,15 @@ target/release/rustroute route data/out/romania.rr --from 26.0975,44.435 --to 26
 ```
 
 Feeds of speeds, closures, turn delays and rain are merged into numbered revisions that are published atomically and can be rolled back. A route, matrix or export pins one revision and one instant. Live data never grants access, and observations that do not match the graph are quarantined. See [live costs](docs/live.md).
+
+### Leave at a given time
+
+```sh
+target/release/rustroute route data/out/romania.rr --from 26.0418,44.4475 --to 26.1520,44.4120 --mode car \
+  --depart-at 2026-12-16T06:15:00Z --typical examples/predict/bucharest-typical.json --live data/out/romania.live
+```
+
+With `depart_at` the route is the earliest arrival for that departure: typical speeds by local time of week and live observations count at the moment each road is reached. Closures that start during the trip apply, and live data stops counting after a forecast horizon. The same trip takes 13.7 min at 03:00 and 26.4 min on another road at 08:15. Matrices take `depart_at` too. See [departure-time routes](docs/prediction.md), and [scale](docs/scale.md) for Germany measurements and Europe and planet projections.
 
 ### Serve over HTTP
 

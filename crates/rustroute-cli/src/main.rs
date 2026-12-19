@@ -7,6 +7,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 mod live;
 mod matrix;
+mod predict;
 mod route;
 mod serve;
 mod trip;
@@ -105,6 +106,7 @@ fn summary(g: &Graph) -> serde_json::Value {
         "segments": g.segments().len(),
         "arcs": g.arc_count(),
         "restriction_sequences": g.restrictions().len(),
+        "capacity": g.capacity(),
         "source_sha256": g.source_sha256(),
         "diagnostics": g.diagnostics()
     })

@@ -35,6 +35,9 @@ def main():
     parser.add_argument("--graphs", type=Path, default=ROOT / "data/out")
     parser.add_argument("--serve", action="append", default=[], metavar="NAME=URL",
                         help="answer routes for graph NAME from `rustroute serve` at URL")
+    parser.add_argument("--typical", type=Path,
+                        default=ROOT / "examples/predict/bucharest-typical.json",
+                        help="typical speeds for routes with a departure time")
     args = parser.parse_args()
     backends = dict(b.split("=", 1) for b in args.serve)
     if not args.bin.is_file():
@@ -68,7 +71,10 @@ def main():
                 return self.reply(400, {"error": f"unknown graph {graph!r}"})
             if mode not in MODES or not COORD.match(src) or not COORD.match(dst):
                 return self.reply(400, {"error": "bad mode or coordinates"})
-            if graph in backends and not one("at") and self.forward(backends[graph], q, mode,
+            depart = one("depart")
+            if depart and not INSTANT.match(depart):
+                return self.reply(400, {"error": "bad departure instant"})
+            if graph in backends and not one("at") and not depart and self.forward(backends[graph], q, mode,
                                                                      src, dst):
                 return
             cmd = [str(args.bin), "route", str(names[graph]), "--mode", mode,
@@ -80,8 +86,10 @@ def main():
                 cmd += ["--radius-m", radius]
             if one("connected") == "1":
                 cmd.append("--connected")
+            if depart:
+                cmd += ["--depart-at", depart, "--typical", str(args.typical)]
             if one("live") == "1":
-                flags = self.live_flags(graph, one("at"))
+                flags = self.live_flags(graph, None if depart else one("at"))
                 if flags is None:
                     return self.reply(400, {"error": "no live store or bad instant"})
                 cmd += flags

@@ -417,6 +417,12 @@ impl Policy<'_> {
     ) -> Result<Route> {
         let potential = self.accelerate.then(|| {
             let (mm_per_ms, weight_per_ms) = self.search_bounds();
+            // Time-dependent searches minimise arrival time: weight equals elapsed time.
+            let weight_per_ms = if self.prediction.is_some() {
+                1.
+            } else {
+                weight_per_ms
+            };
             Potential {
                 target: Coord::from_degrees(locations[1][1], locations[1][0]),
                 ms_per_mm: 1. / mm_per_ms,
@@ -445,6 +451,25 @@ impl Policy<'_> {
         *scratch = search.labels;
         result?;
         Ok(scratch.goals.clone())
+    }
+
+    /// Duration and weight of one traversal entered `t0` ms after departure. A time-dependent
+    /// search minimises arrival, so its weight is the duration; `None` means closed by then.
+    fn step_cost(
+        &self,
+        incoming: Option<ArcId>,
+        arc: ArcId,
+        metric: &crate::profile::Metric,
+        (start, end): (u32, u32),
+        t0: u64,
+    ) -> Option<(u64, u64)> {
+        match &self.prediction {
+            None => Some(metric.cost(start, end)),
+            Some(p) => {
+                let ms = p.elapsed(self.graph, incoming, arc, metric, (start, end), t0)?;
+                Some((ms, ms))
+            }
+        }
     }
 
     /// Settle states until every target goal is settled or the queue empties.
@@ -520,7 +545,8 @@ impl Policy<'_> {
                     }
                 };
                 let travel = |end| {
-                    let (ms, weight) = metric.cost(start, end);
+                    let (ms, weight) =
+                        self.step_cost(incoming, arc, &metric, (start, end), cost.ms)?;
                     Some(Step {
                         arc,
                         start,
@@ -534,17 +560,22 @@ impl Policy<'_> {
                         && arc.segment() == id
                         && (if reverse { end < start } else { end > start })
                     {
-                        search.relax(graph, state, State::Goal(i as u32), cost, travel(end))?;
+                        // A closed arc (time-dependent only) has no step and must not relax.
+                        if let Some(step) = travel(end) {
+                            search.relax(graph, state, State::Goal(i as u32), cost, Some(step))?;
+                        }
                     }
                 }
                 let end = if reverse { 0 } else { segment.length_mm };
-                search.relax(
-                    graph,
-                    state,
-                    State::Arrival(arc, next, next_phase),
-                    cost,
-                    travel(end),
-                )?;
+                if let Some(step) = travel(end) {
+                    search.relax(
+                        graph,
+                        state,
+                        State::Arrival(arc, next, next_phase),
+                        cost,
+                        Some(step),
+                    )?;
+                }
             }
         }
         Ok((settled, found))

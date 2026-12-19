@@ -1,5 +1,12 @@
 //! Schema 1 file and flag interfaces share validation and response handling.
-use super::{live::LiveFlags, parent, protect, serve::Prebuilt, write_json};
+use super::{
+    live::LiveFlags,
+    parent,
+    predict::{Sources, TypicalFlag, own_policy, prepare, time_model},
+    protect,
+    serve::Prebuilt,
+    write_json,
+};
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use rustroute_core::{
@@ -8,6 +15,7 @@ use rustroute_core::{
     guidance::Step,
     lanes::{LaneChoice, LanePath},
     live::{Live, Report},
+    predict::PredictionReport,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -24,7 +32,7 @@ use std::{
 pub(super) struct RouteArgs {
     graph: PathBuf,
     /// Read a schema 1 trip in JSON.
-    #[arg(long, conflicts_with_all = ["from", "to", "mode", "radius_m", "connected", "profile", "context", "steps", "lanes"])]
+    #[arg(long, conflicts_with_all = ["from", "to", "mode", "radius_m", "connected", "profile", "context", "steps", "lanes", "depart_at", "horizon_min"])]
     request: Option<PathBuf>,
     #[arg(
         long, value_name = "LON,LAT", value_parser = parse_point,
@@ -61,6 +69,15 @@ pub(super) struct RouteArgs {
     lanes: bool,
     #[command(flatten)]
     live: LiveFlags,
+    /// Find the earliest arrival when leaving at this RFC3339 instant, with typical speeds and
+    /// live observations evaluated when each road is reached.
+    #[arg(long)]
+    depart_at: Option<String>,
+    /// How far ahead live observations count for a departure-time route. Defaults to 60.
+    #[arg(long, requires = "depart_at")]
+    horizon_min: Option<u32>,
+    #[command(flatten)]
+    typical: TypicalFlag,
     /// Search algorithm. A* returns the same costs as Dijkstra and settles fewer states.
     #[arg(long, value_parser = ["astar", "dijkstra"], default_value = "astar")]
     search: String,
@@ -94,6 +111,9 @@ pub(super) struct Request {
     steps: bool,
     #[serde(default)]
     lanes: bool,
+    /// RFC3339 departure for a time-dependent earliest-arrival route.
+    depart_at: Option<String>,
+    horizon_min: Option<u32>,
 }
 
 pub(super) fn coordinate([lon, lat]: [f64; 2]) -> Result<Coord> {
@@ -112,6 +132,10 @@ struct Response<'a> {
     source_sha256: String,
     graph_format: u32,
     time_model: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prediction: Option<&'a PredictionReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arrive_at: Option<String>,
     context: &'a TripContext,
     coverage: &'a Coverage,
     profile_sha256: String,
@@ -192,6 +216,8 @@ fn request(args: &RouteArgs) -> Result<Request> {
         explain: args.explain,
         steps: args.steps,
         lanes: args.lanes,
+        depart_at: args.depart_at.clone(),
+        horizon_min: args.horizon_min,
     })
 }
 
@@ -240,7 +266,22 @@ pub(super) fn report(result: Result<()>) -> Result<()> {
 fn route(args: &RouteArgs) -> Result<()> {
     let request = request(args)?;
     let graph = Graph::open(&args.graph).context(Failure::GraphError)?;
-    let live = args.live.pinned(&graph, &request.context)?;
+    // A departure-time route reads the live store as a timeline instead of one snapshot.
+    let timed = request.depart_at.is_some();
+    ensure!(
+        !(timed && args.live.live_at.is_some()),
+        "--live-at does not apply to departure-time routes"
+    );
+    let live = if timed {
+        None
+    } else {
+        args.live.pinned(&graph, &request.context)?
+    };
+    let sources = Sources {
+        typical: args.typical.load()?,
+        store: args.live.live.clone(),
+        revision: args.live.live_revision,
+    };
     let explain = args.explain || request.explain;
     let response = answer(
         &graph,
@@ -250,6 +291,7 @@ fn route(args: &RouteArgs) -> Result<()> {
             explain,
             astar: args.search == "astar",
             cancel: Cancel::default(),
+            sources,
         },
         None,
     )?;
@@ -261,18 +303,28 @@ pub(super) struct Options {
     pub explain: bool,
     pub astar: bool,
     pub cancel: Cancel,
+    pub sources: Sources,
 }
 
 /// Answer one schema 1 route request against an open graph. Shared by the CLI and server.
 pub(super) fn answer(
     graph: &Graph,
-    request: Request,
+    mut request: Request,
     live: Option<Arc<Live>>,
     options: &Options,
     cached: Option<&Prebuilt>,
 ) -> Result<Value> {
     ensure!(request.schema == 1, "unsupported request schema");
-    let builtin = request.profile.is_none() && request.context == TripContext::default();
+    let builtin = request.profile.is_none()
+        && request.context == TripContext::default()
+        && request.depart_at.is_none();
+    let prediction = prepare(
+        graph,
+        request.mode,
+        (request.depart_at.as_deref(), request.horizon_min),
+        &mut request.context,
+        &options.sources,
+    )?;
     let profile = request
         .profile
         .unwrap_or_else(|| Profile::new(request.mode));
@@ -286,13 +338,8 @@ pub(super) fn answer(
     let policy = match cached {
         Some(p) if builtin && options.astar => p.get(request.mode),
         _ => {
-            let mut built = graph
-                .policy(&profile, &request.context)?
+            owned = own_policy(graph, &profile, &request.context, prediction.as_ref(), live)?
                 .with_acceleration(options.astar);
-            if let Some(live) = live {
-                built = built.with_live(live);
-            }
-            owned = built;
             &owned
         }
     };
@@ -319,7 +366,14 @@ pub(super) fn answer(
             traversals: &p.traversals,
         }),
         graph_format: graph.format_version(),
-        time_model: "snapshot",
+        time_model: time_model(prediction.as_ref()),
+        prediction: prediction.as_ref().map(|p| p.report()),
+        arrive_at: prediction.as_ref().and_then(|p| {
+            p.depart()
+                .checked_add(jiff::SignedDuration::from_millis(result.duration_ms as i64))
+                .ok()
+                .map(|t| t.to_string())
+        }),
         context: &request.context,
         profile_sha256: profile.digest(),
         coverage: policy.coverage(),

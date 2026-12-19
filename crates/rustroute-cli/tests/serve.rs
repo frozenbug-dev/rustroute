@@ -183,6 +183,17 @@ fn answers_equal_the_cli_and_errors_map_to_status_codes() {
     assert_eq!(status, 200, "{m}");
     assert_eq!(m["duration_ms"][0][1], served["duration_ms"]);
 
+    // A departure-time request builds its own prediction instead of the prebuilt policy.
+    let timed = r#"{"schema":1,"mode":"bike","locations":[[0,0],[0.002,0]],"radius_m":5,
+        "depart_at":"2026-12-16T01:00:00Z","context":{"timezone":"Europe/Bucharest"}}"#;
+    let (status, body) = server.call("POST", "/route", timed);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["time_model"], "time_dependent");
+    assert_eq!(
+        body["arrive_at"].as_str().map(|a| &a[..13]),
+        Some("2026-12-16T01")
+    );
+
     // A deadline that has already passed cancels the search.
     let (status, body) = server.call("POST", "/route?timeout_ms=0", BIKE);
     assert_eq!(

@@ -7,6 +7,7 @@ pub mod lanes;
 pub mod live;
 mod matrix;
 mod policy;
+pub mod predict;
 mod profile;
 mod search;
 pub mod section;
@@ -155,9 +156,48 @@ pub struct Diagnostics {
     pub unsupported_restrictions: u64,
 }
 
+/// Table capacities of the graph format. Tests lower them to exercise overflow handling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub vertices: u64,
+    pub segments: u64,
+    pub shape_points: u64,
+    pub classes: u64,
+    pub arcs: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            vertices: u64::from(u32::MAX),
+            segments: 1 << 31,
+            shape_points: u64::from(u32::MAX),
+            classes: u64::from(u32::MAX),
+            arcs: u64::from(u32::MAX),
+        }
+    }
+}
+
+/// How full one table is, for capacity planning.
+#[derive(Debug, Clone, Serialize)]
+pub struct Capacity {
+    pub table: &'static str,
+    pub used: u64,
+    pub limit: u64,
+}
+
+fn capacity(table: &'static str, used: usize, limit: u64) -> Result<()> {
+    ensure!(
+        (used as u64) < limit,
+        "capacity exceeded: the {table} table holds at most {limit} entries"
+    );
+    Ok(())
+}
+
 #[derive(Debug, Default)]
 pub struct GraphBuilder {
     legacy: bool,
+    limits: Limits,
     classes: Vec<(Facts, Speeds)>,
     nodes: std::collections::BTreeMap<i64, Facts>,
     vertices: Vec<Vertex>,
@@ -168,6 +208,20 @@ pub struct GraphBuilder {
 }
 
 impl GraphBuilder {
+    /// Lower the table capacities, to test overflow handling on small inputs.
+    #[must_use]
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        let defaults = Limits::default();
+        self.limits = Limits {
+            vertices: limits.vertices.min(defaults.vertices),
+            segments: limits.segments.min(defaults.segments),
+            shape_points: limits.shape_points.min(defaults.shape_points),
+            classes: limits.classes.min(defaults.classes),
+            arcs: limits.arcs.min(defaults.arcs),
+        };
+        self
+    }
+
     pub fn contextual_node(&mut self, node: i64, facts: Facts) {
         self.nodes.insert(node, facts);
     }
@@ -177,6 +231,7 @@ impl GraphBuilder {
         let speeds = access::Tags(&access::pairs(&facts))
             .potential()
             .context("unroutable road class")?;
+        capacity("road class", self.classes.len(), self.limits.classes)?;
         let id = u32::try_from(self.classes.len() + 1)?;
         self.classes.push((facts, speeds));
         Ok(id)
@@ -202,7 +257,8 @@ impl GraphBuilder {
 
     pub fn vertex(&mut self, node: i64, coord: Coord, pass: u8) -> Result<VertexId> {
         ensure!(coord.valid() && pass <= ALL, "invalid node {node}");
-        let id = VertexId(u32::try_from(self.vertices.len()).context("too many vertices")?);
+        capacity("vertex", self.vertices.len(), self.limits.vertices)?;
+        let id = VertexId(self.vertices.len() as u32);
         self.vertices.push(Vertex { node, coord, pass });
         Ok(id)
     }
@@ -216,9 +272,9 @@ impl GraphBuilder {
         interior: &[Coord],
         speeds: Speeds,
     ) -> Result<SegmentId> {
-        ensure!(self.segments.len() < 1 << 31, "too many directed arcs");
+        capacity("segment", self.segments.len(), self.limits.segments)?;
         let id = SegmentId(self.segments.len() as u32);
-        let offset = u32::try_from(self.points.len()).context("shape table overflow")?;
+        let offset = self.points.len() as u32;
         ensure!(
             span.last > span.first && (span.last - span.first) as usize == interior.len() + 1,
             "invalid span on way {}",
@@ -238,10 +294,11 @@ impl GraphBuilder {
             .get(to.0 as usize)
             .context("invalid segment head")?
             .coord;
-        ensure!(
-            u32::try_from(u64::from(offset) + interior.len() as u64 + 2).is_ok(),
-            "shape table overflow"
-        );
+        capacity(
+            "shape point",
+            self.points.len() + interior.len() + 1,
+            self.limits.shape_points,
+        )?;
         self.points.push(a);
         self.points.extend_from_slice(interior);
         self.points.push(b);
@@ -272,10 +329,14 @@ impl GraphBuilder {
                 }
             }
         }
+        let total: u64 = offsets.iter().map(|&n| u64::from(n)).sum();
+        ensure!(
+            total <= self.limits.arcs,
+            "capacity exceeded: the arc table holds at most {} entries",
+            self.limits.arcs
+        );
         for i in 1..offsets.len() {
-            offsets[i] = offsets[i]
-                .checked_add(offsets[i - 1])
-                .context("arc table overflow")?;
+            offsets[i] += offsets[i - 1];
         }
         let mut arcs = vec![ArcId(0); offsets[self.vertices.len()] as usize];
         // Backfill each row, converting the exclusive ends into start offsets.
@@ -325,6 +386,50 @@ impl Graph {
     pub fn facts(&self, id: SegmentId) -> Option<&Facts> {
         let class = self.segments().get(id.0 as usize)?.class;
         Some(&self.data.classes.get(class.checked_sub(1)? as usize)?.0)
+    }
+
+    /// Use of each fixed-width table, to plan larger builds.
+    pub fn capacity(&self) -> Vec<Capacity> {
+        let limits = Limits::default();
+        let longest = self
+            .data
+            .segments
+            .iter()
+            .map(|s| s.length_mm)
+            .max()
+            .unwrap_or(0);
+        vec![
+            Capacity {
+                table: "vertex",
+                used: self.data.vertices.len() as u64,
+                limit: limits.vertices,
+            },
+            Capacity {
+                table: "segment",
+                used: self.data.segments.len() as u64,
+                limit: limits.segments,
+            },
+            Capacity {
+                table: "arc",
+                used: self.arcs.len() as u64,
+                limit: limits.arcs,
+            },
+            Capacity {
+                table: "shape point",
+                used: self.data.points.len() as u64,
+                limit: limits.shape_points,
+            },
+            Capacity {
+                table: "road class",
+                used: self.data.classes.len() as u64,
+                limit: limits.classes,
+            },
+            Capacity {
+                table: "segment length (mm)",
+                used: u64::from(longest),
+                limit: u64::from(u32::MAX),
+            },
+        ]
     }
 
     pub fn source_sha256(&self) -> String {

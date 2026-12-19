@@ -6,7 +6,11 @@
 //! recompiled in the background and each request pins one snapshot. SIGTERM or SIGINT stop
 //! accepting, let in-flight requests finish, and cancel the rest after a grace period.
 
-use super::{matrix, route, write_json};
+use super::{
+    matrix,
+    predict::{Sources, TypicalFlag},
+    route, write_json,
+};
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use jiff::Timestamp;
@@ -56,6 +60,8 @@ pub(super) struct ServeArgs {
     /// After a stop signal, wait this long for in-flight requests before cancelling them.
     #[arg(long, default_value_t = 30)]
     grace_s: u64,
+    #[command(flatten)]
+    typical: TypicalFlag,
 }
 
 /// Policies for the built-in profiles and default context, one per mode, compiled against one
@@ -94,6 +100,8 @@ struct State {
     graph: &'static Graph,
     store: Option<Store>,
     prebuilt: RwLock<Arc<Prebuilt>>,
+    /// Typical speeds and the live store for requests with `depart_at`.
+    sources: Sources,
     timeout: Duration,
     read_timeout: Duration,
     max_body: usize,
@@ -123,6 +131,11 @@ pub(super) fn run(args: &ServeArgs) -> Result<()> {
         graph,
         store,
         prebuilt: RwLock::new(Arc::new(Prebuilt::build(graph, live)?)),
+        sources: Sources {
+            typical: args.typical.load()?,
+            store: args.live.clone(),
+            revision: None,
+        },
         timeout: Duration::from_millis(args.timeout_ms),
         read_timeout: Duration::from_millis(args.read_timeout_ms),
         max_body: args.max_body,
@@ -430,14 +443,24 @@ fn respond(state: &State, request: &Request, started: Instant) -> (u16, Value) {
                     &route::Options {
                         explain: false,
                         astar: true,
-                        cancel,
+                        cancel: cancel.clone(),
+                        sources: state.sources.clone(),
                     },
                     Some(&prebuilt),
                 )
             }),
         ("POST", "/matrix") => serde_json::from_slice(&request.body)
             .map_err(anyhow::Error::from)
-            .and_then(|r| matrix::answer(state.graph, r, live, &cancel, Some(&prebuilt))),
+            .and_then(|r| {
+                matrix::answer(
+                    state.graph,
+                    r,
+                    live,
+                    &cancel,
+                    Some(&prebuilt),
+                    &state.sources,
+                )
+            }),
         _ => {
             return (
                 404,

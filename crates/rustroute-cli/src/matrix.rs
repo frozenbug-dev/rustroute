@@ -1,7 +1,9 @@
 //! Schema 1 stop matrices and evaluated or base graph exports.
 use super::{
     live::LiveFlags,
-    parent, protect,
+    parent,
+    predict::{Sources, TypicalFlag, own_policy, prepare, time_model},
+    protect,
     route::{Failure, coordinate, read_json, report},
     serve::Prebuilt,
     write_json,
@@ -11,6 +13,7 @@ use clap::{Args, ValueEnum};
 use rustroute_core::{
     Cancel, CellStatus, Graph, Mode, Profile, Snap, TripContext,
     live::{Live, Report},
+    predict::PredictionReport,
 };
 use serde::{Deserialize, Serialize};
 use std::{io, path::PathBuf, sync::Arc};
@@ -26,6 +29,8 @@ pub(super) struct MatrixArgs {
     request: PathBuf,
     #[command(flatten)]
     live: LiveFlags,
+    #[command(flatten)]
+    typical: TypicalFlag,
     /// Write JSON to a file. Defaults to stdout.
     #[arg(short, long)]
     output: Option<PathBuf>,
@@ -58,6 +63,9 @@ pub(super) struct Request {
     #[serde(default)]
     context: TripContext,
     stop_behavior: StopBehavior,
+    /// Every source leaves at this RFC3339 instant; cells are earliest arrivals.
+    depart_at: Option<String>,
+    horizon_min: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -90,6 +98,8 @@ struct Snapshot {
     time_model: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     live: Option<Report>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prediction: Option<PredictionReport>,
 }
 
 pub(super) fn run(args: &MatrixArgs) -> Result<()> {
@@ -99,8 +109,22 @@ pub(super) fn run(args: &MatrixArgs) -> Result<()> {
 fn matrix(args: &MatrixArgs) -> Result<()> {
     let request: Request = read_json(&args.request)?;
     let graph = Graph::open(&args.graph).context(Failure::GraphError)?;
-    let live = args.live.pinned(&graph, &request.context)?;
-    let response = answer(&graph, request, live, &Cancel::default(), None)?;
+    let timed = request.depart_at.is_some();
+    ensure!(
+        !(timed && args.live.live_at.is_some()),
+        "--live-at does not apply to departure-time matrices"
+    );
+    let live = if timed {
+        None
+    } else {
+        args.live.pinned(&graph, &request.context)?
+    };
+    let sources = Sources {
+        typical: args.typical.load()?,
+        store: args.live.live.clone(),
+        revision: args.live.live_revision,
+    };
+    let response = answer(&graph, request, live, &Cancel::default(), None, &sources)?;
     (|| {
         if let Some(output) = &args.output {
             protect(&args.graph, output)?;
@@ -123,6 +147,7 @@ pub(super) fn answer(
     live: Option<Arc<Live>>,
     cancel: &Cancel,
     cached: Option<&Prebuilt>,
+    timing: &Sources,
 ) -> Result<serde_json::Value> {
     ensure!(request.schema == 1, "unsupported request schema");
     ensure!(!request.stops.is_empty(), "at least one stop is required");
@@ -145,7 +170,16 @@ pub(super) fn answer(
         .iter()
         .map(|s| coordinate(s.location))
         .collect::<Result<Vec<_>>>()?;
-    let builtin = request.profile.is_none() && request.context == TripContext::default();
+    let builtin = request.profile.is_none()
+        && request.context == TripContext::default()
+        && request.depart_at.is_none();
+    let prediction = prepare(
+        graph,
+        request.mode,
+        (request.depart_at.as_deref(), request.horizon_min),
+        &mut request.context,
+        timing,
+    )?;
     let profile = request
         .profile
         .take()
@@ -157,11 +191,7 @@ pub(super) fn answer(
     let policy = match cached {
         Some(p) if builtin => p.get(request.mode),
         _ => {
-            let mut built = graph.policy(&profile, &request.context)?;
-            if let Some(live) = live {
-                built = built.with_live(live);
-            }
-            owned = built;
+            owned = own_policy(graph, &profile, &request.context, prediction.as_ref(), live)?;
             &owned
         }
     };
@@ -178,14 +208,19 @@ pub(super) fn answer(
     let response = Response {
         schema: 1,
         mode: request.mode,
-        objective: "weight",
+        objective: if prediction.is_some() {
+            "arrival"
+        } else {
+            "weight"
+        },
         stop_behavior: request.stop_behavior,
         snapshot: Snapshot {
             source_sha256: graph.source_sha256(),
             graph_format: graph.format_version(),
             profile_sha256: profile.digest(),
-            time_model: "snapshot",
+            time_model: time_model(prediction.as_ref()),
             live: live_report,
+            prediction: prediction.as_ref().map(|p| p.report().clone()),
         },
         stops: request
             .stops

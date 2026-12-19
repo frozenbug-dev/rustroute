@@ -204,6 +204,18 @@ impl Observation {
         }
     }
 
+    /// Instants inside `(from, until)` where this observation starts or stops applying.
+    pub(crate) fn changes(
+        &self,
+        from: Timestamp,
+        until: Timestamp,
+    ) -> impl Iterator<Item = Timestamp> {
+        [&self.valid_from, &self.valid_until]
+            .into_iter()
+            .filter_map(|r| r.as_ref().and_then(|r| r.parse::<Timestamp>().ok()))
+            .filter(move |t| *t > from && *t < until)
+    }
+
     /// Whether the observation applies at `at`. Unbounded ends are open.
     fn active(&self, at: Timestamp) -> Activity {
         let parse = |r: &Option<String>| r.as_ref().and_then(|r| r.parse::<Timestamp>().ok());
@@ -495,12 +507,27 @@ impl Graph {
     }
 
     fn match_span(&self, o: &Observation) -> Result<Vec<ArcId>, String> {
-        let way = o.way.unwrap_or_default();
+        self.match_oriented(
+            o.way.unwrap_or_default(),
+            o.from_node,
+            o.to_node,
+            o.direction,
+        )
+    }
+
+    /// Arcs of an oriented way span: `from_node` → `to_node`, or the whole way in `direction`.
+    pub(crate) fn match_oriented(
+        &self,
+        way: i64,
+        from_node: Option<i64>,
+        to_node: Option<i64>,
+        direction: Option<Direction>,
+    ) -> Result<Vec<ArcId>, String> {
         let chain = self.way_chain(way);
         if chain.is_empty() {
             return Err(format!("way {way} is not in the graph"));
         }
-        if let Some(dir) = o.direction {
+        if let Some(dir) = direction {
             let mut arcs = Vec::new();
             for &(_, _, _, s) in &chain {
                 if dir != Direction::Backward {
@@ -527,8 +554,8 @@ impl Graph {
             }
         };
         let (a, b) = (
-            find(o.from_node.unwrap_or_default())?,
-            find(o.to_node.unwrap_or_default())?,
+            find(from_node.unwrap_or_default())?,
+            find(to_node.unwrap_or_default())?,
         );
         Ok(if a < b {
             chain[a..b].iter().map(|c| c.3.arc(false)).collect()
@@ -688,6 +715,26 @@ impl Live {
 
     pub fn report(&self) -> &Report {
         &self.report
+    }
+
+    /// Arcs closed for `mode`.
+    pub(crate) fn closed_arcs(&self, mode: Mode) -> impl Iterator<Item = ArcId> + '_ {
+        self.arcs
+            .iter()
+            .filter(move |(_, e)| e.closed & mode.bit() != 0)
+            .map(|(a, _)| *a)
+    }
+
+    /// Turns closed for `mode`.
+    pub(crate) fn closed_turns(&self, mode: Mode) -> impl Iterator<Item = (ArcId, ArcId)> + '_ {
+        self.turns
+            .iter()
+            .filter(move |(_, e)| e.closed & mode.bit() != 0)
+            .map(|(t, _)| *t)
+    }
+
+    pub(crate) fn has_turn_effects(&self) -> bool {
+        !self.turns.is_empty()
     }
 
     pub(crate) fn closed(&self, arc: ArcId, mode: Mode) -> bool {
