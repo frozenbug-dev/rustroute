@@ -47,7 +47,9 @@ const SQUEEZE: f64 = 4.;
 /// Lateral distance over which a drawn lane change is spread.
 const CHANGE_DRAW_M: f64 = 25.;
 /// Cut back on each side of a junction whose drawn ends do not meet, replaced by a curve.
-const JOIN_M: f64 = 8.;
+const JOIN_M: f64 = 6.;
+/// The longest cut on either side of a junction curve, for the sharpest bends.
+const JOIN_MAX_M: f64 = 18.;
 const JOIN_STEPS: usize = 12;
 /// Spacing of the drawn lane-change curve.
 const CHANGE_SAMPLE_M: f64 = 1.5;
@@ -240,6 +242,18 @@ impl Policy<'_> {
         // First traversal after the ring that traversal i is on or about to enter.
         let ring_exit = |i: usize| (i + 1..n).find(|&k| !ring[k]);
         let ring_lane = ring_targets(graph, route, &ring, |i| options[i].lanes.len());
+        // The movement guidance announces at each manoeuvre junction (a fork's "keep right"
+        // rather than its near-straight angle), so lane choice and lane hints agree.
+        let announced: std::collections::HashMap<usize, &'static str> =
+            if self.mode == Mode::Car && n > 1 {
+                self.directions(route)
+                    .iter()
+                    .filter(|s| !matches!(s.maneuver.kind, "depart" | "arrive" | "roundabout"))
+                    .filter_map(|s| Some((s.geometry_range[0], s.maneuver.modifier?)))
+                    .collect()
+            } else {
+                std::collections::HashMap::new()
+            };
         let mut conflicts = 0;
         // Arrow penalty for leaving traversal i in lane j, at junction i.
         let arrows: Vec<Vec<f64>> = (0..n)
@@ -260,7 +274,10 @@ impl Policy<'_> {
                 } else {
                     b
                 };
-                let movement = modifier(signed(graph.departure(toward) - graph.arrival(a)));
+                let movement = match announced.get(&route.ends[i]) {
+                    Some(&m) if !entering => m,
+                    _ => modifier(signed(graph.departure(toward) - graph.arrival(a))),
+                };
                 let lanes = &options[i].lanes;
                 if lanes.iter().all(|l| l.turn.is_none()) {
                     // Untagged: turn from the side you turn to, unless entering or leaving a ring.
@@ -556,77 +573,86 @@ fn cumulative(xy: &[[f64; 2]]) -> Vec<f64> {
     along
 }
 
-/// The point `d` metres along a polyline, and the index of the first vertex after it.
-fn cut(xy: &[[f64; 2]], d: f64) -> ([f64; 2], usize) {
-    let along = cumulative(xy);
-    let k = along.partition_point(|&a| a <= d).clamp(1, xy.len() - 1);
-    let span = (along[k] - along[k - 1]).max(1e-9);
-    let t = ((d - along[k - 1]) / span).clamp(0., 1.);
-    let (a, b) = (xy[k - 1], xy[k]);
-    ([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t], k)
-}
-
 /// Concatenate offset traversals. Where one strip's end does not meet the next one's start,
 /// or the two meet at a bend (a turn, a lane shift across a junction, a one-way
-/// carriageway joining a two-way way), cut both back by up to [`JOIN_M`] and bridge them
-/// with a cubic Bézier whose handles follow each strip, so the line leaves one strip and
-/// joins the next tangentially and cannot fold back on itself.
+/// carriageway joining a two-way way), cut the line back on both sides and bridge the gap
+/// with a cubic Bézier whose handles follow the line, so it leaves one strip and joins the
+/// next tangentially. The cut grows with the bend (an offset strip overshoots the inside of
+/// a corner), may run across short traversals and stops halfway to the neighbouring curve,
+/// so the line cannot fold back on itself.
 fn join(parts: Vec<Vec<[f64; 2]>>) -> Vec<[f64; 2]> {
     let unit = |a: [f64; 2], b: [f64; 2]| {
         let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
         let len = dx.hypot(dy).max(1e-9);
         [dx / len, dy / len]
     };
-    let mut out: Vec<[f64; 2]> = Vec::new();
-    // Length of the last part still in `out`, so a cut never reaches into an earlier one.
-    let mut last_len = 0.;
-    for part in parts.into_iter().filter(|p| !p.is_empty()) {
-        let len = cumulative(&part).last().copied().unwrap_or(0.);
-        if out.len() < 2 || part.len() < 2 {
-            out.extend(&part);
-            last_len = len;
-            continue;
-        }
-        let (end, start) = (out[out.len() - 1], part[0]);
-        let (din, dout) = (unit(out[out.len() - 2], end), unit(start, part[1]));
-        let bend = (din[0] * dout[1] - din[1] * dout[0])
-            .atan2(din[0] * dout[0] + din[1] * dout[1])
-            .to_degrees()
-            .abs();
-        if (end[0] - start[0]).hypot(end[1] - start[1]) < 0.05 && bend < JOIN_BEND_DEG {
-            out.extend(&part);
-            last_len = len;
-            continue;
-        }
-        // Cut the tail of `out`.
-        let back = JOIN_M.min(0.4 * last_len);
-        let mut run = 0.;
-        let mut a = out[0];
-        let mut ta = din;
-        while out.len() >= 2 {
-            let (p, q) = (out[out.len() - 1], out[out.len() - 2]);
-            let step = (p[0] - q[0]).hypot(p[1] - q[1]);
-            ta = unit(q, p);
-            if run + step >= back {
-                let t = ((back - run) / step.max(1e-9)).clamp(0., 1.);
-                a = [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t];
-                out.pop();
-                break;
+    // The whole line, and each junction as (index of the last point before it, bend).
+    let mut pts: Vec<[f64; 2]> = Vec::new();
+    let mut joints: Vec<(usize, f64)> = Vec::new();
+    for part in parts.into_iter().filter(|p| p.len() >= 2) {
+        if pts.len() >= 2 {
+            let (end, start) = (pts[pts.len() - 1], part[0]);
+            let (din, dout) = (unit(pts[pts.len() - 2], end), unit(start, part[1]));
+            let bend = (din[0] * dout[1] - din[1] * dout[0])
+                .atan2(din[0] * dout[0] + din[1] * dout[1])
+                .to_degrees()
+                .abs();
+            if (end[0] - start[0]).hypot(end[1] - start[1]) >= 0.05 || bend >= JOIN_BEND_DEG {
+                joints.push((pts.len() - 1, bend));
             }
-            run += step;
-            out.pop();
         }
-        out.push(a);
-        // Cut the head of the part.
-        let ahead = JOIN_M.min(0.4 * len);
-        let (b, k) = cut(&part, ahead);
-        let tb = unit(part[k - 1], part[k]);
+        pts.extend(part);
+    }
+    if joints.is_empty() {
+        return pts;
+    }
+    let along = cumulative(&pts);
+    let total = along[along.len() - 1];
+    let at = |s: f64| -> ([f64; 2], [f64; 2]) {
+        let k = along.partition_point(|&a| a <= s).clamp(1, pts.len() - 1);
+        let span = (along[k] - along[k - 1]).max(1e-9);
+        let t = ((s - along[k - 1]) / span).clamp(0., 1.);
+        let (a, b) = (pts[k - 1], pts[k]);
+        (
+            [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t],
+            unit(a, b),
+        )
+    };
+    // Each curve as an interval along the line: [junction end - back, junction start + ahead].
+    let spans: Vec<(f64, f64)> = joints
+        .iter()
+        .map(|&(k, _)| (along[k], along[(k + 1).min(pts.len() - 1)]))
+        .collect();
+    let mut curves: Vec<(f64, f64)> = Vec::with_capacity(joints.len());
+    for (j, &(_, bend)) in joints.iter().enumerate() {
+        let want = (JOIN_M * (1. + bend.min(150.) / 90.)).min(JOIN_MAX_M);
+        let (s0, s1) = spans[j];
+        let before = if j == 0 {
+            s0
+        } else {
+            (s0 - spans[j - 1].1) / 2.
+        };
+        let after = if j + 1 == spans.len() {
+            total - s1
+        } else {
+            (spans[j + 1].0 - s1) / 2.
+        };
+        curves.push((s0 - want.min(before.max(0.)), s1 + want.min(after.max(0.))));
+    }
+    let mut out = Vec::with_capacity(pts.len() + joints.len() * JOIN_STEPS);
+    let mut k = 0;
+    for &(from, to) in &curves {
+        while k < pts.len() && along[k] < from {
+            out.push(pts[k]);
+            k += 1;
+        }
+        let ((a, ta), (b, tb)) = (at(from), at(to));
         let h = (b[0] - a[0]).hypot(b[1] - a[1]) / 3.;
         let (c1, c2) = (
             [a[0] + ta[0] * h, a[1] + ta[1] * h],
             [b[0] - tb[0] * h, b[1] - tb[1] * h],
         );
-        for s in 1..JOIN_STEPS {
+        for s in 0..=JOIN_STEPS {
             let t = s as f64 / JOIN_STEPS as f64;
             let u = 1. - t;
             let w = [u * u * u, 3. * u * u * t, 3. * u * t * t, t * t * t];
@@ -635,10 +661,11 @@ fn join(parts: Vec<Vec<[f64; 2]>>) -> Vec<[f64; 2]> {
                 w[0] * a[1] + w[1] * c1[1] + w[2] * c2[1] + w[3] * b[1],
             ]);
         }
-        out.push(b);
-        out.extend(&part[k..]);
-        last_len = len - ahead;
+        while k < pts.len() && along[k] <= to {
+            k += 1;
+        }
     }
+    out.extend(&pts[k..]);
     out
 }
 

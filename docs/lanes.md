@@ -42,7 +42,7 @@ The road route is fixed first. A Viterbi pass over the traversals then picks one
 
 - **Same lane across junctions.** At a junction the vehicle keeps its lane: the same index when the counts match, counted from the right after a right turn (and when leaving a ring), from the left after a left turn, proportional otherwise. Each lane away from it costs one change, made along the next way. A traversal shorter than 30 m (10 m on a ring) charges extra per change.
 - **No squeezing.** Turning into a narrower road from a lane that does not exist there (the third lane from the right into a two-lane road) costs 4 per missing lane, so the change happens before the junction.
-- **Arrows.** Leaving a traversal in a lane whose `turn:lanes` arrows do not serve the routed movement costs 8 changes. It uses the same tiered matching as [directions](directions.md): a slight right looks for `slight_right`, then `right`, then `through`.
+- **Arrows.** Leaving a traversal in a lane whose `turn:lanes` arrows do not serve the routed movement costs 8 changes. It uses the same tiered matching as [directions](directions.md): a slight right looks for `slight_right`, then `right`, then `through`. At a manoeuvre the movement is the one directions announces (a fork's "keep right", not its near-straight angle), so the chosen lane matches the lane hint.
 - **Turn side.** Without `turn:lanes`, leaving in a lane away from the side of a left or right turn costs 3 changes per lane, so a right turn comes from the rightmost lane.
 - **Roundabouts.** Arrows on a ring's own ways describe exits, so they are ignored inside the ring. On the approach, a first exit is matched like a right turn; for any later exit every lane that leads into the ring (`through`, `left`, `reverse`, `none` and their slight and sharp forms) is valid, and the ring rule decides how far in. The ring lane is `round(sweep / 360 × lanes)` counted from the outside (at least the outer lane), held for the whole pass, at 1 per lane either side per ring way. Lane changes on a ring way or just after a turn cost 0.25 extra, so the vehicle settles before the ring and changes further along the exit road. On Piața Universității (4 lanes in, 4 on the ring, 2 on Carol I, about 200° round) the route uses the second lane from the right on the approach, round the ring and on Carol I.
 - **Keep right.** A car pays a little for every lane from the right; a bike on the carriageway pays more.
@@ -51,7 +51,7 @@ The road route is fixed first. A Viterbi pass over the traversals then picks one
 
 ## Drawing
 
-Each traversal's geometry is offset by its strip offset, with mitred corners. A lane change is drawn as a smoothstep S (a cubic with flat ends) over up to 25 m, sampled every 1.5 m. At a junction where the strips do not meet or bend by more than 15°, both are cut back by up to 8 m and bridged by a cubic Bézier whose handles follow each strip, so the line leaves one strip and joins the next tangentially. That reads as the turn path, because rustile trims strips at junctions, and it cannot fold back on itself.
+Each traversal's geometry is offset by its strip offset, with mitred corners. A lane change is drawn as a smoothstep S (a cubic with flat ends) over up to 25 m, sampled every 1.5 m. At a junction where the strips do not meet or bend by more than 15°, the line is cut back on both sides, by 6 m plus 6 m per 90° of bend (at most 18 m, across short traversals if need be, and never past halfway to the next curve), and bridged by a cubic Bézier whose handles follow the line, so it leaves one strip and joins the next tangentially. Longer cuts at sharp bends matter because an offset strip overshoots the inside of a corner. That reads as the turn path, because rustile trims strips at junctions, and it cannot fold back on itself.
 
 ![Rightmost through lane before the fork, beside the bus lane](screenshots/m7-lane-fork.png)
 ![Lane change on Strada Buzești before Piața Victoriei](screenshots/m7-victoriei-lanes.png)
@@ -59,6 +59,9 @@ Each traversal's geometry is offset by its strip offset, with mitred corners. A 
 ![Piața Universității: second lane from the right on the approach, round the ring and on Carol I](screenshots/lanes-roundabout.png)
 ![Right lane along Carol I for the right turn at Piața C. A. Rosetti](screenshots/lanes-turn-side.png)
 ![A one-way carriageway joining a two-way way on Calea Călărașilor, bridged by a curve](screenshots/lanes-join.png)
+![Piața Regina Maria: fourth exit from the outer lane, sharp right onto a short exit stub](screenshots/lanes-regina-maria.png)
+![Timișoara, Piața Brătianu: second exit in the middle of three ring lanes, then the right-arrow lanes for the fork](screenshots/lanes-timisoara-bratianu.png)
+![Timișoara, Piața Domășnean: fourth exit on the inner lanes of the 450 m ring](screenshots/lanes-timisoara-domasnean.png)
 
 ## Not yet
 
