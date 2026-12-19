@@ -508,6 +508,11 @@ impl Policy<'_> {
         ride == 0 && self.pushable(arc).is_some()
     }
 
+    /// Whether this mode may take `arc` after `incoming`, ignoring turn restrictions.
+    pub(crate) fn usable(&self, incoming: Option<ArcId>, arc: ArcId) -> bool {
+        self.movement(incoming, arc).is_ok()
+    }
+
     fn movement(&self, incoming: Option<ArcId>, arc: ArcId) -> Result<Movement, Denied> {
         let s = self.graph.segment(arc);
         let dir = usize::from(arc.reverse());

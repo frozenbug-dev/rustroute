@@ -26,6 +26,13 @@ const SETTLE: f64 = 0.25;
 const RING_CHANGE_ROOM_MM: u64 = 10_000;
 /// Car keeps right except to pass or turn; a bike on the carriageway keeps far right.
 const KEEP_RIGHT: [f64; 3] = [0.05, 1., 0.];
+/// Per lane from the right and per kilometre: a car does not cruise in a left lane, so a
+/// long stretch outweighs the change back.
+const KEEP_RIGHT_PER_KM: [f64; 3] = [1., 0., 0.];
+/// A lane further than this from every lane across a straight join has ended there.
+const GONE_M: f64 = 2.2;
+/// Strips closer than this across a join count as the same position.
+const SAME_M: f64 = 0.3;
 /// Approach arrows that lead into a ring and round it, for any exit after the first.
 const ONWARD: &[&str] = &[
     "through",
@@ -57,8 +64,11 @@ const CHANGE_SAMPLE_M: f64 = 1.5;
 const JOIN_BEND_DEG: f64 = 15.;
 
 /// The lane to hold round a ring (right-hand traffic): the further the exit, the further
-/// in. The sweep from entry to exit picks the lane counted from the outside,
-/// `round(sweep / 360 * lanes)` (at least the outer lane), held for the whole pass. A
+/// in. The sweep from entry to exit picks the lane counted from the outside: a quarter
+/// turn takes the outer lane, a full turn the inner one, so straight across (half a turn)
+/// keeps to the outer half, `ceil((sweep - 90) / 270 * lanes)`, held for the whole pass.
+/// The exit number caps it, as drivers count exits rather than degrees: the second exit
+/// never needs more than the second lane from the outside. A
 /// narrower exit road is handled by the squeeze cost at the exit. `None` off rings and on a
 /// ring the route never leaves.
 fn ring_targets(
@@ -66,6 +76,7 @@ fn ring_targets(
     route: &Route,
     ring: &[bool],
     lanes: impl Fn(usize) -> usize,
+    exit_number: impl Fn(usize) -> Option<u32>,
 ) -> Vec<Option<usize>> {
     let n = route.trace.len();
     let mut out = vec![None; n];
@@ -88,7 +99,10 @@ fn ring_targets(
         for (i, slot) in out.iter_mut().enumerate().take(exit).skip(first) {
             let width = lanes(i);
             if width >= 2 {
-                let from_outside = ((sweep / 360. * width as f64).round() as usize).clamp(1, width);
+                let by_sweep = ((sweep - 90.) / 270. * width as f64).ceil() as usize;
+                let from_outside = exit_number(first)
+                    .map_or(by_sweep, |e| by_sweep.min(e as usize))
+                    .clamp(1, width);
                 *slot = Some(width - from_outside);
             }
         }
@@ -133,6 +147,9 @@ struct Options {
     section: Option<CrossSection>,
     lanes: Vec<Candidate>,
     tagged: bool,
+    /// The way also carries traffic the other way: its line is the road's centre, not
+    /// this carriageway's.
+    two_way: bool,
 }
 
 fn tagged(facts: &crate::access::Facts) -> bool {
@@ -149,10 +166,12 @@ impl Policy<'_> {
                 section: None,
                 lanes: vec![],
                 tagged: false,
+                two_way: false,
             };
         };
         let section = CrossSection::read(facts);
         let mut lanes = Vec::new();
+        let mut two_way = false;
         if let Some(s) = &section {
             let dir = if arc.reverse() {
                 Direction::Backward
@@ -160,6 +179,10 @@ impl Policy<'_> {
                 Direction::Forward
             };
             let mine = |d: Direction| d == dir || d == Direction::Both;
+            two_way = s
+                .parts
+                .iter()
+                .any(|p| matches!(p.strip, Strip::Driving(d) if !mine(d)));
             // Left to right looking along travel.
             let order: Vec<usize> = if arc.reverse() {
                 (0..s.parts.len()).rev().collect()
@@ -207,6 +230,7 @@ impl Policy<'_> {
             section,
             lanes,
             tagged: tagged(facts),
+            two_way,
         }
     }
 
@@ -222,6 +246,7 @@ impl Policy<'_> {
             .collect();
         let width = |i: usize| options[i].lanes.len().max(1);
         let keep_right = KEEP_RIGHT[self.mode as usize];
+        let keep_right_km = KEEP_RIGHT_PER_KM[self.mode as usize];
         let prefer = |i: usize, j: usize| {
             let lanes = &options[i].lanes;
             if lanes.is_empty() {
@@ -229,7 +254,9 @@ impl Policy<'_> {
             }
             let on_carriageway = matches!(lanes[j].kind, Strip::Driving(_));
             if self.mode == Mode::Car || on_carriageway {
-                (lanes.len() - 1 - j) as f64 * keep_right
+                let t = &route.trace[i];
+                let km = f64::from(t.start_mm.abs_diff(t.end_mm)) / 1e6;
+                (lanes.len() - 1 - j) as f64 * (keep_right + km * keep_right_km)
             } else {
                 0.
             }
@@ -241,24 +268,70 @@ impl Policy<'_> {
             .collect();
         // First traversal after the ring that traversal i is on or about to enter.
         let ring_exit = |i: usize| (i + 1..n).find(|&k| !ring[k]);
-        // Cars spiral in toward later exits; a bike on a ring keeps to the outer edge.
-        let ring_lane = if self.mode == Mode::Car {
-            ring_targets(graph, route, &ring, |i| options[i].lanes.len())
+        let steps = if self.mode == Mode::Car && n > 1 {
+            self.directions(route)
         } else {
-            vec![None; n]
+            vec![]
         };
         // The movement guidance announces at each manoeuvre junction (a fork's "keep right"
         // rather than its near-straight angle), so lane choice and lane hints agree.
-        let announced: std::collections::HashMap<usize, &'static str> =
-            if self.mode == Mode::Car && n > 1 {
-                self.directions(route)
+        let announced: std::collections::HashMap<usize, &'static str> = steps
+            .iter()
+            .filter(|s| !matches!(s.maneuver.kind, "depart" | "arrive" | "roundabout"))
+            .filter_map(|s| Some((s.geometry_range[0], s.maneuver.modifier?)))
+            .collect();
+        // Announced roundabout exit numbers, by the junction where the ring is entered.
+        let exits: std::collections::HashMap<usize, u32> = steps
+            .iter()
+            .filter(|s| s.maneuver.kind == "roundabout")
+            .filter_map(|s| Some((s.geometry_range[0], s.maneuver.exit?)))
+            .collect();
+        // Cars spiral in toward later exits; a bike on a ring keeps to the outer edge.
+        let ring_lane = if self.mode == Mode::Car {
+            ring_targets(
+                graph,
+                route,
+                &ring,
+                |i| options[i].lanes.len(),
+                |first| {
+                    first
+                        .checked_sub(1)
+                        .and_then(|k| exits.get(&route.ends[k]).copied())
+                },
+            )
+        } else {
+            vec![None; n]
+        };
+        // Junctions where this mode could leave by another road than the route's (or turn
+        // back): only there do lane arrows choose anything.
+        let decision: Vec<bool> = (0..n)
+            .map(|i| {
+                if i + 1 >= n {
+                    return false;
+                }
+                let (a, b) = (route.trace[i].arc, route.trace[i + 1].arc);
+                let vertex = graph.segment(a).ends(a.reverse()).1;
+                let back = a.segment().arc(!a.reverse());
+                graph
+                    .outgoing(vertex)
                     .iter()
-                    .filter(|s| !matches!(s.maneuver.kind, "depart" | "arrive" | "roundabout"))
-                    .filter_map(|s| Some((s.geometry_range[0], s.maneuver.modifier?)))
-                    .collect()
-            } else {
-                std::collections::HashMap::new()
+                    .any(|&x| x != back && x != b && self.usable(Some(a), x))
+            })
+            .collect();
+        // Traversals i and i + 1 are one road (class and name or ref), not a ramp or side
+        // road joining it.
+        let same_road = |i: usize| {
+            let facts = |k: usize| graph.facts(route.trace[k].arc.segment());
+            let (Some(a), Some(b)) = (facts(i), facts(i + 1)) else {
+                return false;
             };
+            let tag = |f: &crate::access::Facts, k: &str| f.get(k).cloned();
+            tag(a, "highway") == tag(b, "highway")
+                && (tag(a, "name") == tag(b, "name")
+                    || (tag(a, "ref").is_some() && tag(a, "ref") == tag(b, "ref")))
+        };
+        let way_end =
+            |i: usize| i + 1 >= n || route.trace[i].span.way != route.trace[i + 1].span.way;
         let mut conflicts = 0;
         // Arrow penalty for leaving traversal i in lane j, at junction i.
         let arrows: Vec<Vec<f64>> = (0..n)
@@ -274,6 +347,10 @@ impl Policy<'_> {
                 }
                 // Entering a ring, the arrows describe the whole roundabout manoeuvre.
                 let entering = !ring[i] && ring[i + 1];
+                // Nothing to choose where no other road leaves.
+                if !entering && !decision[i] {
+                    return cost;
+                }
                 let toward = if entering {
                     ring_exit(i + 1).map_or(b, |e| route.trace[e].arc)
                 } else {
@@ -283,9 +360,24 @@ impl Policy<'_> {
                     Some(&m) if !entering => m,
                     _ => modifier(signed(graph.departure(toward) - graph.arrival(a))),
                 };
-                let lanes = &options[i].lanes;
-                if lanes.iter().all(|l| l.turn.is_none()) {
-                    // Untagged: turn from the side you turn to, unless entering or leaving a ring.
+                // `turn:lanes` describe the junction at the end of their way. A way that
+                // ends where nothing branches off hands its arrows on to the next junction.
+                let mut src = i;
+                while src > 0
+                    && options[src].lanes.iter().all(|l| l.turn.is_none())
+                    && width(src - 1) == width(i)
+                    && !ring[src - 1]
+                    && !(decision[src - 1] && way_end(src - 1))
+                {
+                    src -= 1;
+                }
+                let lanes = &options[src].lanes;
+                let applies = (way_end(i) || src != i) && lanes.iter().any(|l| l.turn.is_some());
+                if !applies {
+                    // Untagged, or tagged for a junction further on: turn from the side you
+                    // turn to (an announced fork included), unless entering or leaving a ring.
+                    let lanes = &options[i].lanes;
+                    let forked = announced.contains_key(&route.ends[i]);
                     if !ring[i] && !ring[i + 1] {
                         let last = lanes.len().saturating_sub(1);
                         for (j, c) in cost.iter_mut().enumerate().take(lanes.len()) {
@@ -293,6 +385,8 @@ impl Policy<'_> {
                                 * match movement {
                                     "right" | "sharp right" => (last - j) as f64,
                                     "left" | "sharp left" | "uturn" => j as f64,
+                                    "slight right" if forked => (last - j) as f64,
+                                    "slight left" if forked => j as f64,
                                     _ => 0.,
                                 };
                         }
@@ -344,6 +438,44 @@ impl Policy<'_> {
         let angle_at = |i: usize| {
             signed(graph.departure(route.trace[i + 1].arc) - graph.arrival(route.trace[i].arc))
         };
+        // Across a near-straight join off rings, the strip on traversal i + 1 nearest lane j
+        // of traversal i, with its distance. Offsets compare directly when both ways are
+        // drawn the same way (placement included); between a one-way carriageway and a
+        // two-way road they are measured from the left edge of this direction's lanes.
+        let nearest = |i: usize, j: usize| -> Option<(Vec<usize>, f64)> {
+            let (here, next) = (&options[i].lanes, &options[i + 1].lanes);
+            // At a fork or junction the side of the turn decides; this is for joins where the
+            // road only changes its lanes.
+            if here.is_empty()
+                || next.is_empty()
+                || ring[i]
+                || ring[i + 1]
+                || decision[i]
+                || !same_road(i)
+                || angle_at(i).abs() > 30.
+            {
+                return None;
+            }
+            let base = |o: &Options| {
+                if options[i].two_way == options[i + 1].two_way {
+                    0.
+                } else {
+                    o.lanes[0].offset
+                }
+            };
+            let at = here[j].offset - base(&options[i]);
+            let gaps: Vec<f64> = next
+                .iter()
+                .map(|c| (c.offset - base(&options[i + 1]) - at).abs())
+                .collect();
+            let best = gaps.iter().copied().fold(f64::INFINITY, f64::min);
+            Some((
+                (0..next.len())
+                    .filter(|&k| gaps[k] <= best + SAME_M)
+                    .collect(),
+                best,
+            ))
+        };
         // Lanes lost leaving traversal i in lane j: the same lane counted from the turn side
         // does not exist on the next road.
         let squeeze = |i: usize, j: usize| -> usize {
@@ -357,20 +489,13 @@ impl Policy<'_> {
             } else if angle < -30. {
                 j.saturating_sub(to - 1)
             } else {
-                0
+                // Straight on, a lane with nothing near it on the narrower road has ended.
+                nearest(i, j).map_or(0, |(_, gap)| usize::from(gap > GONE_M))
             }
         };
-        // Natural lane on traversal i + 1 when leaving traversal i in lane j: the same lane,
-        // counted from the side of the turn.
-        let entry = |i: usize, j: usize| -> usize {
+        // The same lane counted from the side of the turn.
+        let counted = |i: usize, j: usize| -> usize {
             let (from, to) = (width(i), width(i + 1));
-            if from == to {
-                return j;
-            }
-            // A bike joins a road of another width at its right edge, whatever the turn.
-            if self.mode == Mode::Bike {
-                return to - 1;
-            }
             let angle = angle_at(i);
             // Leaving a ring is a right turn whatever the bend at the exit node.
             if angle > 30. || (ring[i] && !ring[i + 1]) {
@@ -381,6 +506,25 @@ impl Policy<'_> {
                 to - 1
             } else {
                 ((j as f64) * (to - 1) as f64 / (from - 1) as f64).round() as usize
+            }
+        };
+        // Natural lane on traversal i + 1 when leaving traversal i in lane j.
+        let entry = |i: usize, j: usize| -> usize {
+            let (from, to) = (width(i), width(i + 1));
+            if from == to {
+                return j;
+            }
+            // A bike joins a road of another width at its right edge, whatever the turn.
+            if self.mode == Mode::Bike {
+                return to - 1;
+            }
+            let counted = counted(i, j);
+            // Straight on, the lane in the same place (where a lane is added or ends on
+            // one side), counting from the turn side only to break a tie.
+            match nearest(i, j) {
+                Some((near, _)) if near.contains(&counted) => counted,
+                Some((near, _)) => near[0],
+                None => counted,
             }
         };
         let changes_cost = |i: usize, natural: usize, j: usize| {
@@ -483,6 +627,44 @@ impl Policy<'_> {
                 draw[i] = Some(f64::midpoint(before, after));
             }
         }
+        // Where a one-way carriageway meets a two-way road (or a narrower way a wider one)
+        // straight on, the two lines meet at the road's centre and the strip offsets jump.
+        // The carriageway converges on that node, so the shift is spread along it: at the
+        // end of a carriageway joining the road, at the start of one leaving it.
+        let natural_offset = |i: usize| {
+            options[i + 1]
+                .lanes
+                .get(entry(i, chosen[i]))
+                .map(|c| c.offset)
+        };
+        let mut start_from: Vec<Option<f64>> = vec![None; n];
+        let mut end_at: Vec<Option<f64>> = vec![None; n];
+        for i in 0..n.saturating_sub(1) {
+            let (Some(next), false) = (natural_offset(i), options[i].lanes.is_empty()) else {
+                continue;
+            };
+            let here = traversals[i].offset_m;
+            if ring[i]
+                || ring[i + 1]
+                || draw[i].is_some()
+                || draw[i + 1].is_some()
+                || angle_at(i).abs() > 30.
+                || (next - here).abs() <= SAME_M
+            {
+                continue;
+            }
+            let (a, b) = (&options[i], &options[i + 1]);
+            let joins = if a.two_way == b.two_way {
+                a.lanes.len() < b.lanes.len()
+            } else {
+                !a.two_way
+            };
+            if joins {
+                end_at[i] = Some(next);
+            } else {
+                start_from[i + 1] = Some(here);
+            }
+        }
         let mut parts = Vec::with_capacity(n);
         for i in 0..n {
             let start = if i == 0 { 0 } else { route.ends[i - 1] };
@@ -498,11 +680,12 @@ impl Policy<'_> {
             } else {
                 to
             };
+            let from = start_from[i].unwrap_or(from);
             let xy: Vec<[f64; 2]> = points
                 .iter()
                 .map(|p| [p[0] * M_PER_DEG_LON * lat, p[1] * M_PER_DEG_LAT])
                 .collect();
-            parts.push(offset_line(&xy, from, to));
+            parts.push(offset_line(&xy, from, to, end_at[i].unwrap_or(to)));
         }
         let mut geometry: Vec<[f64; 2]> = join(parts)
             .into_iter()
@@ -527,23 +710,31 @@ const M_PER_DEG_LAT: f64 = 110_540.;
 const M_PER_DEG_LON: f64 = 111_320.;
 
 /// Offset a polyline in local metres to the right by `from` metres at its start, easing to
-/// `to` metres over [`CHANGE_DRAW_M`].
-fn offset_line(xy: &[[f64; 2]], from: f64, to: f64) -> Vec<[f64; 2]> {
+/// `to` metres over [`CHANGE_DRAW_M`], and from `to` to `end` over the same distance before
+/// its end.
+fn offset_line(xy: &[[f64; 2]], from: f64, to: f64, end: f64) -> Vec<[f64; 2]> {
     if xy.len() < 2 {
         return xy.to_vec();
     }
-    let ease = CHANGE_DRAW_M
-        .min(cumulative(xy).last().copied().unwrap_or(0.) * 0.8)
-        .max(1e-9);
-    // Sample the change densely so its curve survives sparse OSM vertices.
+    let total = cumulative(xy).last().copied().unwrap_or(0.);
+    let (starts, ends) = ((from - to).abs() > 1e-3, (end - to).abs() > 1e-3);
+    let share = if starts && ends { 0.4 } else { 0.8 };
+    let ease = CHANGE_DRAW_M.min(total * share).max(1e-9);
+    // Sample the changes densely so their curves survive sparse OSM vertices.
     let owned;
-    let xy = if (from - to).abs() > 1e-3 {
-        owned = densify(xy, ease, CHANGE_SAMPLE_M);
+    let xy = if starts || ends {
+        owned = densify(
+            xy,
+            if starts { ease } else { 0. },
+            if ends { total - ease } else { f64::INFINITY },
+            CHANGE_SAMPLE_M,
+        );
         &owned[..]
     } else {
         xy
     };
     let along = cumulative(xy);
+    let smooth = |t: f64| t * t * (3. - 2. * t);
     let normal = |a: [f64; 2], b: [f64; 2]| {
         let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
         let len = dx.hypot(dy).max(1e-9);
@@ -572,20 +763,23 @@ fn offset_line(xy: &[[f64; 2]], from: f64, to: f64) -> Vec<[f64; 2]> {
             // Smoothstep: a cubic with flat ends, so the change leaves and joins each lane
             // parallel to it.
             let t = (along[k] / ease).min(1.);
-            let d = from + (to - from) * t * t * (3. - 2. * t);
+            let u = ((along[k] - (total - ease)) / ease).clamp(0., 1.);
+            let d = from + (to - from) * smooth(t) + (end - to) * smooth(u);
             [xy[k][0] + n[0] * d, xy[k][1] + n[1] * d]
         })
         .collect()
 }
 
-/// Extra vertices every `step` metres over the first `until` metres.
-fn densify(xy: &[[f64; 2]], until: f64, step: f64) -> Vec<[f64; 2]> {
+/// Extra vertices every `step` metres over the first `until` metres and from `after`
+/// metres on.
+fn densify(xy: &[[f64; 2]], until: f64, after: f64, step: f64) -> Vec<[f64; 2]> {
     let mut out = vec![xy[0]];
     let mut run = 0.;
     for w in xy.windows(2) {
         let len = (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
-        if run < until && len > step {
-            let parts = (len.min(until - run + step) / step).ceil() as usize;
+        let dense = run < until || run + len > after;
+        if dense && len > step {
+            let parts = (len / step).ceil() as usize;
             for s in 1..parts {
                 let t = (s as f64 * step / len).min(1.);
                 out.push([
@@ -711,8 +905,8 @@ mod tests {
     #[test]
     fn join_bridges_a_lane_shift_without_folding_back() {
         // Heading east 1.6 m left of the line, then after a bend 1.6 m right of it.
-        let a = offset_line(&[[0., 0.], [30., 0.]], -1.6, -1.6);
-        let b = offset_line(&[[30., 0.], [50., 10.]], 1.6, 1.6);
+        let a = offset_line(&[[0., 0.], [30., 0.]], -1.6, -1.6, -1.6);
+        let b = offset_line(&[[30., 0.], [50., 10.]], 1.6, 1.6, 1.6);
         let line = join(vec![a, b]);
         assert!(
             line.windows(2).all(|w| w[1][0] >= w[0][0] - 1e-9),
@@ -726,8 +920,8 @@ mod tests {
             "{line:?}"
         );
         // Meeting ends are left alone.
-        let c = offset_line(&[[0., 0.], [10., 0.]], 1., 1.);
-        let d = offset_line(&[[10., 0.], [20., 0.]], 1., 1.);
+        let c = offset_line(&[[0., 0.], [10., 0.]], 1., 1., 1.);
+        let d = offset_line(&[[10., 0.], [20., 0.]], 1., 1., 1.);
         assert_eq!(
             join(vec![c, d]),
             vec![[0., -1.], [10., -1.], [10., -1.], [20., -1.]]
