@@ -24,10 +24,12 @@ const LATE_CHANGE: f64 = 2.;
 const SETTLE: f64 = 0.25;
 /// On a ring, where ways are short.
 const RING_CHANGE_ROOM_MM: u64 = 10_000;
-/// Car keeps right except to pass or turn; a bike on the carriageway keeps far right.
+/// Car keeps right except to pass or turn (in town only where it picks a lane); a bike on
+/// the carriageway keeps far right.
 const KEEP_RIGHT: [f64; 3] = [0.05, 1., 0.];
-/// Per lane from the right and per kilometre: a car does not cruise in a left lane, so a
-/// long stretch outweighs the change back.
+/// Per lane from the right and per kilometre on motorways, trunk roads and motor roads: a
+/// car does not cruise in a left lane there, so a long stretch outweighs the change back.
+/// In town any lane will do.
 const KEEP_RIGHT_PER_KM: [f64; 3] = [1., 0., 0.];
 /// A lane further than this from every lane across a straight join has ended there.
 const GONE_M: f64 = 2.2;
@@ -247,20 +249,18 @@ impl Policy<'_> {
         let width = |i: usize| options[i].lanes.len().max(1);
         let keep_right = KEEP_RIGHT[self.mode as usize];
         let keep_right_km = KEEP_RIGHT_PER_KM[self.mode as usize];
-        let prefer = |i: usize, j: usize| {
-            let lanes = &options[i].lanes;
-            if lanes.is_empty() {
-                return 0.;
-            }
-            let on_carriageway = matches!(lanes[j].kind, Strip::Driving(_));
-            if self.mode == Mode::Car || on_carriageway {
-                let t = &route.trace[i];
-                let km = f64::from(t.start_mm.abs_diff(t.end_mm)) / 1e6;
-                (lanes.len() - 1 - j) as f64 * (keep_right + km * keep_right_km)
-            } else {
-                0.
-            }
-        };
+        let open_road: Vec<bool> = route
+            .trace
+            .iter()
+            .map(|t| {
+                graph.facts(t.arc.segment()).is_some_and(|f| {
+                    matches!(
+                        f.get("highway").map(String::as_str),
+                        Some("motorway" | "trunk")
+                    ) || f.get("motorroad").is_some_and(|v| v == "yes")
+                })
+            })
+            .collect();
         let ring: Vec<bool> = route
             .trace
             .iter()
@@ -287,7 +287,7 @@ impl Policy<'_> {
             .filter_map(|s| Some((s.geometry_range[0], s.maneuver.exit?)))
             .collect();
         // Cars spiral in toward later exits; a bike on a ring keeps to the outer edge.
-        let ring_lane = if self.mode == Mode::Car {
+        let mut ring_lane = if self.mode == Mode::Car {
             ring_targets(
                 graph,
                 route,
@@ -302,6 +302,12 @@ impl Policy<'_> {
         } else {
             vec![None; n]
         };
+        // A tagged ring way at the exit says itself which lanes leave there.
+        for i in 0..n.saturating_sub(1) {
+            if ring[i] && !ring[i + 1] && options[i].lanes.iter().any(|l| l.turn.is_some()) {
+                ring_lane[i] = None;
+            }
+        }
         // Junctions where this mode could leave by another road than the route's (or turn
         // back): only there do lane arrows choose anything.
         let decision: Vec<bool> = (0..n)
@@ -356,9 +362,18 @@ impl Policy<'_> {
                 } else {
                     b
                 };
+                let angle = signed(graph.departure(toward) - graph.arrival(a));
                 let movement = match announced.get(&route.ends[i]) {
                     Some(&m) if !entering => m,
-                    _ => modifier(signed(graph.departure(toward) - graph.arrival(a))),
+                    // Leaving a ring is a right turn off it, whatever the bend at the node.
+                    _ if ring[i] && !ring[i + 1] => {
+                        if angle > 30. {
+                            "right"
+                        } else {
+                            "slight right"
+                        }
+                    }
+                    _ => modifier(angle),
                 };
                 // `turn:lanes` describe the junction at the end of their way. A way that
                 // ends where nothing branches off hands its arrows on to the next junction.
@@ -378,6 +393,8 @@ impl Policy<'_> {
                     // turn to (an announced fork included), unless entering or leaving a ring.
                     let lanes = &options[i].lanes;
                     let forked = announced.contains_key(&route.ends[i]);
+                    // At a fork the branch takes as many lanes from its side as it has.
+                    let branch = width(i + 1).saturating_sub(1);
                     if !ring[i] && !ring[i + 1] {
                         let last = lanes.len().saturating_sub(1);
                         for (j, c) in cost.iter_mut().enumerate().take(lanes.len()) {
@@ -385,8 +402,10 @@ impl Policy<'_> {
                                 * match movement {
                                     "right" | "sharp right" => (last - j) as f64,
                                     "left" | "sharp left" | "uturn" => j as f64,
-                                    "slight right" if forked => (last - j) as f64,
-                                    "slight left" if forked => j as f64,
+                                    "slight right" if forked => {
+                                        (last - j).saturating_sub(branch) as f64
+                                    }
+                                    "slight left" if forked => j.saturating_sub(branch) as f64,
                                     _ => 0.,
                                 };
                         }
@@ -497,8 +516,9 @@ impl Policy<'_> {
         let counted = |i: usize, j: usize| -> usize {
             let (from, to) = (width(i), width(i + 1));
             let angle = angle_at(i);
-            // Leaving a ring is a right turn whatever the bend at the exit node.
-            if angle > 30. || (ring[i] && !ring[i + 1]) {
+            // Leaving a ring is a right turn whatever the bend at the exit node, and round a
+            // ring lanes count from the outside.
+            if angle > 30. || ring[i] {
                 (to - 1).saturating_sub(from - 1 - j)
             } else if angle < -30. {
                 j.min(to - 1)
@@ -508,8 +528,10 @@ impl Policy<'_> {
                 ((j as f64) * (to - 1) as f64 / (from - 1) as f64).round() as usize
             }
         };
-        // Natural lane on traversal i + 1 when leaving traversal i in lane j.
-        let entry = |i: usize, j: usize| -> usize {
+        // Natural lane on traversal i + 1 when leaving traversal i in lane j, for a vehicle
+        // heading for lane `toward` there: where two lanes sit equally close (a lane added
+        // half a lane to each side of the line), either is natural.
+        let entry = |i: usize, j: usize, toward: usize| -> usize {
             let (from, to) = (width(i), width(i + 1));
             if from == to {
                 return j;
@@ -522,6 +544,7 @@ impl Policy<'_> {
             // Straight on, the lane in the same place (where a lane is added or ends on
             // one side), counting from the turn side only to break a tie.
             match nearest(i, j) {
+                Some((near, _)) if near.contains(&toward) => toward,
                 Some((near, _)) if near.contains(&counted) => counted,
                 Some((near, _)) => near[0],
                 None => counted,
@@ -543,6 +566,35 @@ impl Policy<'_> {
                 + if room < needed { k * LATE_CHANGE } else { 0. }
                 + if settle { k * SETTLE } else { 0. }
         };
+        let prefer = |i: usize, j: usize| {
+            let lanes = &options[i].lanes;
+            if lanes.is_empty() {
+                return 0.;
+            }
+            let on_carriageway = matches!(lanes[j].kind, Strip::Driving(_));
+            if self.mode == Mode::Car || on_carriageway {
+                let t = &route.trace[i];
+                let km = if open_road[i] {
+                    f64::from(t.start_mm.abs_diff(t.end_mm)) / 1e6
+                } else {
+                    0.
+                };
+                // In town a car holds its lane: it keeps right only where it picks a lane
+                // anyway (at the start, after a turn, where lanes are added or the lanes
+                // begin), so a later need pulls it over near that junction rather than at
+                // the first chance.
+                let picks = self.mode != Mode::Car
+                    || open_road[i]
+                    || i == 0
+                    || angle_at(i - 1).abs() > 30.
+                    || ring[i - 1]
+                    || options[i - 1].lanes.len() != lanes.len();
+                let per_way = if picks { keep_right } else { 0. };
+                (lanes.len() - 1 - j) as f64 * (per_way + km * keep_right_km)
+            } else {
+                0.
+            }
+        };
         // Viterbi over traversals.
         let mut best: Vec<Vec<f64>> = vec![
             (0..width(0))
@@ -553,18 +605,25 @@ impl Policy<'_> {
         for i in 0..n.saturating_sub(1) {
             let mut row = vec![f64::INFINITY; width(i + 1)];
             let mut from = vec![0; width(i + 1)];
+            let mut moved = vec![0; width(i + 1)];
             for (j, &score) in best[i].iter().enumerate() {
                 let leave = score + arrows[i][j];
-                let natural = entry(i, j);
                 for (k, slot) in row.iter_mut().enumerate() {
+                    let natural = entry(i, j, k);
                     let c = leave
                         + squeeze(i, j) as f64 * SQUEEZE
                         + changes_cost(i + 1, natural, k)
                         + prefer(i + 1, k)
                         + ring_cost(ring_lane[i + 1], k);
-                    if c < *slot {
+                    // On a tie the change comes as late as it can: a vehicle holds its
+                    // lane until the change pays off.
+                    let gap = natural.abs_diff(k);
+                    let tie = (c - *slot).abs() < 1e-9;
+                    if (c < *slot && !tie) || (tie && gap > 0 && (moved[k] == 0 || gap < moved[k]))
+                    {
                         *slot = c;
                         from[k] = j;
+                        moved[k] = gap;
                     }
                 }
             }
@@ -599,7 +658,8 @@ impl Policy<'_> {
         let mut changes = 0;
         for i in 0..n.saturating_sub(1) {
             if !options[i + 1].lanes.is_empty() {
-                changes += entry(i, chosen[i]).abs_diff(chosen[i + 1]) + squeeze(i, chosen[i]);
+                changes += entry(i, chosen[i], chosen[i + 1]).abs_diff(chosen[i + 1])
+                    + squeeze(i, chosen[i]);
             }
         }
         // Offset each traversal's geometry (a change eases in over the first metres), then
@@ -634,7 +694,7 @@ impl Policy<'_> {
         let natural_offset = |i: usize| {
             options[i + 1]
                 .lanes
-                .get(entry(i, chosen[i]))
+                .get(entry(i, chosen[i], chosen[i + 1]))
                 .map(|c| c.offset)
         };
         let mut start_from: Vec<Option<f64>> = vec![None; n];
@@ -675,7 +735,7 @@ impl Policy<'_> {
             } else if i > 0 && !options[i].lanes.is_empty() {
                 options[i]
                     .lanes
-                    .get(entry(i - 1, chosen[i - 1]))
+                    .get(entry(i - 1, chosen[i - 1], chosen[i]))
                     .map_or(to, |c| c.offset)
             } else {
                 to
