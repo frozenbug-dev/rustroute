@@ -52,7 +52,7 @@
         "schema": {"const": 1},
         "base": {"$ref": "#/$defs/mode"},
         "rules": {"type": "array", "maxItems": 64, "items": {"$ref": "#/$defs/rule"}},
-        "push": {"type": "object", "additionalProperties": false, "description": "Bike only: dismount and push where riding is not allowed but walking is", "properties": {"speed_kph": {"type": "integer", "minimum": 1, "maximum": 10, "default": 4}, "dismount_ms": {"type": "integer", "minimum": 0, "default": 15000}}},
+        "push": {"type": "object", "additionalProperties": false, "description": "Bike only: dismount and push where riding is not allowed but walking is. On by default for the built-in bike; a profile without it never pushes", "properties": {"speed_kph": {"type": "integer", "minimum": 1, "maximum": 10, "default": 4}, "dismount_ms": {"type": "integer", "minimum": 0, "default": 15000}}},
         "zones": {
           "type": "object", "maxProperties": 16,
           "propertyNames": {"type": "string", "minLength": 1, "maxLength": 128},

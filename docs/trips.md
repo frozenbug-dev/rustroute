@@ -4,7 +4,7 @@ Two kinds of mode change: pushing a bike where riding is not allowed, and leavin
 
 ## Pushing a bike
 
-A bike profile can opt in to pushing:
+The built-in bike pushes by default (4 km/h, 15 s per dismount), so a short gap in the cycling network costs a dismount instead of a detour: at Piața Spitalului in Arad a cycle path ends 24 m against a one-way, and walking that stretch saves 260 m round the roundabout. A profile file opts in, with its own pace and penalty:
 
 ```json
 {"schema": 1, "base": "bike", "push": {"speed_kph": 4, "dismount_ms": 15000}}
@@ -25,7 +25,9 @@ Get back on your bike along Ride Street
 You have arrived
 ```
 
-Without `push`, the built-in bike profile never leaves the cycling network, except to cross the road at pedestrian crossings ([policies](policies.md)).
+A profile file without `push` never leaves the cycling network, except to cross the road at pedestrian crossings ([policies](policies.md)). With pushing allowed, a destination may also snap to a footway.
+
+![Walking the bike 24 m against a one-way at Piața Spitalului](screenshots/bike-push-gap.png)
 
 ## Park and walk
 

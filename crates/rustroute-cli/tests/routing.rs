@@ -78,7 +78,16 @@ fn via_way_keeps_history_across_internal_splits() {
     import(dir.path(), 512).save(&path).unwrap();
     let g = Graph::open(&path).unwrap();
     assert!(g.route(point(20.5), point(23.5), Mode::Car, 1.).is_err());
-    assert!(g.route(point(20.), point(24.), Mode::Bike, 1.).is_err());
+    // Riding only: the built-in bike could walk back along the via way and ride it again.
+    let ride: rustroute_core::Profile =
+        serde_json::from_str(r#"{"schema": 1, "base": "bike"}"#).unwrap();
+    let ride = g
+        .policy(&ride, &rustroute_core::TripContext::default())
+        .unwrap();
+    assert!(
+        ride.route(point(20.), point(24.), 1., false, false)
+            .is_err()
+    );
     let other = g
         .route(Coord::from_degrees(0.001, 0.022), point(24.), Mode::Car, 1.)
         .unwrap();

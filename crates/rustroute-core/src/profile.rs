@@ -21,7 +21,7 @@ pub struct Profile {
     pub push: Option<Push>,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Push {
     /// Walking pace while pushing.
@@ -30,6 +30,15 @@ pub struct Push {
     /// Charged once each time the rider dismounts.
     #[serde(default = "Push::penalty")]
     pub dismount_ms: u32,
+}
+
+impl Default for Push {
+    fn default() -> Self {
+        Self {
+            speed_kph: Self::speed(),
+            dismount_ms: Self::penalty(),
+        }
+    }
 }
 
 impl Push {
@@ -252,13 +261,16 @@ impl Rule {
 }
 
 impl Profile {
+    /// The built-in profile of a mode. The built-in bike pushes where it may not ride, so
+    /// short gaps in the cycling network (a few metres against a one-way, a footway between
+    /// two cycle paths) cost a dismount rather than a detour. A profile file opts in.
     pub fn new(base: Mode) -> Self {
         Self {
             schema: 1,
             base,
             rules: Vec::new(),
             zones: BTreeMap::new(),
-            push: None,
+            push: (base == Mode::Bike).then(Push::default),
         }
     }
 
@@ -271,7 +283,7 @@ impl Profile {
     }
 
     pub(super) fn built_in(&self) -> bool {
-        self.rules.is_empty() && self.zones.is_empty() && self.push.is_none()
+        self.rules.is_empty() && self.zones.is_empty() && self.push == Self::new(self.base).push
     }
 
     pub(super) fn program(&self) -> Result<Program> {

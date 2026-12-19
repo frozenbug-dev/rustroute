@@ -135,7 +135,7 @@ fn park_and_walk_takes_the_best_transfer_not_the_nearest() {
 }
 
 #[test]
-fn bikes_are_pushed_only_when_the_profile_allows_it() {
+fn bikes_are_pushed_by_default_or_when_the_profile_allows_it() {
     let dir = tempfile::tempdir().unwrap();
     let g = graph(dir.path());
     let g = g.to_str().unwrap();
@@ -164,10 +164,12 @@ fn bikes_are_pushed_only_when_the_profile_allows_it() {
             .map(|t| (t["span"]["way"].as_i64().unwrap(), t["push"] == true))
             .collect()
     };
-    let ride = route(&[]);
+    // A profile file without `push` keeps the bike on the cycling network.
+    let profile = dir.path().join("push.json");
+    fs::write(&profile, r#"{"schema": 1, "base": "bike"}"#).unwrap();
+    let ride = route(&["--profile", profile.to_str().unwrap()]);
     assert_eq!(ways(&ride), [(240, false), (243, false), (242, false)]);
 
-    let profile = dir.path().join("push.json");
     fs::write(
         &profile,
         r#"{"schema": 1, "base": "bike", "push": {"speed_kph": 4, "dismount_ms": 15000}}"#,
@@ -175,6 +177,8 @@ fn bikes_are_pushed_only_when_the_profile_allows_it() {
     .unwrap();
     let push = route(&["--profile", profile.to_str().unwrap()]);
     assert_eq!(ways(&push), [(240, false), (241, true), (242, false)]);
+    // The built-in bike pushes too.
+    assert_eq!(ways(&route(&[])), ways(&push));
     // About 111 m at 4 km/h plus the dismount, against the ride around.
     let pushed = push["trace"][1]["duration_ms"].as_u64().unwrap();
     assert!((99_000..=101_000).contains(&pushed), "{pushed}");

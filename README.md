@@ -67,7 +67,7 @@ target/release/rustroute route data/out/monaco.rr --from 7.4212,43.7379 --to 7.4
 target/release/rustroute trip data/out/romania.rr --request examples/trip/old-town.json
 ```
 
-Drive to the best of several car parks, taking parking time, fees and availability into account, then walk. The result names the transfer and where the car was left. A bike profile with `"push": {}` may dismount and push where only walking is allowed. See [combined trips](docs/trips.md).
+Drive to the best of several car parks, taking parking time, fees and availability into account, then walk. The result names the transfer and where the car was left. The built-in bike, or a bike profile with `"push": {}`, dismounts and pushes where only walking is allowed. See [combined trips](docs/trips.md).
 
 ### Live traffic, closures and weather
 
@@ -138,7 +138,7 @@ RR v2 stores a dictionary of shared road attributes, contextual nodes and turn c
 ### Routing coverage
 
 - Base speed estimates depend on road class, mode and numeric car speed limits, including directional limits and mph. A profile can add delays. There is no automatic traffic, elevation or signal model.
-- Access checks cover common mode, direction, one-way, roundabout, contraflow and barrier tags. Private access stays closed. Delivery access requires a delivery purpose. Destination-only streets can serve the start and end of a route. A bike profile can opt in to pushing the bike where only walking is allowed. Regional laws and vehicle dimensions are not modeled.
+- Access checks cover common mode, direction, one-way, roundabout, contraflow and barrier tags. Private access stays closed. Delivery access requires a delivery purpose. Destination-only streets can serve the start and end of a route. The built-in bike pushes where only walking is allowed (a profile file opts in) and crosses roads at pedestrian crossings. Regional laws and vehicle dimensions are not modeled.
 - Routing follows mapped lines and shared OSM nodes. It retains partial edges, disconnected networks, repeated refs and original way geometry. It does not infer a junction from a geometric crossing or route across open areas.
 - Turn-aware Dijkstra tracks the arrival arc and active restriction prefixes. It handles supported `no_*` and `only_*` relations with a via node or ordered via ways, including mode exceptions. Generic vehicle restrictions do not apply to walking. The importer does not infer legal turns from lane markings.
 - `missing_refs` counts omitted node references. The importer never draws a line across a missing reference. `conditional_objects` counts encountered conditional tags by object on nodes, highway ways and restriction relations. The router supports wet and basic weekday and time conditions. It excludes unresolved access, direction and speed movements, and keeps unresolved supported turn bans or obligations active. See [conditional coverage](docs/policies.md#trip-context).
