@@ -14,6 +14,7 @@
     "radius_m": {"type": "number", "minimum": 0, "default": 100},
     "connected": {"type": "boolean", "default": false},
     "explain": {"type": "boolean", "default": false},
+    "steps": {"type": "boolean", "default": false, "description": "Add legs with turn-by-turn steps, intersections and lane guidance"},
     "context": {"$ref": "#/$defs/context"},
     "profile": {"$ref": "#/$defs/profile"}
   },

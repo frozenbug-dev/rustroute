@@ -4,6 +4,7 @@ use anyhow::{Context, Result, ensure};
 use clap::Args;
 use rustroute_core::{
     Coord, Coverage, Diagnostics, Graph, Mode, Profile, RouteError, Snap, Traversal, TripContext,
+    guidance::Step,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -17,7 +18,7 @@ use std::{
 pub(super) struct RouteArgs {
     graph: PathBuf,
     /// Read a schema 1 trip in JSON.
-    #[arg(long, conflicts_with_all = ["from", "to", "mode", "radius_m", "connected", "profile", "context"])]
+    #[arg(long, conflicts_with_all = ["from", "to", "mode", "radius_m", "connected", "profile", "context", "steps"])]
     request: Option<PathBuf>,
     #[arg(
         long, value_name = "LON,LAT", value_parser = parse_point,
@@ -46,6 +47,9 @@ pub(super) struct RouteArgs {
     /// Include matched rules, road facts and cost components in the trace.
     #[arg(long)]
     explain: bool,
+    /// Include turn-by-turn steps, intersections and lane guidance.
+    #[arg(long)]
+    steps: bool,
     /// Write JSON to a file. Defaults to stdout.
     #[arg(short, long)]
     output: Option<PathBuf>,
@@ -70,6 +74,8 @@ struct Request {
     explain: bool,
     #[serde(default)]
     connected: bool,
+    #[serde(default)]
+    steps: bool,
 }
 
 pub(super) fn coordinate([lon, lat]: [f64; 2]) -> Result<Coord> {
@@ -98,7 +104,16 @@ struct Response<'a> {
     geometry: LineString<'a>,
     snaps: Option<[Snap; 2]>,
     trace: &'a [Traversal],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    legs: Option<[Leg; 1]>,
     settled: usize,
+}
+
+#[derive(Serialize)]
+struct Leg {
+    distance_mm: u64,
+    duration_ms: u64,
+    steps: Vec<Step>,
 }
 
 #[derive(Serialize)]
@@ -145,6 +160,7 @@ fn request(args: &RouteArgs) -> Result<Request> {
             .transpose()?
             .unwrap_or_default(),
         explain: args.explain,
+        steps: args.steps,
     })
 }
 
@@ -232,6 +248,13 @@ fn route(args: &RouteArgs) -> Result<()> {
         },
         snaps: result.snaps,
         trace: &result.trace,
+        legs: request.steps.then(|| {
+            [Leg {
+                distance_mm: result.distance_mm,
+                duration_ms: result.duration_ms,
+                steps: policy.directions(&result),
+            }]
+        }),
         settled: result.settled,
     };
     publish(args, &response).context(Failure::OutputError)

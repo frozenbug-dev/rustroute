@@ -1,0 +1,62 @@
+# Directions
+
+`rustroute route --steps` (or `"steps": true` in a schema 1 request) adds `legs` to the route response. Guidance describes a route that is already fixed and never changes it.
+
+```sh
+target/release/rustroute route data/out/romania.rr --from 26.0707,44.4700 --to 26.0707,44.4800 \
+  --mode car --connected --steps
+```
+
+```json
+"legs": [{
+  "distance_mm": 2693818, "duration_ms": 225918,
+  "steps": [..., {
+    "maneuver": {"type": "roundabout", "modifier": "sharp left", "exit": 4,
+                 "location": [26.0777248, 44.4672017], "bearing_before": 119, "bearing_after": 341},
+    "instruction": "At the roundabout, take the 4th exit onto Piața Arcul de Triumf",
+    "name": "Piața Arcul de Triumf", "ref": "DN1",
+    "distance_mm": 178097, "duration_ms": 10686,
+    "geometry_range": [28, 55],
+    "intersections": [{"location": [26.0777248, 44.4672017], "geometry_index": 28,
+                       "bearings": [182, 299], "entry": [true, false], "in": 1, "out": 0}, ...]
+  }, ...]
+}]
+```
+
+## Steps
+
+- `geometry_range` gives inclusive indices into the route `geometry`. Consecutive steps share their boundary point. The final `arrive` step has a zero-length range.
+- Maneuver types: `depart`, `turn`, `continue`, `new name`, `fork`, `roundabout` (with `exit`) and `arrive`. Modifiers are `straight`, `slight left|right`, `left|right`, `sharp left|right` and `uturn`. They come from the signed angle between the bearing in and the bearing out.
+- A junction becomes a step when the name changes, when the turn is not an obvious continuation (a turn of 45° or more, or another legal road within 35° of the chosen one), at forks between two similar legal roads, and at roundabout entries.
+- Roundabout exits count only the exits this mode may legally take, and the step is named after the exit road.
+- Unnamed roads are described by kind: "the service road", "the footway", "the ramp".
+- A cleanup pass removes noise from dual carriageways and squares. A step shorter than 35 m that is followed by a turn back onto the same road, or onto the road before it, becomes one maneuver with the combined angle. A U-turn through a median opening reads "Make a U-turn onto …". A short name change just before a roundabout is folded away.
+
+## Intersections
+
+Each step lists the junctions it passes. `bearings` are the outward bearings of every road at the junction. `entry` says whether this mode may legally leave along each one from the incoming arc. `in` and `out` index into `bearings`. Legality comes from replaying the route's search states through `Policy::transition`, so turn restrictions, access and oneway rules match the router exactly.
+
+## Lanes
+
+`lanes` appear at decision junctions and maneuvers whose approach has `turn:lanes`, `turn:lanes:forward` or `turn:lanes:backward`. They are listed left to right as tagged.
+
+- `valid`: the lane's arrows include the routed movement. Matching uses tiers. A slight right first looks for `slight_right`, then `right`, then `through`/`none`, and stops at the first tier that matches any lane.
+- `recommended`: a subset of the valid lanes. When the next maneuver is within 250 m, only the valid lane closest to that side is recommended, so the driver is already in position.
+- `lane_conflict: true`: no lane's arrows allow the routed movement.
+
+**Turn restrictions win.** `turn:lanes` is often stale, so lane tags never make a turn legal or illegal. The route is computed from access, oneway and restriction relations first. If the tagged arrows then disagree with it, the lanes are still shown, none is valid and `lane_conflict` is set. Lane-aware routing (choosing a route because of the lane you are in) is M7.
+
+## Viewer
+
+The [viewer](../viewer/index.html) requests steps for every route. The panel lists the steps with arrows, and clicking one zooms to its maneuver and shows the lanes (valid lanes filled, recommended ones highlighted). The URL hash `step=N` opens a step and `view=z/lat/lon` pins the camera.
+
+The `rustile` base draws rustile's z15 street detail, including lane markings, sidewalks and crossings, on top of positron. It needs a rustile checkout next to this one, with `data/out/streets.mbtiles` built using `--streets`:
+
+```sh
+docker compose up -d    # Martin on 127.0.0.1:3001 serving ../rustile (RUSTILE_DIR to override)
+mise run viewer         # open http://127.0.0.1:8090/?base=rustile
+```
+
+![Roundabout exit over rustile streets](screenshots/m5-roundabout.png)
+![Lane recommendation before a fork](screenshots/m5-fork-lanes.png)
+![Bike steps](screenshots/m5-bike-steps.png)

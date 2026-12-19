@@ -2,6 +2,7 @@
 pub mod access;
 mod condition;
 pub mod export;
+pub mod guidance;
 mod matrix;
 mod policy;
 mod profile;

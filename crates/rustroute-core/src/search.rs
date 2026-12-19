@@ -20,6 +20,9 @@ pub struct Route {
     pub trace: Vec<Traversal>,
     pub snaps: Option<[Snap; 2]>,
     pub settled: usize,
+    /// Index in `geometry` of the point where each traversal ends.
+    #[serde(skip)]
+    pub ends: Vec<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -220,6 +223,7 @@ impl Search<HashMap<State, Label>> {
         }
         trace.reverse();
         let mut geometry = vec![locations[0]];
+        let mut ends = Vec::with_capacity(trace.len());
         for (i, step) in trace.iter().enumerate() {
             let shape = graph.shape(step.arc.segment());
             let mut station = 0;
@@ -238,9 +242,13 @@ impl Search<HashMap<State, Label>> {
             if i + 1 < trace.len() {
                 let v = graph.segment(step.arc).ends(step.reverse).1;
                 geometry.push(graph.vertices()[v.0 as usize].coord.position());
+                ends.push(geometry.len() - 1);
             }
         }
         geometry.push(locations[1]);
+        if !trace.is_empty() {
+            ends.push(geometry.len() - 1);
+        }
         Route {
             mode,
             distance_mm: cost.mm,
@@ -250,6 +258,7 @@ impl Search<HashMap<State, Label>> {
             trace,
             snaps: None,
             settled,
+            ends,
         }
     }
 }

@@ -56,7 +56,12 @@ impl<'a> Tags<'a> {
             .iter()
             .filter(|(k, _)| {
                 let root = k.split(':').next().unwrap_or_default();
-                modes(root) != 0
+                // Guidance: names and lane layout, without every name:* translation.
+                matches!(
+                    *k,
+                    "name" | "ref" | "layer" | "bridge" | "tunnel" | "placement"
+                ) || matches!(root, "lanes" | "turn" | "destination" | "change" | "width")
+                    || modes(root) != 0
                     || matches!(
                         root,
                         "highway"

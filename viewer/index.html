@@ -43,6 +43,18 @@
       background: #2b6cb033; color: #123; font-size: 20px; pointer-events: none;
     }
     body.dragging #drop { display: grid; }
+    ol.steps { list-style: none; padding: 0; margin: 8px 0 0; }
+    ol.steps li { display: grid; grid-template-columns: 22px 1fr auto; gap: 2px 6px; padding: 5px 4px;
+      border-top: 1px solid #eee; cursor: pointer; align-items: start; }
+    ol.steps li:hover, ol.steps li.on { background: #f1f3f5; }
+    ol.steps .icon { font-size: 16px; line-height: 18px; text-align: center; color: var(--mode); }
+    ol.steps .dist { color: #666; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .lanes { grid-column: 2 / 4; display: flex; gap: 2px; align-items: center; }
+    .lane { min-width: 18px; height: 20px; padding: 0 2px; border: 1px solid #adb5bd; border-radius: 3px;
+      display: grid; place-items: center; font-size: 13px; color: #adb5bd; background: #fff; }
+    .lane.valid { color: #212529; border-color: #495057; }
+    .lane.rec { background: var(--mode); border-color: var(--mode); color: #fff; }
+    .lanes .note { font-size: 11px; color: #a15c00; margin-left: 4px; }
     .pin {
       width: 22px; height: 22px; border-radius: 50%; border: 3px solid #fff; color: #fff;
       box-shadow: 0 1px 4px #0006; display: grid; place-items: center; font: 600 11px system-ui;
@@ -77,8 +89,11 @@
   const BASES = {
     positron: 'https://tiles.openfreemap.org/styles/positron',
     liberty: 'https://tiles.openfreemap.org/styles/liberty',
+    rustile: 'rustile', // positron plus rustile's z15 street detail, built below
   };
   const params = new URLSearchParams(location.search);
+  // Martin from compose.yaml serves rustile's streets archive, style and sprites.
+  const MARTIN = params.get('martin') ?? `${location.protocol}//${location.hostname}:3001`;
   // ?style=<url> adds a custom base style (it needs absolute source URLs).
   if (params.get('style')) BASES.custom = params.get('style');
 
@@ -100,13 +115,60 @@
     const f = p => p.map(v => v.toFixed(6)).join(',');
     if (state.a) h.set('a', f(state.a));
     if (state.b) h.set('b', f(state.b));
+    const v = new URLSearchParams(location.hash.slice(1)).get('view');
+    if (v) h.set('view', v);
+    if (new URLSearchParams(location.hash.slice(1)).has('step')) h.set('step', new URLSearchParams(location.hash.slice(1)).get('step'));
     history.replaceState(null, '', '#' + h);
   }
 
   // ---- Map
+  // Prefix image names so rustile's sprite can sit beside the base style's sprite.
+  function prefixImages(value, names) {
+    if (typeof value === 'string') return names.has(value) ? `rustile:${value}` : value;
+    return Array.isArray(value) ? value.map(v => prefixImages(v, names)) : value;
+  }
+  async function rustileStyle() {
+    const [base, streets] = await Promise.all([
+      fetch(BASES.positron).then(r => r.json()),
+      fetch(`${MARTIN}/style/streets`).then(r => { if (!r.ok) throw new Error(`Martin: ${r.status}`); return r.json(); }),
+    ]);
+    const catalog = await fetch(`${MARTIN}/catalog`).then(r => r.json());
+    const names = new Set(Object.values(catalog.sprites ?? {}).flatMap(s => s.images));
+    const sprite = [{ id: 'default', url: base.sprite }, { id: 'rustile', url: streets.sprite }];
+    const layers = streets.layers
+      .filter(l => l.type !== 'background' && !l.id.startsWith('label-'))
+      .map(l => {
+        const out = { ...l, id: `rustile-${l.id}`, source: 'rustile-streets' };
+        if (l.layout?.['icon-image']) out.layout = { ...l.layout, 'icon-image': prefixImages(l.layout['icon-image'], names) };
+        if (l.paint?.['fill-pattern']) out.paint = { ...l.paint, 'fill-pattern': prefixImages(l.paint['fill-pattern'], names) };
+        return out;
+      });
+    // Street detail goes under the base map's labels.
+    const firstSymbol = base.layers.findIndex(l => l.type === 'symbol');
+    base.layers.splice(firstSymbol < 0 ? base.layers.length : firstSymbol, 0, ...layers);
+    base.sources['rustile-streets'] = streets.sources.streets;
+    base.sprite = sprite;
+    return base;
+  }
+  async function styleFor(name) {
+    if (name !== 'rustile') return BASES[name];
+    try {
+      return await rustileStyle();
+    } catch (err) {
+      $('stats').innerHTML = `<div class="err">rustile base: ${escape(err.message)}. Start Martin with <code>docker compose up -d</code>.</div>`;
+      return BASES.positron;
+    }
+  }
   for (const k of Object.keys(BASES)) $('base').add(new Option(k, k));
-  $('base').value = BASES.custom ? 'custom' : 'positron';
-  const map = new maplibregl.Map({ container: 'map', style: BASES[$('base').value], center: CENTERS.monaco, zoom: 14, hash: false });
+  $('base').value = BASES.custom ? 'custom' : (BASES[params.get('base')] ? params.get('base') : 'positron');
+  // #...&view=zoom/lat/lon pins the camera, e.g. for screenshots.
+  const view = new URLSearchParams(location.hash.slice(1)).get('view')?.split('/').map(Number);
+  const map = new maplibregl.Map({
+    container: 'map', style: { version: 8, sources: {}, layers: [] }, hash: false,
+    center: view ? [view[2], view[1]] : CENTERS.monaco, zoom: view ? view[0] : 14,
+  });
+  window.viewerReady = false;
+  styleFor($('base').value).then(style => map.setStyle(style));
   window.viewerMap = map; // for viewer/shoot.mjs
   map.addControl(new maplibregl.NavigationControl(), 'top-right');
   map.addControl(new maplibregl.ScaleControl(), 'bottom-right');
@@ -123,6 +185,13 @@
       paint: { 'line-color': ['get', 'color'], 'line-width': ['interpolate', ['linear'], ['zoom'], 10, 3, 18, 9] } });
     map.addLayer({ id: 'route-vertices', type: 'circle', source: 'route', minzoom: 17,
       paint: { 'circle-radius': 2, 'circle-color': '#fff', 'circle-stroke-color': ['get', 'color'], 'circle-stroke-width': 1 } });
+    map.addSource('step', { type: 'geojson', data: empty });
+    map.addLayer({ id: 'step', type: 'line', source: 'step', layout: { 'line-join': 'round', 'line-cap': 'round' },
+      paint: { 'line-color': '#fab005', 'line-width': ['interpolate', ['linear'], ['zoom'], 10, 4, 18, 12], 'line-opacity': 0.8 } });
+    map.addSource('maneuvers', { type: 'geojson', data: empty });
+    map.addLayer({ id: 'maneuvers', type: 'circle', source: 'maneuvers',
+      paint: { 'circle-radius': ['interpolate', ['linear'], ['zoom'], 12, 3, 18, 7], 'circle-color': '#fff',
+        'circle-stroke-color': '#212529', 'circle-stroke-width': 2 } });
     map.addLayer({ id: 'snap-points', type: 'circle', source: 'snaps', filter: ['==', ['geometry-type'], 'Point'],
       paint: { 'circle-radius': 4, 'circle-color': '#fff', 'circle-stroke-color': '#333', 'circle-stroke-width': 2 } });
     // Any GeoJSON FeatureCollection, e.g. the OR-Tools example output. Lines are coloured by
@@ -165,7 +234,7 @@
   }
   // A style change drops our layers; put them back.
   map.on('style.load', addOverlay);
-  $('base').onchange = () => map.setStyle(BASES[$('base').value]);
+  $('base').onchange = async () => map.setStyle(await styleFor($('base').value));
 
   // ---- Pins
   function pin(label, color) {
@@ -182,6 +251,7 @@
     if (p) pins[k].setLngLat(p).addTo(map); else pins[k].remove();
   }
   map.on('click', e => {
+    if (e.defaultPrevented) return;
     const p = [e.lngLat.lng, e.lngLat.lat];
     place(!state.a || e.originalEvent.shiftKey ? 'a' : 'b', p);
     update();
@@ -222,6 +292,9 @@
       if (seq !== state.seq) return; // a newer request superseded this one
       if (!res.ok) throw new Error(body.error ?? res.statusText);
       show(body);
+      const step = new URLSearchParams(location.hash.slice(1)).get('step');
+      if (step !== null) focusStep(+step);
+      window.viewerReady = true;
     } catch (err) {
       if (seq !== state.seq) return;
       state.route = null; draw(null);
@@ -231,7 +304,13 @@
 
   function draw(r) {
     if (!map.getSource('route')) return;
-    if (!r) { map.getSource('route').setData(empty); map.getSource('snaps').setData(empty); return; }
+    if (!r) {
+      for (const id of ['route', 'snaps', 'maneuvers', 'step']) map.getSource(id).setData(empty);
+      return;
+    }
+    const steps = r.legs?.[0]?.steps ?? [];
+    map.getSource('maneuvers').setData({ type: 'FeatureCollection', features: steps.slice(1, -1).map((s, i) => (
+      { type: 'Feature', geometry: { type: 'Point', coordinates: s.maneuver.location }, properties: { i } })) });
     map.getSource('route').setData({ type: 'Feature', geometry: r.geometry, properties: { color: MODE_COLOR[r.mode] ?? '#333' } });
     const inputs = [state.a, state.b];
     const feats = r.snaps.flatMap((s, i) => [
@@ -244,7 +323,7 @@
   function show(r) {
     state.route = r;
     draw(r);
-    if (!state.fitted) {
+    if (!state.fitted && !view) {
       const c = r.geometry.coordinates;
       const b = c.reduce((b, p) => b.extend(p), new maplibregl.LngLatBounds(c[0], c[0]));
       map.fitBounds(b, { padding: { top: 60, bottom: 60, left: 320, right: 60 }, maxZoom: 17, duration: 500 });
@@ -268,11 +347,50 @@
       <div class="muted">${r.mode}, avg ${kmh} km/h · ${r.settled.toLocaleString()} states settled</div>
       <div class="muted">snaps: A ${r.snaps[0].distance_m.toFixed(1)} m, B ${r.snaps[1].distance_m.toFixed(1)} m off-network</div>
       ${issues.length ? `<div class="warn">Graph diagnostics: ${issues.map(escape).join(', ')}</div>` : ''}
+      ${stepList(r)}
       <details><summary>${ways.length} ways, ${r.trace.length} arcs</summary><ol>
         ${ways.map(w => `<li><a href="https://www.openstreetmap.org/way/${w.way}" target="_blank" rel="noopener">${w.way}</a>
           <span class="muted">${(w.mm / 1000).toFixed(0)} m, ${(w.ms / 1000).toFixed(0)} s</span></li>`).join('')}
       </ol></details>`;
   }
+
+  const TURN = { straight: '↑', 'slight left': '↖', left: '←', 'sharp left': '↙', 'slight right': '↗',
+    right: '→', 'sharp right': '↘', uturn: '↶' };
+  const ARROW = { through: '↑', none: '↑', left: '←', right: '→', slight_left: '↖', slight_right: '↗',
+    sharp_left: '↙', sharp_right: '↘', reverse: '↶', merge_to_left: '⇖', merge_to_right: '⇗' };
+  function icon(m) {
+    if (m.type === 'depart') return '●';
+    if (m.type === 'arrive') return '⚑';
+    if (m.type === 'roundabout') return '⟲';
+    return TURN[m.modifier] ?? '↑';
+  }
+  const meters = mm => mm >= 1e6 ? `${(mm / 1e6).toFixed(1)} km` : `${Math.round(mm / 1000)} m`;
+  function laneRow(i) {
+    if (!i?.lanes) return '';
+    const cells = i.lanes.map(l => `<span class="lane${l.valid ? ' valid' : ''}${l.recommended ? ' rec' : ''}"
+      title="${escape(l.indications.join(';'))}">${l.indications.map(a => ARROW[a] ?? '?').join('')}</span>`).join('');
+    return `<div class="lanes">${cells}${i.lane_conflict ? '<span class="note">arrows disagree with the legal turn</span>' : ''}</div>`;
+  }
+  function stepList(r) {
+    const steps = r.legs?.[0]?.steps;
+    if (!steps) return '';
+    return `<ol class="steps">${steps.map((s, i) => `<li data-step="${i}">
+      <span class="icon">${icon(s.maneuver)}</span><span>${escape(s.instruction)}</span>
+      <span class="dist">${s.distance_mm ? meters(s.distance_mm) : ''}</span>
+      ${laneRow(s.intersections.find(x => x.lanes && x.geometry_index === s.geometry_range[0]) ?? (s.maneuver.type === 'depart' ? null : s.intersections[0]))}
+    </li>`).join('')}</ol>`;
+  }
+  function focusStep(i) {
+    const r = state.route, s = r?.legs?.[0]?.steps?.[i];
+    if (!s) return;
+    const [a, b] = s.geometry_range;
+    const coords = r.geometry.coordinates.slice(a, b + 1);
+    map.getSource('step')?.setData(coords.length > 1 ? { type: 'Feature', geometry: { type: 'LineString', coordinates: coords }, properties: {} } : empty);
+    map.flyTo({ center: s.maneuver.location, zoom: Math.max(map.getZoom(), 17.5), duration: 600 });
+    for (const li of document.querySelectorAll('ol.steps li')) li.classList.toggle('on', li.dataset.step === String(i));
+  }
+  $('stats').addEventListener('click', e => { const li = e.target.closest('li[data-step]'); if (li) focusStep(+li.dataset.step); });
+  map.on('click', 'maneuvers', e => { e.preventDefault(); focusStep(e.features[0].properties.i + 1); });
 
   const escape = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
 
@@ -312,7 +430,8 @@
   }
   if (init.a) place('a', init.a);
   if (init.b) place('b', init.b);
-  if (!init.a) flyToGraph();
+  if (!init.a && !view) flyToGraph();
+  if (!init.a || !init.b) window.viewerReady = true;
   if (map.loaded()) update(); else map.once('load', () => update());
   // ?overlay=<file in data/out> shows a saved FeatureCollection, e.g. ortools-vrp.geojson.
   if (params.get('overlay')) {

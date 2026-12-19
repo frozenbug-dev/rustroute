@@ -42,7 +42,7 @@ def tags(pairs):
 def node(n, x, y, **attrs):
     # Units of 0.001 degrees, stored as E7.
     return field(1, field(1, zig(n)) + tags(attrs) +
-                 field(8, zig(y * 10000)) + field(9, zig(x * 10000)))
+                 field(8, zig(round(y * 10000))) + field(9, zig(round(x * 10000))))
 
 
 def way(n, refs, **attrs):
@@ -112,6 +112,33 @@ ways += way(111, [111, 112], **{"oneway:conditional": "no @ (wet)",
 ways += way(112, [112, 113, 114]) + way(114, [114, 115]) + way(115, [115, 116])
 rels += restriction(105, [114, 115, 115], None, True,
                     **{"restriction:conditional": "no_straight_on @ (wet)"})
+
+# Directions: a lane-tagged junction, a right-hand roundabout and a fork, all named.
+nodes += (node(200, 200, 0) + node(201, 203, 0) + node(202, 203, 3) + node(203, 206, 0) +
+          node(204, 203, -3) + node(210, 207, 0) + node(211, 208, 1) + node(212, 209, 0) +
+          node(213, 208, -1) + node(214, 208, 3) + node(215, 212, 0) + node(216, 208, -3) +
+          node(217, 214, 0) + node(218, 217, 0.5) + node(219, 217, -0.5))
+ways += way(200, [200, 201], name="Main Street", lanes="3",
+            **{"turn:lanes": "left|through|through;right"})
+ways += way(201, [201, 202], name="Left Street") + way(202, [201, 203], name="Main Street")
+ways += way(203, [201, 204], name="Right Street")
+ways += way(204, [203, 210], name="Main Street")
+# Counterclockwise for right-hand traffic: west, south, east, north.
+ways += way(208, [210, 213, 212, 211, 210], junction="roundabout", name="Circle")
+ways += way(209, [211, 214], name="North Road") + way(210, [212, 215], name="East Road")
+ways += way(211, [213, 216], name="South Road")
+ways += way(205, [215, 217], name="East Road", **{"turn:lanes": "through|slight_right"})
+ways += way(206, [217, 218], name="Upper Fork") + way(207, [217, 219], name="Lower Fork")
+
+# Lane arrows are evidence, not permission: the tagged left lane is banned by a relation,
+# and the right turn has no arrow at all.
+nodes += (node(230, 230, 0) + node(231, 233, 0) + node(232, 233, 3) + node(233, 236, 0) +
+          node(234, 233, -3) + node(235, 236, 3))
+ways += way(230, [230, 231], name="West Avenue", **{"turn:lanes": "left|through"})
+ways += way(231, [231, 232], name="Gate Lane", oneway="no")
+ways += way(232, [231, 233], name="West Avenue") + way(233, [231, 234], name="South Lane")
+ways += way(234, [233, 235], name="Loop") + way(235, [235, 232], name="Loop")
+rels += restriction(106, [230, 231, 231], "no_left_turn", True)
 
 header = blob(b"OSMHeader", field(4, b"OsmSchema-V0.6"))
 table = field(1, b"".join(field(1, s.encode()) for s in strings))

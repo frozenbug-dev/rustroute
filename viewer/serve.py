@@ -55,7 +55,7 @@ def main():
             if mode not in MODES or not COORD.match(src) or not COORD.match(dst):
                 return self.reply(400, {"error": "bad mode or coordinates"})
             cmd = [str(args.bin), "route", str(names[graph]), "--mode", mode,
-                   "--from", src, "--to", dst]
+                   "--from", src, "--to", dst, "--steps"]
             radius = one("radius_m")
             if radius:
                 if not radius.isdigit():
