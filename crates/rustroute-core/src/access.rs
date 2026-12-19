@@ -71,6 +71,8 @@ impl<'a> Tags<'a> {
                             | "parking"
                             | "shoulder"
                             | "busway"
+                            | "bus"
+                            | "psv"
                             | "est_width"
                             | "lane_markings"
                             | "footway"

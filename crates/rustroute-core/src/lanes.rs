@@ -156,7 +156,13 @@ struct Candidate {
 /// Lanes `mode` may not use by per-lane access (`access:lanes=yes|yes|no` on a bus lane
 /// mapped without `bus:lanes`) are closed, unless that would close them all. They stay in
 /// the section so the lanes beside them keep their places.
-fn close_lanes(facts: &Facts, mode: Mode, dir: Direction, lanes: &mut [Candidate]) {
+fn close_lanes(
+    facts: &Facts,
+    mode: Mode,
+    dir: Direction,
+    travel: &[usize],
+    lanes: &mut [Candidate],
+) {
     let oneway = matches!(
         facts.get("oneway").map(String::as_str),
         Some("yes" | "1" | "-1")
@@ -166,9 +172,6 @@ fn close_lanes(facts: &Facts, mode: Mode, dir: Direction, lanes: &mut [Candidate
         (false, Direction::Forward) => ":forward",
         (false, _) => ":backward",
     };
-    let driving: Vec<usize> = (0..lanes.len())
-        .filter(|&k| matches!(lanes[k].kind, Strip::Driving(_)))
-        .collect();
     let closed = |n: usize| {
         hierarchy(mode).iter().find_map(|class| {
             let values: Vec<&str> = facts
@@ -176,7 +179,7 @@ fn close_lanes(facts: &Facts, mode: Mode, dir: Direction, lanes: &mut [Candidate
                 .split('|')
                 .collect();
             // A list that does not match the lanes says nothing about them.
-            if values.len() != driving.len() {
+            if values.len() != travel.len() {
                 return None;
             }
             match values[n].trim() {
@@ -185,8 +188,14 @@ fn close_lanes(facts: &Facts, mode: Mode, dir: Direction, lanes: &mut [Candidate
             }
         }) == Some(true)
     };
-    let shut: Vec<bool> = (0..lanes.len())
-        .map(|k| driving.iter().position(|&d| d == k).is_some_and(closed))
+    let shut: Vec<bool> = lanes
+        .iter()
+        .map(|c| {
+            travel
+                .iter()
+                .position(|&t| t == c.strip)
+                .is_some_and(closed)
+        })
         .collect();
     if shut.contains(&false) {
         for (c, shut) in lanes.iter_mut().zip(shut) {
@@ -278,7 +287,15 @@ impl Policy<'_> {
                     walk
                 }
             };
-            close_lanes(facts, self.mode, dir, &mut lanes);
+            // Every lane in this direction, bus lanes included, as `*:lanes` counts them.
+            let travel: Vec<usize> = order
+                .iter()
+                .copied()
+                .filter(
+                    |&i| matches!(s.parts[i].strip, Strip::Driving(d) | Strip::Bus(d) if mine(d)),
+                )
+                .collect();
+            close_lanes(facts, self.mode, dir, &travel, &mut lanes);
         }
         Options {
             section,
