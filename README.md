@@ -59,7 +59,7 @@ Matrix cells give weight, duration and distance of one path, with `ok`, `unreach
 target/release/rustroute route data/out/monaco.rr --from 7.4212,43.7379 --to 7.4281,43.7412 --mode car --steps
 ```
 
-`--steps` (or `"steps": true` in a request) adds legs with maneuvers, roundabout exits, intersections and lane guidance from `turn:lanes`. Lane tags only guide: turn restrictions decide the route, and a lane tag that contradicts it is reported as a conflict. See [directions](docs/directions.md).
+`--lanes` picks a lane or strip for every traversal (driving lanes for cars, cycle lanes and tracks for bikes, sidewalks on foot) and returns the route drawn in it, using the same cross-section rules as rustile's street strips. See [lanes and strips](docs/lanes.md). `--steps` (or `"steps": true` in a request) adds legs with maneuvers, roundabout exits, intersections and lane guidance from `turn:lanes`. Lane tags only guide: turn restrictions decide the route, and a lane tag that contradicts it is reported as a conflict. See [directions](docs/directions.md).
 
 ### Live traffic, closures and weather
 
@@ -77,7 +77,7 @@ Feeds of speeds, closures, turn delays and rain are merged into numbered revisio
 mise run viewer          # builds the release binary, then serves http://127.0.0.1:8090/
 ```
 
-The [route viewer](viewer/index.html) lists the graphs in `data/out/`. Click to place A and B, drag the pins to reroute, and switch between car, bike and walk. It shows the snaps, distance, duration, graph diagnostics and the OSM ways on the route. You can also drop a JSON file written by `rustroute route -o` onto the map. The panel lists the turn-by-turn steps; click one to zoom to it and see its lanes. The base map is OpenFreeMap. Pass `?style=<url>` to use another MapLibre style. The `rustile` base draws [rustile](../rustile)'s street detail with lanes underneath the route: run `docker compose up -d` to serve its `streets.mbtiles` through Martin on :3001, then open `?base=rustile`. `/out/<file>` serves JSON from `data/out/`, and `?overlay=<file>` draws it as GeoJSON. [`viewer/serve.py`](viewer/serve.py) runs the CLI once per request, so every route reopens the graph (about a second for Romania).
+The [route viewer](viewer/index.html) lists the graphs in `data/out/`. Click to place A and B, drag the pins to reroute, and switch between car, bike and walk. It shows the snaps, distance, duration, graph diagnostics and the OSM ways on the route. You can also drop a JSON file written by `rustroute route -o` onto the map. The panel lists the turn-by-turn steps; click one to zoom to it and see its lanes. From z16 the route is drawn in its selected lane. The base map is OpenFreeMap. Pass `?style=<url>` to use another MapLibre style. The `rustile` base draws [rustile](../rustile)'s street detail with lanes underneath the route: run `docker compose up -d` to serve its `streets.mbtiles` through Martin on :3001, then open `?base=rustile`. `/out/<file>` serves JSON from `data/out/`, and `?overlay=<file>` draws it as GeoJSON. [`viewer/serve.py`](viewer/serve.py) runs the CLI once per request, so every route reopens the graph (about a second for Romania).
 
 ### How points are matched
 

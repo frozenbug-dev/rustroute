@@ -101,6 +101,7 @@
   const $ = id => document.getElementById(id);
   const state = { graph: null, mode: 'car', a: null, b: null, fitted: false, seq: 0, route: null };
   const empty = { type: 'FeatureCollection', features: [] };
+  const LANE_ZOOM = 16;
 
   // ---- URL hash: graph/mode/a/b, so a route can be shared or reloaded.
   function readHash() {
@@ -190,15 +191,23 @@
     map.addSource('snaps', { type: 'geojson', data: empty });
     map.addLayer({ id: 'snap-lines', type: 'line', source: 'snaps', filter: ['==', ['geometry-type'], 'LineString'],
       paint: { 'line-color': '#555', 'line-width': 1.5, 'line-dasharray': [2, 2] } });
-    map.addLayer({ id: 'route-casing', type: 'line', source: 'route', layout: { 'line-join': 'round', 'line-cap': 'round' },
+    // Centreline route up to z16, then the route drawn in its selected lane or strip
+    // (`rustroute route --lanes`), sized to stay inside rustile's strips.
+    map.addLayer({ id: 'route-casing', type: 'line', source: 'route', maxzoom: LANE_ZOOM, layout: { 'line-join': 'round', 'line-cap': 'round' },
       paint: { 'line-color': '#fff', 'line-width': ['interpolate', ['linear'], ['zoom'], 10, 5, 18, 14] } });
-    map.addLayer({ id: 'route', type: 'line', source: 'route', layout: { 'line-join': 'round', 'line-cap': 'round' },
+    map.addLayer({ id: 'route', type: 'line', source: 'route', maxzoom: LANE_ZOOM, layout: { 'line-join': 'round', 'line-cap': 'round' },
       paint: { 'line-color': ['get', 'color'], 'line-width': ['interpolate', ['linear'], ['zoom'], 10, 3, 18, 9] } });
+    map.addSource('lane-route', { type: 'geojson', data: empty });
+    const laneWidth = extra => ['interpolate', ['exponential', 2], ['zoom'], 15, 2.5 + extra, 17, 3.5 + extra, 19, 11 + 2 * extra, 22, 88 + 8 * extra];
+    map.addLayer({ id: 'lane-casing', type: 'line', source: 'lane-route', minzoom: LANE_ZOOM, layout: { 'line-join': 'round', 'line-cap': 'round' },
+      paint: { 'line-color': '#fff', 'line-width': laneWidth(2), 'line-opacity': 0.9 } });
+    map.addLayer({ id: 'lane-route', type: 'line', source: 'lane-route', minzoom: LANE_ZOOM, layout: { 'line-join': 'round', 'line-cap': 'round' },
+      paint: { 'line-color': ['get', 'color'], 'line-width': laneWidth(0) } });
     map.addLayer({ id: 'route-vertices', type: 'circle', source: 'route', minzoom: 17,
       paint: { 'circle-radius': 2, 'circle-color': '#fff', 'circle-stroke-color': ['get', 'color'], 'circle-stroke-width': 1 } });
     map.addSource('step', { type: 'geojson', data: empty });
     map.addLayer({ id: 'step', type: 'line', source: 'step', layout: { 'line-join': 'round', 'line-cap': 'round' },
-      paint: { 'line-color': '#fab005', 'line-width': ['interpolate', ['linear'], ['zoom'], 10, 4, 18, 12], 'line-opacity': 0.8 } });
+      paint: { 'line-color': '#fab005', 'line-width': ['interpolate', ['linear'], ['zoom'], 10, 4, 18, 12], 'line-opacity': ['interpolate', ['linear'], ['zoom'], 15.9, 0.8, 16, 0.3] } });
     map.addSource('maneuvers', { type: 'geojson', data: empty });
     map.addLayer({ id: 'maneuvers', type: 'circle', source: 'maneuvers',
       paint: { 'circle-radius': ['interpolate', ['linear'], ['zoom'], 12, 3, 18, 7], 'circle-color': '#fff',
@@ -330,13 +339,14 @@
   function draw(r) {
     if (!map.getSource('route')) return;
     if (!r) {
-      for (const id of ['route', 'snaps', 'maneuvers', 'step']) map.getSource(id).setData(empty);
+      for (const id of ['route', 'lane-route', 'snaps', 'maneuvers', 'step']) map.getSource(id).setData(empty);
       return;
     }
     const steps = r.legs?.[0]?.steps ?? [];
     map.getSource('maneuvers').setData({ type: 'FeatureCollection', features: steps.slice(1, -1).map((s, i) => (
       { type: 'Feature', geometry: { type: 'Point', coordinates: s.maneuver.location }, properties: { i } })) });
     map.getSource('route').setData({ type: 'Feature', geometry: r.geometry, properties: { color: MODE_COLOR[r.mode] ?? '#333' } });
+    map.getSource('lane-route').setData({ type: 'Feature', geometry: r.lanes?.geometry ?? r.geometry, properties: { color: MODE_COLOR[r.mode] ?? '#333' } });
     const inputs = [state.a, state.b];
     const feats = r.snaps.flatMap((s, i) => [
       { type: 'Feature', geometry: { type: 'Point', coordinates: s.location }, properties: {} },
@@ -370,6 +380,7 @@
     $('stats').innerHTML = `
       <div class="big">${km} km · ${dur}</div>
       <div class="muted">${r.mode}, avg ${kmh} km/h · ${r.settled.toLocaleString()} states settled</div>
+      ${r.lanes ? `<div class="muted">in lane from z${LANE_ZOOM}: ${r.lanes.changes} lane change${r.lanes.changes === 1 ? '' : 's'}${r.lanes.conflicts ? `, ${r.lanes.conflicts} arrow conflicts` : ''}</div>` : ''}
       ${r.live ? `<div class="muted">live revision ${r.live.revision} at ${escape(r.live.effective_time)}</div>` : ''}
       <div class="muted">snaps: A ${r.snaps[0].distance_m.toFixed(1)} m, B ${r.snaps[1].distance_m.toFixed(1)} m off-network</div>
       ${issues.length ? `<div class="warn">Graph diagnostics: ${issues.map(escape).join(', ')}</div>` : ''}

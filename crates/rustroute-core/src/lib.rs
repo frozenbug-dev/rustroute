@@ -3,11 +3,13 @@ pub mod access;
 mod condition;
 pub mod export;
 pub mod guidance;
+pub mod lanes;
 pub mod live;
 mod matrix;
 mod policy;
 mod profile;
 mod search;
+pub mod section;
 mod spatial;
 mod storage;
 #[cfg(test)]

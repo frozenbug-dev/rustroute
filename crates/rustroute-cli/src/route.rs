@@ -4,7 +4,9 @@ use anyhow::{Context, Result, ensure};
 use clap::Args;
 use rustroute_core::{
     Coord, Coverage, Diagnostics, Graph, Mode, Profile, RouteError, Snap, Traversal, TripContext,
-    guidance::Step, live::Report,
+    guidance::Step,
+    lanes::{LaneChoice, LanePath},
+    live::Report,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -14,11 +16,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
+// Independent CLI switches, one per optional response section.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Args)]
 pub(super) struct RouteArgs {
     graph: PathBuf,
     /// Read a schema 1 trip in JSON.
-    #[arg(long, conflicts_with_all = ["from", "to", "mode", "radius_m", "connected", "profile", "context", "steps"])]
+    #[arg(long, conflicts_with_all = ["from", "to", "mode", "radius_m", "connected", "profile", "context", "steps", "lanes"])]
     request: Option<PathBuf>,
     #[arg(
         long, value_name = "LON,LAT", value_parser = parse_point,
@@ -50,6 +54,9 @@ pub(super) struct RouteArgs {
     /// Include turn-by-turn steps, intersections and lane guidance.
     #[arg(long)]
     steps: bool,
+    /// Choose a lane or strip for every traversal and return the route drawn in it.
+    #[arg(long)]
+    lanes: bool,
     #[command(flatten)]
     live: LiveFlags,
     /// Write JSON to a file. Defaults to stdout.
@@ -62,6 +69,8 @@ fn parse_point(raw: &str) -> Result<[f64; 2]> {
     Ok([a.parse()?, b.parse()?])
 }
 
+// Mirrors the boolean fields of the schema 1 request.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -78,6 +87,8 @@ struct Request {
     connected: bool,
     #[serde(default)]
     steps: bool,
+    #[serde(default)]
+    lanes: bool,
 }
 
 pub(super) fn coordinate([lon, lat]: [f64; 2]) -> Result<Coord> {
@@ -109,8 +120,18 @@ struct Response<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     legs: Option<[Leg; 1]>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    lanes: Option<Lanes<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     live: Option<Report>,
     settled: usize,
+}
+
+#[derive(Serialize)]
+struct Lanes<'a> {
+    geometry: LineString<'a>,
+    changes: usize,
+    conflicts: usize,
+    traversals: &'a [LaneChoice],
 }
 
 #[derive(Serialize)]
@@ -165,6 +186,7 @@ fn request(args: &RouteArgs) -> Result<Request> {
             .unwrap_or_default(),
         explain: args.explain,
         steps: args.steps,
+        lanes: args.lanes,
     })
 }
 
@@ -233,7 +255,17 @@ fn route(args: &RouteArgs) -> Result<()> {
             args.explain || request.explain,
         )
         .context(Failure::SearchError)?;
+    let lane_path: Option<LanePath> = request.lanes.then(|| policy.lane_path(&result));
     let response = Response {
+        lanes: lane_path.as_ref().map(|p| Lanes {
+            geometry: LineString {
+                kind: "LineString",
+                coordinates: &p.geometry,
+            },
+            changes: p.changes,
+            conflicts: p.conflicts,
+            traversals: &p.traversals,
+        }),
         graph_format: graph.format_version(),
         time_model: "snapshot",
         context: &request.context,

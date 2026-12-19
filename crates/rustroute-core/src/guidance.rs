@@ -104,7 +104,7 @@ fn bearing(a: Coord, b: Coord) -> f64 {
     (y.atan2(x).to_degrees() + 360.) % 360.
 }
 
-fn signed(delta: f64) -> f64 {
+pub(crate) fn signed(delta: f64) -> f64 {
     let d = (delta + 540.) % 360. - 180.;
     if d <= -180. { 180. } else { d }
 }
@@ -124,13 +124,13 @@ impl Graph {
     }
 
     /// Bearing leaving the arc's tail, sampled a little way along it.
-    fn departure(&self, arc: ArcId) -> f64 {
+    pub(crate) fn departure(&self, arc: ArcId) -> f64 {
         let shape = self.travel_shape(arc);
         bearing(shape[0], sample(&shape))
     }
 
     /// Bearing arriving at the arc's head.
-    fn arrival(&self, arc: ArcId) -> f64 {
+    pub(crate) fn arrival(&self, arc: ArcId) -> f64 {
         let mut shape = self.travel_shape(arc);
         shape.reverse();
         let back = sample(&shape);
@@ -179,7 +179,7 @@ fn sample(shape: &[Coord]) -> Coord {
     shape[shape.len() - 1]
 }
 
-fn modifier(angle: f64) -> &'static str {
+pub(crate) fn modifier(angle: f64) -> &'static str {
     let a = angle.abs();
     let side = |l, r| if angle < 0. { l } else { r };
     if a < 20. {
@@ -255,7 +255,7 @@ fn turn_lanes(facts: &Facts, reverse: bool) -> Option<Vec<Vec<String>>> {
 
 /// Which arrows serve a movement, in tiers from most to least specific. The first tier
 /// with any matching lane decides validity.
-fn tiers(modifier: &str) -> &'static [&'static [&'static str]] {
+pub(crate) fn tiers(modifier: &str) -> &'static [&'static [&'static str]] {
     match modifier {
         "straight" => &[&["through", "none"], &["slight_left", "slight_right"]],
         "slight left" => &[&["slight_left"], &["left"], &["through", "none"]],

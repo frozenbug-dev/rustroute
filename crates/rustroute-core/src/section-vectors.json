@@ -1,0 +1,473 @@
+[
+  {
+    "expect": {
+      "line_offset": 3.0,
+      "parts": [
+        [
+          "driving:backward",
+          3.0,
+          null
+        ],
+        [
+          "driving:forward",
+          3.0,
+          null
+        ]
+      ]
+    },
+    "name": "two-way residential",
+    "tags": {
+      "highway": "residential"
+    }
+  },
+  {
+    "expect": {
+      "line_offset": 5.25,
+      "parts": [
+        [
+          "driving:forward",
+          3.5,
+          "left"
+        ],
+        [
+          "driving:forward",
+          3.5,
+          "through"
+        ],
+        [
+          "driving:forward",
+          3.5,
+          "through;right"
+        ]
+      ]
+    },
+    "name": "oneway primary with turn lanes",
+    "tags": {
+      "highway": "primary",
+      "lanes": "3",
+      "oneway": "yes",
+      "turn:lanes": "left|through|through;right"
+    }
+  },
+  {
+    "expect": {
+      "line_offset": 8.75,
+      "parts": [
+        [
+          "bus:backward",
+          3.5,
+          null
+        ],
+        [
+          "driving:forward",
+          3.5,
+          null
+        ],
+        [
+          "driving:forward",
+          3.5,
+          "through"
+        ],
+        [
+          "driving:forward",
+          3.5,
+          "through"
+        ],
+        [
+          "bus:forward",
+          3.5,
+          "right"
+        ]
+      ]
+    },
+    "name": "bus lanes on both sides of a oneway",
+    "tags": {
+      "busway:left": "opposite_lane",
+      "busway:right": "lane",
+      "highway": "primary",
+      "lanes": "4",
+      "oneway": "yes",
+      "parking:both": "no",
+      "shoulder": "no",
+      "sidewalk": "separate",
+      "turn:lanes": "|through|through|right"
+    }
+  },
+  {
+    "expect": {
+      "line_offset": 8.125,
+      "parts": [
+        [
+          "driving:backward",
+          3.25,
+          "through"
+        ],
+        [
+          "driving:backward",
+          3.25,
+          "left"
+        ],
+        [
+          "turn",
+          3.25,
+          null
+        ],
+        [
+          "driving:forward",
+          3.25,
+          "through"
+        ],
+        [
+          "driving:forward",
+          3.25,
+          "right"
+        ]
+      ]
+    },
+    "name": "directional counts and a centre turn lane",
+    "tags": {
+      "highway": "secondary",
+      "lanes": "5",
+      "lanes:backward": "2",
+      "lanes:both_ways": "1",
+      "lanes:forward": "2",
+      "turn:lanes:backward": "left|through",
+      "turn:lanes:forward": "through|right"
+    }
+  },
+  {
+    "expect": {
+      "line_offset": 6.0,
+      "parts": [
+        [
+          "sidewalk",
+          1.5,
+          null
+        ],
+        [
+          "cycle_lane:backward",
+          1.5,
+          null
+        ],
+        [
+          "driving:backward",
+          3.0,
+          null
+        ],
+        [
+          "driving:forward",
+          3.0,
+          null
+        ],
+        [
+          "cycle_lane:forward",
+          1.5,
+          null
+        ],
+        [
+          "sidewalk",
+          1.5,
+          null
+        ]
+      ]
+    },
+    "name": "cycle lanes and sidewalks",
+    "tags": {
+      "cycleway:left": "lane",
+      "cycleway:right": "lane",
+      "highway": "tertiary",
+      "sidewalk": "both"
+    }
+  },
+  {
+    "expect": {
+      "line_offset": 11.0,
+      "parts": [
+        [
+          "sidewalk",
+          1.5,
+          null
+        ],
+        [
+          "cycle_track:backward",
+          2.0,
+          null
+        ],
+        [
+          "parking",
+          4.5,
+          null
+        ],
+        [
+          "driving:backward",
+          3.0,
+          null
+        ],
+        [
+          "driving:forward",
+          3.0,
+          null
+        ],
+        [
+          "parking",
+          4.5,
+          null
+        ],
+        [
+          "cycle_track:forward",
+          2.0,
+          null
+        ],
+        [
+          "sidewalk",
+          1.5,
+          null
+        ]
+      ]
+    },
+    "name": "cycle tracks with parking",
+    "tags": {
+      "cycleway:both": "track",
+      "highway": "residential",
+      "parking:both": "lane",
+      "parking:both:orientation": "diagonal",
+      "sidewalk": "both"
+    }
+  },
+  {
+    "expect": {
+      "line_offset": 3.0,
+      "parts": [
+        [
+          "cycle_lane:backward",
+          1.5,
+          null
+        ],
+        [
+          "driving:forward",
+          3.0,
+          null
+        ]
+      ]
+    },
+    "name": "contraflow cycle lane on a oneway",
+    "tags": {
+      "cycleway:left": "lane",
+      "cycleway:left:oneway": "-1",
+      "highway": "residential",
+      "oneway": "yes"
+    }
+  },
+  {
+    "expect": {
+      "line_offset": 5.625,
+      "parts": [
+        [
+          "driving:forward",
+          3.75,
+          null
+        ],
+        [
+          "driving:forward",
+          3.75,
+          null
+        ],
+        [
+          "driving:forward",
+          3.75,
+          null
+        ],
+        [
+          "shoulder",
+          1.5,
+          null
+        ]
+      ]
+    },
+    "name": "motorway shoulder default",
+    "tags": {
+      "highway": "motorway",
+      "lanes": "3"
+    }
+  },
+  {
+    "expect": {
+      "line_offset": 1.375,
+      "parts": [
+        [
+          "driving:both",
+          2.75,
+          null
+        ]
+      ]
+    },
+    "name": "single-lane service road",
+    "tags": {
+      "highway": "service"
+    }
+  },
+  {
+    "expect": {
+      "line_offset": 4.0,
+      "parts": [
+        [
+          "driving:backward",
+          4.0,
+          null
+        ],
+        [
+          "driving:forward",
+          4.0,
+          null
+        ]
+      ]
+    },
+    "name": "carriageway width scales lanes",
+    "tags": {
+      "highway": "residential",
+      "lanes": "2",
+      "width": "8"
+    }
+  },
+  {
+    "expect": {
+      "line_offset": 3.5,
+      "parts": [
+        [
+          "driving:forward",
+          3.5,
+          null
+        ],
+        [
+          "driving:forward",
+          3.5,
+          null
+        ]
+      ]
+    },
+    "name": "placement right_of",
+    "tags": {
+      "highway": "primary",
+      "lanes": "2",
+      "oneway": "yes",
+      "placement": "right_of:1"
+    }
+  },
+  {
+    "expect": {
+      "line_offset": 3.25,
+      "parts": [
+        [
+          "driving:backward",
+          3.25,
+          "through"
+        ],
+        [
+          "driving:backward",
+          3.25,
+          "left"
+        ]
+      ]
+    },
+    "name": "reversed oneway with turn lanes",
+    "tags": {
+      "highway": "secondary",
+      "lanes": "2",
+      "oneway": "-1",
+      "turn:lanes": "left|through"
+    }
+  },
+  {
+    "expect": {
+      "line_offset": 4.75,
+      "parts": [
+        [
+          "driving:forward",
+          3.0,
+          null
+        ],
+        [
+          "driving:forward",
+          3.0,
+          null
+        ],
+        [
+          "bus:forward",
+          3.5,
+          null
+        ]
+      ]
+    },
+    "name": "designated bus lane in a list",
+    "tags": {
+      "bus:lanes": "||designated",
+      "highway": "primary",
+      "lanes": "3",
+      "oneway": "yes",
+      "width:lanes": "3|3|3.5"
+    }
+  },
+  {
+    "expect": {
+      "line_offset": 2.0,
+      "parts": [
+        [
+          "path",
+          2.0,
+          null
+        ],
+        [
+          "cycle_track:both",
+          2.0,
+          null
+        ]
+      ]
+    },
+    "name": "shared foot and cycle path",
+    "tags": {
+      "foot": "yes",
+      "highway": "cycleway",
+      "width": "4"
+    }
+  },
+  {
+    "expect": {
+      "line_offset": 1.0,
+      "parts": [
+        [
+          "sidewalk",
+          2.0,
+          null
+        ]
+      ]
+    },
+    "name": "mapped sidewalk",
+    "tags": {
+      "footway": "sidewalk",
+      "highway": "footway"
+    }
+  },
+  {
+    "expect": {
+      "line_offset": 3.5,
+      "parts": [
+        [
+          "driving:forward",
+          3.5,
+          null
+        ],
+        [
+          "driving:forward",
+          3.5,
+          null
+        ]
+      ]
+    },
+    "name": "roundabout defaults to oneway",
+    "tags": {
+      "highway": "primary",
+      "junction": "roundabout",
+      "lanes": "2"
+    }
+  }
+]

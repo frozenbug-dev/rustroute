@@ -17,7 +17,7 @@ Cargo workspace, edition 2024, MSRV 1.90 (`rust-version`), `publish = false` eve
 
 | Crate | Role |
 |---|---|
-| `rustroute-core` | Directed graph builder, E7 coordinates, RR storage, OSM access, profiles, snapping, turn restrictions, snapshot Dijkstra, many-target matrices, the public `State`/successor API, CSV exports, turn-by-turn guidance and live snapshots |
+| `rustroute-core` | Directed graph builder, E7 coordinates, RR storage, OSM access, profiles, snapping, turn restrictions, snapshot Dijkstra, many-target matrices, the public `State`/successor API, CSV exports, turn-by-turn guidance, live snapshots, rustile-compatible cross-sections and lane selection |
 | `rustroute-osm` | PBF inspection and survey, road class interning, external sort, graph and restriction extraction |
 | `rustroute-cli` | The `rustroute` binary (clap) with `inspect`, `build`, `validate`, `route`, `matrix` and `export`. Synthetic PBF under `tests/fixtures/` |
 
@@ -48,6 +48,7 @@ Tools are managed through mise (`mise.toml`).
 - Keep schema 1 contracts in `schemas/` aligned with the route and matrix CLI and the integration tests.
 - Route, matrix and export all go through `Policy::transition`. The matrix runs `Policy::explore` with many targets; keep a single search implementation so matrix cells equal routes.
 - Live data (`live.rs`) is matched by OSM way and node ids, compiled per query into a sparse `Live` for one revision and instant, and applied only in `Policy::movement`. It may close movements or lower speeds, never grant access or raise speed. Keep publication atomic: write the complete revision, then replace `CURRENT`.
+- `section.rs` mirrors rustile's `CrossSection::read`; `section-vectors.json` holds expectations produced by rustile itself. Change both parsers together and regenerate the vectors. `lanes.rs` chooses strips on a fixed route: lane arrows are soft costs, never permissions.
 - Guidance (`guidance.rs`) replays the route's states through `Policy::transition` for junction legality. It never changes the route. `turn:lanes` only produces lane hints: a lane arrow that contradicts a legal routed turn yields `lane_conflict`, never a different route. Name, ref, lane and destination tags reach guidance through `Tags::facts()`.
 - Use `python3 crates/rustroute-cli/tests/fixtures/generate.py` to regenerate the synthetic PBF. Ordinary workspace tests need no real extracts.
 

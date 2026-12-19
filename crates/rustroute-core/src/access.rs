@@ -56,11 +56,26 @@ impl<'a> Tags<'a> {
             .iter()
             .filter(|(k, _)| {
                 let root = k.split(':').next().unwrap_or_default();
-                // Guidance: names and lane layout, without every name:* translation.
-                matches!(
-                    *k,
-                    "name" | "ref" | "layer" | "bridge" | "tunnel" | "placement"
-                ) || matches!(root, "lanes" | "turn" | "destination" | "change" | "width")
+                // Guidance and cross-sections: names and lane layout, without every name:*
+                // translation. The section keys mirror rustile's strip parser.
+                matches!(*k, "name" | "ref" | "layer" | "bridge" | "tunnel")
+                    || matches!(
+                        root,
+                        "lanes"
+                            | "turn"
+                            | "destination"
+                            | "change"
+                            | "width"
+                            | "placement"
+                            | "sidewalk"
+                            | "parking"
+                            | "shoulder"
+                            | "busway"
+                            | "est_width"
+                            | "lane_markings"
+                            | "footway"
+                            | "covered"
+                    )
                     || modes(root) != 0
                     || matches!(
                         root,

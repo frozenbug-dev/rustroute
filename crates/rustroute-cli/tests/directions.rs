@@ -30,6 +30,10 @@ impl Fixture {
     }
 
     fn route(&self, from: &str, to: &str) -> Value {
+        self.route_by(from, to, "car")
+    }
+
+    fn route_by(&self, from: &str, to: &str, mode: &str) -> Value {
         let out = Command::new(env!("CARGO_BIN_EXE_rustroute"))
             .current_dir(self.0.path())
             .args([
@@ -42,6 +46,9 @@ impl Fixture {
                 "--radius-m",
                 "5",
                 "--steps",
+                "--lanes",
+                "--mode",
+                mode,
             ])
             .output()
             .unwrap();
@@ -239,4 +246,42 @@ fn turn_restrictions_override_lane_arrows() {
             .iter()
             .all(|l| l["valid"] == false)
     );
+}
+
+/// Lane chosen on the first traversal, the drawn latitude at the start, and conflicts.
+fn first_lane(route: &Value) -> (u64, f64, u64) {
+    let lanes = &route["lanes"];
+    (
+        lanes["traversals"][0]["lane"].as_u64().unwrap(),
+        lanes["geometry"]["coordinates"][0][1].as_f64().unwrap(),
+        lanes["conflicts"].as_u64().unwrap(),
+    )
+}
+
+#[test]
+fn the_route_is_drawn_in_the_lane_its_movement_needs() {
+    let f = Fixture::new();
+    // Main Street runs east with lanes left|through|through;right, 3 m each. Right of
+    // travel is south, so lane 0 sits 3 m north of the OSM line and lane 2 3 m south.
+    let metres = |lat: f64| (lat * 110_540.).round();
+    let (lane, lat, conflicts) = first_lane(&f.route("0.2,0", "0.203,0.003"));
+    assert_eq!((lane, metres(lat), conflicts), (0, 3., 0));
+    let (lane, lat, _) = first_lane(&f.route("0.2,0", "0.203,-0.003"));
+    assert_eq!((lane, metres(lat)), (2, -3.));
+    // Straight on, both through lanes serve; keep right.
+    let straight = f.route("0.2,0", "0.206,0");
+    assert_eq!(first_lane(&straight).0, 2);
+    assert_eq!(straight["lanes"]["traversals"][0]["strip"], 2);
+    assert_eq!(straight["lanes"]["traversals"][0]["tagged"], true);
+
+    // The legal right turn off West Avenue (left|through) has no arrow. The tags lose:
+    // no lane is penalised, the conflict is counted and the car keeps right.
+    let (lane, _, conflicts) = first_lane(&f.route("0.23,0", "0.233,-0.003"));
+    assert_eq!((lane, conflicts), (1, 1));
+
+    // Way 10 carries a cycle lane on its right: bikes ride in it, 2.25 m off the line.
+    let bike = f.route_by("0,0", "0.002,0", "bike");
+    let first = &bike["lanes"]["traversals"][0];
+    assert_eq!(first["kind"]["kind"], "cycle_lane");
+    assert_eq!(first["offset_m"], 2.25);
 }
