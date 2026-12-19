@@ -61,6 +61,14 @@ target/release/rustroute route data/out/monaco.rr --from 7.4212,43.7379 --to 7.4
 
 `--lanes` picks a lane or strip for every traversal (driving lanes for cars, cycle lanes and tracks for bikes, sidewalks on foot) and returns the route drawn in it, using the same cross-section rules as rustile's street strips. See [lanes and strips](docs/lanes.md). `--steps` (or `"steps": true` in a request) adds legs with maneuvers, roundabout exits, intersections and lane guidance from `turn:lanes`. Lane tags only guide: turn restrictions decide the route, and a lane tag that contradicts it is reported as a conflict. See [directions](docs/directions.md).
 
+### Combined trips
+
+```sh
+target/release/rustroute trip data/out/romania.rr --request examples/trip/old-town.json
+```
+
+Drive to the best of several car parks, taking parking time, fees and availability into account, then walk. The result names the transfer and where the car was left. A bike profile with `"push": {}` may dismount and push where only walking is allowed. See [combined trips](docs/trips.md).
+
 ### Live traffic, closures and weather
 
 ```sh

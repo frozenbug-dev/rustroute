@@ -1,0 +1,67 @@
+{
+  "schema": 1,
+  "from": [
+    26.086,
+    44.45
+  ],
+  "to": [
+    26.0998,
+    44.4318
+  ],
+  "modes": [
+    "car",
+    "walk"
+  ],
+  "radius_m": 100,
+  "value_of_time_per_hour": 30,
+  "max_second_leg_m": 1500,
+  "steps": true,
+  "transfers": [
+    {
+      "id": "universitate",
+      "location": [
+        26.1012,
+        44.4355
+      ],
+      "park_s": 240,
+      "fee": 8
+    },
+    {
+      "id": "unirii",
+      "location": [
+        26.103,
+        44.4268
+      ],
+      "park_s": 180,
+      "fee": 6
+    },
+    {
+      "id": "splai",
+      "location": [
+        26.099,
+        44.4292
+      ],
+      "park_s": 120,
+      "fee": 5,
+      "available": false
+    },
+    {
+      "id": "romana",
+      "location": [
+        26.0975,
+        44.446
+      ],
+      "park_s": 120,
+      "fee": 4
+    },
+    {
+      "id": "cismigiu",
+      "location": [
+        26.0935,
+        44.4352
+      ],
+      "park_s": 120,
+      "fee": 4
+    }
+  ]
+}

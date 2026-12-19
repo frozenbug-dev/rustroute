@@ -17,15 +17,15 @@ Cargo workspace, edition 2024, MSRV 1.90 (`rust-version`), `publish = false` eve
 
 | Crate | Role |
 |---|---|
-| `rustroute-core` | Directed graph builder, E7 coordinates, RR storage, OSM access, profiles, snapping, turn restrictions, snapshot Dijkstra, many-target matrices, the public `State`/successor API, CSV exports, turn-by-turn guidance, live snapshots, rustile-compatible cross-sections and lane selection |
+| `rustroute-core` | Directed graph builder, E7 coordinates, RR storage, OSM access, profiles, snapping, turn restrictions, snapshot Dijkstra, many-target matrices, the public `State`/successor API, CSV exports, turn-by-turn guidance, live snapshots, rustile-compatible cross-sections, lane selection and combined trips |
 | `rustroute-osm` | PBF inspection and survey, road class interning, external sort, graph and restriction extraction |
-| `rustroute-cli` | The `rustroute` binary (clap) with `inspect`, `build`, `validate`, `route`, `matrix` and `export`. Synthetic PBF under `tests/fixtures/` |
+| `rustroute-cli` | The `rustroute` binary (clap) with `inspect`, `build`, `validate`, `route`, `matrix`, `export`, `live` and `trip`. Synthetic PBF under `tests/fixtures/` |
 
 Outside `crates/`:
 
 - `viewer/`: `index.html` (MapLibre GL JS 6.19 route viewer), `serve.py` (stdlib dev server that shells out to the release binary; `/out/<file>` serves JSON results from `data/out/`) and `shoot.mjs` (Playwright screenshots into `docs/screenshots/`). `mise run viewer` serves it on `:8090`.
 - `compose.yaml`: Martin serving `../rustile` street tiles, styles and sprites on `:3001` for the viewer's `rustile` base.
-- `examples/`: request files, `live/bucharest.json` (a sample feed), `export/shortest.py` (independent Dijkstra over an evaluated export) and `ortools/vrp.py` (`mise run example:ortools`).
+- `examples/`: request files, `live/bucharest.json` (a sample feed), `trip/old-town.json` (park and walk), `export/shortest.py` (independent Dijkstra over an evaluated export) and `ortools/vrp.py` (`mise run example:ortools`).
 - `.github/workflows/`: `ci.yml` (`mise run check`), `docker.yml` (the image).
 - `data/`: git-ignored. Holds `in/` (downloads) and `out/`.
 
@@ -48,6 +48,7 @@ Tools are managed through mise (`mise.toml`).
 - Keep schema 1 contracts in `schemas/` aligned with the route and matrix CLI and the integration tests.
 - Route, matrix and export all go through `Policy::transition`. The matrix runs `Policy::explore` with many targets; keep a single search implementation so matrix cells equal routes.
 - Live data (`live.rs`) is matched by OSM way and node ids, compiled per query into a sparse `Live` for one revision and instant, and applied only in `Policy::movement`. It may close movements or lower speeds, never grant access or raise speed. Keep publication atomic: write the complete revision, then replace `CURRENT`.
+- `trip.rs` prices every transfer with one matrix per leg, then routes the winner; the legs must equal the priced cells. Bike push lives in `Policy::movement` and charges its dismount penalty only when the previous arc was ridden.
 - `section.rs` mirrors rustile's `CrossSection::read`; `section-vectors.json` holds expectations produced by rustile itself. Change both parsers together and regenerate the vectors. `lanes.rs` chooses strips on a fixed route: lane arrows are soft costs, never permissions.
 - Guidance (`guidance.rs`) replays the route's states through `Policy::transition` for junction legality. It never changes the route. `turn:lanes` only produces lane hints: a lane arrow that contradicts a legal routed turn yields `lane_conflict`, never a different route. Name, ref, lane and destination tags reach guidance through `Tags::facts()`.
 - Use `python3 crates/rustroute-cli/tests/fixtures/generate.py` to regenerate the synthetic PBF. Ordinary workspace tests need no real extracts.

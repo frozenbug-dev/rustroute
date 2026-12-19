@@ -34,6 +34,9 @@ pub struct Traversal {
     pub end_mm: u32,
     pub duration_ms: u64,
     pub weight: u64,
+    /// The rider dismounted and pushed the bike along this traversal.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub push: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub explanation: Option<Box<Explanation>>,
 }
@@ -210,6 +213,7 @@ impl Search<HashMap<State, Label>> {
                     end_mm: step.end,
                     duration_ms: step.ms,
                     weight: step.weight,
+                    push: policy.pushes(step.arc),
                     explanation: explain.then(|| {
                         let (incoming, history, phase) = match label.previous {
                             State::Arrival(arc, history, phase) => (Some(arc), history, phase),

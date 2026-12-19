@@ -16,6 +16,29 @@ pub struct Profile {
     rules: Vec<Rule>,
     #[serde(default)]
     zones: BTreeMap<String, Vec<[f64; 2]>>,
+    /// Bike only: dismount and push where riding is not allowed but walking is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push: Option<Push>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Push {
+    /// Walking pace while pushing.
+    #[serde(default = "Push::speed")]
+    pub speed_kph: u8,
+    /// Charged once each time the rider dismounts.
+    #[serde(default = "Push::penalty")]
+    pub dismount_ms: u32,
+}
+
+impl Push {
+    fn speed() -> u8 {
+        4
+    }
+    fn penalty() -> u32 {
+        15_000
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -222,6 +245,7 @@ impl Profile {
             base,
             rules: Vec::new(),
             zones: BTreeMap::new(),
+            push: None,
         }
     }
 
@@ -234,11 +258,18 @@ impl Profile {
     }
 
     pub(super) fn built_in(&self) -> bool {
-        self.rules.is_empty() && self.zones.is_empty()
+        self.rules.is_empty() && self.zones.is_empty() && self.push.is_none()
     }
 
     pub(super) fn program(&self) -> Result<Program> {
         ensure!(self.schema == 1, "unsupported profile schema");
+        if let Some(push) = self.push {
+            ensure!(self.base == Mode::Bike, "push applies to bike profiles");
+            ensure!(
+                (1..=10).contains(&push.speed_kph),
+                "push speed must be 1 to 10 km/h"
+            );
+        }
         ensure!(
             self.rules.len() <= 64 && self.zones.len() <= 16,
             "too many rules or zones"

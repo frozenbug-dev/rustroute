@@ -247,9 +247,16 @@
       ${vehicles.map(v => {
         const mine = legs.filter(f => f.properties.vehicle === v);
         const s = mine.reduce((t, f) => t + (f.properties.duration_ms ?? 0), 0) / 1000;
-        return `<div><span style="color:${['#e8590c', '#1971c2', '#2f9e44', '#9c36b5'][v] ?? '#495057'}">●</span>
+        const dot = `<span style="color:${['#e8590c', '#1971c2', '#2f9e44', '#9c36b5'][v] ?? '#495057'}">●</span>`;
+        const time = `${Math.floor(s / 60)} min ${Math.round(s % 60)} s`;
+        // Combined trips label legs by mode; optimizer output by stop sequence.
+        if (mine[0]?.properties.mode) {
+          const km = mine.reduce((t, f) => t + (f.properties.distance_mm ?? 0), 0) / 1e6;
+          return `<div>${dot} ${escape(mine[0].properties.mode)} leg: ${km.toFixed(2)} km <span class="muted">(${time})</span></div>`;
+        }
+        return `<div>${dot}
           vehicle ${v}: ${mine.map(f => escape(f.properties.from)).join(' → ')} → ${escape(mine.at(-1)?.properties.to ?? '')}
-          <span class="muted">(${Math.floor(s / 60)} min ${Math.round(s % 60)} s driving)</span></div>`;
+          <span class="muted">(${time} driving)</span></div>`;
       }).join('')}`;
   }
   // A style change drops our layers; put them back.

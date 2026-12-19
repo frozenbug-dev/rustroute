@@ -14,6 +14,7 @@ mod spatial;
 mod storage;
 #[cfg(test)]
 mod tests;
+pub mod trip;
 mod turns;
 
 use access::Facts;
@@ -21,7 +22,7 @@ use anyhow::{Context, Result, ensure};
 pub use condition::{Purpose, TripContext};
 pub use matrix::{Cell, CellStatus, Matrix, State, Transition};
 pub use policy::{Coverage, Explanation, Phase, Policy, Rejection, RouteError};
-pub use profile::{Profile, Turn};
+pub use profile::{Profile, Push, Turn};
 pub use search::{Cost, Route, Traversal};
 use serde::{Deserialize, Serialize};
 pub use spatial::Snap;

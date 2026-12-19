@@ -136,6 +136,35 @@ pub struct Policy<'g> {
     turns: Option<Turns>,
     coverage: Coverage,
     live: Option<Arc<Live>>,
+    push: Option<PushTable>,
+}
+
+/// Where a bike may be pushed: walking pace per class and direction, 0 where not allowed.
+#[derive(Debug)]
+struct PushTable {
+    classes: Vec<[u8; 2]>,
+    speed: u8,
+    dismount_ms: u64,
+}
+
+/// Pushing follows pedestrian access, except where a road explicitly bans bicycles.
+/// Steps without a ramp are slower: the bike is carried.
+fn push_speed(facts: &Facts, speed: u8) -> u8 {
+    let highway = facts.get("highway").map_or("", String::as_str);
+    let walkway = matches!(
+        highway,
+        "footway" | "pedestrian" | "path" | "steps" | "sidewalk" | "corridor" | "living_street"
+    );
+    if facts.get("bicycle").is_some_and(|v| v == "no") && !walkway {
+        return 0;
+    }
+    if highway == "steps" {
+        let ramp = ["ramp:bicycle", "ramp", "ramp:stroller"]
+            .iter()
+            .any(|k| facts.get(*k).is_some_and(|v| v == "yes"));
+        return if ramp { speed.min(3) } else { 1 };
+    }
+    speed
 }
 
 #[derive(Debug)]
@@ -218,6 +247,7 @@ impl Graph {
                 RouteError::IncompleteCoverage
             );
         }
+        let push = profile.push.map(|p| self.push_table(p, &snapshot));
         let turns = if inactive.is_empty() {
             None
         } else {
@@ -240,7 +270,31 @@ impl Graph {
             private_components: (!built_in).then(OnceLock::new),
             coverage,
             live: None,
+            push,
         })
+    }
+
+    fn push_table(&self, p: crate::Push, snapshot: &crate::condition::Snapshot) -> PushTable {
+        PushTable {
+            classes: self
+                .data
+                .classes
+                .iter()
+                .map(|(facts, _)| {
+                    let walk = Tags(&access::pairs(facts)).resolve(Mode::Walk, snapshot, false);
+                    let speed = push_speed(facts, p.speed_kph);
+                    [0, 1].map(|d| {
+                        if walk.unresolved[d] || walk.speed[d] == 0 {
+                            0
+                        } else {
+                            speed
+                        }
+                    })
+                })
+                .collect(),
+            speed: p.speed_kph,
+            dismount_ms: u64::from(p.dismount_ms),
+        }
     }
 
     pub(super) fn default_policy(&self, mode: Mode) -> Policy<'_> {
@@ -283,6 +337,9 @@ impl Policy<'_> {
         {
             return false;
         }
+        if self.pushable(id.arc(false)).is_some() || self.pushable(id.arc(true)).is_some() {
+            return true;
+        }
         // Preferences, caps and delays cannot change whether a point is snappable.
         if !self.program.has_bans {
             let segment = &self.graph.segments()[id.0 as usize];
@@ -293,6 +350,43 @@ impl Policy<'_> {
             };
         }
         self.movement(None, id.arc(false)).is_ok() || self.movement(None, id.arc(true)).is_ok()
+    }
+
+    /// Walking pace for pushing a bike along `arc`, if the profile allows it there.
+    fn pushable(&self, arc: ArcId) -> Option<u8> {
+        let push = self.push.as_ref()?;
+        let s = self.graph.segment(arc);
+        let dir = usize::from(arc.reverse());
+        let speed = if s.class == 0 {
+            if s.speeds[dir][Mode::Walk as usize] == 0 {
+                0
+            } else {
+                push.speed
+            }
+        } else {
+            push.classes[s.class as usize - 1][dir]
+        };
+        (speed != 0).then_some(speed)
+    }
+
+    /// The bike is pushed along `arc`: riding is not allowed there, walking is.
+    pub(super) fn pushes(&self, arc: ArcId) -> bool {
+        if self.push.is_none() {
+            return false;
+        }
+        let s = self.graph.segment(arc);
+        let dir = usize::from(arc.reverse());
+        let ride = if s.class == 0 {
+            s.speeds[dir][self.mode as usize]
+        } else {
+            let class = &self.classes[s.class as usize - 1];
+            if class.access.unresolved[dir] {
+                0
+            } else {
+                class.access.speed[dir]
+            }
+        };
+        ride == 0 && self.pushable(arc).is_some()
     }
 
     fn movement(&self, incoming: Option<ArcId>, arc: ArcId) -> Result<Movement, Denied> {
@@ -311,11 +405,28 @@ impl Policy<'_> {
                 class.mask,
             )
         };
-        if base == 0 {
-            return Err(Denied::Access);
-        }
         if self.live.as_ref().is_some_and(|l| l.closed(arc, self.mode)) {
             return Err(Denied::Closed);
+        }
+        if base == 0 {
+            let speed = self.pushable(arc).ok_or(Denied::Access)?;
+            // Dismounting costs once per pushed stretch.
+            let continued = incoming.is_some_and(|p| self.pushes(p));
+            return Ok(Movement {
+                metric: Metric {
+                    speed: u64::from(speed) * profile::SCALE,
+                    weight: profile::SCALE,
+                    delay: 0,
+                    penalty: if continued {
+                        0
+                    } else {
+                        self.push.as_ref().map_or(0, |p| p.dismount_ms)
+                    },
+                },
+                destination: false,
+                base: speed,
+                mask: 0,
+            });
         }
         let mask = mask | self.program.dynamic(self.graph, incoming, arc);
         let mut metric = self

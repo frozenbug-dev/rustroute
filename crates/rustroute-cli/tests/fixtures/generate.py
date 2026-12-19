@@ -140,6 +140,14 @@ ways += way(232, [231, 233], name="West Avenue") + way(233, [231, 234], name="So
 ways += way(234, [233, 235], name="Loop") + way(235, [235, 232], name="Loop")
 rels += restriction(106, [230, 231, 231], "no_left_turn", True)
 
+# Pushing a bike: a short footway between two streets beats a long ride around.
+nodes += (node(240, 240, 0) + node(241, 241, 0) + node(242, 242, 0) + node(243, 243, 0) +
+          node(244, 241, 3) + node(245, 242, 3))
+ways += way(240, [240, 241], name="Push Street", oneway="no")
+ways += way(241, [241, 242], highway="footway", oneway="no")
+ways += way(242, [242, 243], name="Ride Street", oneway="no")
+ways += way(243, [241, 244, 245, 242], name="Long Way", oneway="no")
+
 header = blob(b"OSMHeader", field(4, b"OsmSchema-V0.6"))
 table = field(1, b"".join(field(1, s.encode()) for s in strings))
 data = blob(b"OSMData", table + field(2, ways) + field(2, rels) + field(2, nodes))

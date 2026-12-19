@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "rustroute combined trip request v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "from", "to", "modes", "transfers"],
+  "properties": {
+    "schema": {"const": 1},
+    "from": {"$ref": "route-request-v1.json#/$defs/position"},
+    "to": {"$ref": "route-request-v1.json#/$defs/position"},
+    "modes": {
+      "type": "array", "minItems": 2, "maxItems": 2,
+      "items": {"$ref": "route-request-v1.json#/$defs/mode"},
+      "description": "The vehicle mode (car or bike), then the mode after the transfer"
+    },
+    "transfers": {
+      "type": "array", "minItems": 1,
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["id", "location"],
+        "properties": {
+          "id": {"type": "string", "minLength": 1},
+          "location": {"$ref": "route-request-v1.json#/$defs/position"},
+          "park_s": {"type": "number", "minimum": 0, "default": 0},
+          "fee": {"type": "number", "minimum": 0, "default": 0, "description": "Needs value_of_time_per_hour"},
+          "available": {"type": "boolean", "default": true, "description": "From an availability snapshot"}
+        }
+      }
+    },
+    "value_of_time_per_hour": {"type": "number", "exclusiveMinimum": 0},
+    "max_second_leg_m": {"type": "number", "minimum": 0},
+    "radius_m": {"type": "number", "minimum": 0, "default": 100},
+    "profiles": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "route-request-v1.json#/$defs/profile"}},
+    "context": {"$ref": "route-request-v1.json#/$defs/context"},
+    "steps": {"type": "boolean", "default": false},
+    "lanes": {"type": "boolean", "default": false}
+  }
+}

@@ -438,7 +438,10 @@ impl Policy<'_> {
                         && alternatives
                             .iter()
                             .all(|r| signed(r.bearing - j.bearing_in).abs() > j.angle.abs() + 35.);
-                    let kind = if alternatives.is_empty() || obvious {
+                    let (pushed, pushing) = (route.trace[k].push, route.trace[k + 1].push);
+                    let kind = if pushed != pushing {
+                        Some(if pushing { "dismount" } else { "remount" })
+                    } else if alternatives.is_empty() || obvious {
                         (renamed && graph.name(j.out_arc).0.is_some()).then_some("new name")
                     } else if m == "uturn" {
                         Some("turn")
@@ -579,8 +582,11 @@ impl Policy<'_> {
                 .clone()
                 .or_else(|| reference.clone())
                 .unwrap_or_else(|| graph.kind(route.trace[pending.named].arc));
-            let instruction =
+            let mut instruction =
                 instruction(pending.kind, pending.modifier, pending.exit, after, &road);
+            if pending.kind == "depart" && route.trace[0].push {
+                instruction.push_str(", pushing your bike");
+            }
             steps.push(Step {
                 maneuver: Maneuver {
                     kind: pending.kind,
@@ -660,6 +666,20 @@ fn instruction(
         "new name" | "continue" if modifier.is_none_or(|m| m == "straight") => {
             format!("Continue onto {road}")
         }
+        "dismount" if modifier.is_none_or(|m| m == "straight") => {
+            format!("Dismount and push your bike along {road}")
+        }
+        "dismount" => format!(
+            "Turn {} and push your bike along {road}",
+            modifier.unwrap_or("straight")
+        ),
+        "remount" if modifier.is_none_or(|m| m == "straight") => {
+            format!("Get back on your bike along {road}")
+        }
+        "remount" => format!(
+            "Turn {} and ride on along {road}",
+            modifier.unwrap_or("straight")
+        ),
         _ if modifier == Some("uturn") => format!("Make a U-turn onto {road}"),
         _ => format!("Turn {} onto {road}", modifier.unwrap_or("straight")),
     }
@@ -696,8 +716,11 @@ fn collapse(steps: &mut Vec<Step>) {
             continue;
         }
         let mergeable = a.distance_mm < SHORT_STEP_MM
-            && a.maneuver.kind != "roundabout"
-            && !matches!(b.maneuver.kind, "roundabout" | "fork" | "arrive")
+            && !matches!(a.maneuver.kind, "roundabout" | "dismount" | "remount")
+            && !matches!(
+                b.maneuver.kind,
+                "roundabout" | "fork" | "arrive" | "dismount" | "remount"
+            )
             && b.name.is_some()
             // Back onto the same road (a jog), or onto the previous road (a U-turn through a
             // median opening or a short cross street).
