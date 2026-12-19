@@ -241,7 +241,12 @@ impl Policy<'_> {
             .collect();
         // First traversal after the ring that traversal i is on or about to enter.
         let ring_exit = |i: usize| (i + 1..n).find(|&k| !ring[k]);
-        let ring_lane = ring_targets(graph, route, &ring, |i| options[i].lanes.len());
+        // Cars spiral in toward later exits; a bike on a ring keeps to the outer edge.
+        let ring_lane = if self.mode == Mode::Car {
+            ring_targets(graph, route, &ring, |i| options[i].lanes.len())
+        } else {
+            vec![None; n]
+        };
         // The movement guidance announces at each manoeuvre junction (a fork's "keep right"
         // rather than its near-straight angle), so lane choice and lane hints agree.
         let announced: std::collections::HashMap<usize, &'static str> =
@@ -361,6 +366,10 @@ impl Policy<'_> {
             let (from, to) = (width(i), width(i + 1));
             if from == to {
                 return j;
+            }
+            // A bike joins a road of another width at its right edge, whatever the turn.
+            if self.mode == Mode::Bike {
+                return to - 1;
             }
             let angle = angle_at(i);
             // Leaving a ring is a right turn whatever the bend at the exit node.

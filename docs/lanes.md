@@ -46,6 +46,9 @@ The road route is fixed first. A Viterbi pass over the traversals then picks one
 - **Turn side.** Without `turn:lanes`, leaving in a lane away from the side of a left or right turn costs 3 changes per lane, so a right turn comes from the rightmost lane.
 - **Roundabouts.** Arrows on a ring's own ways describe exits, so they are ignored inside the ring. On the approach, a first exit is matched like a right turn; for any later exit every lane that leads into the ring (`through`, `left`, `reverse`, `none` and their slight and sharp forms) is valid, and the ring rule decides how far in. The ring lane is `round(sweep / 360 × lanes)` counted from the outside (at least the outer lane), held for the whole pass, at 1 per lane either side per ring way. Lane changes on a ring way or just after a turn cost 0.25 extra, so the vehicle settles before the ring and changes further along the exit road. On Piața Universității (4 lanes in, 4 on the ring, 2 on Carol I, about 200° round) the route uses the second lane from the right on the approach, round the ring and on Carol I.
 - **Keep right.** A car pays a little for every lane from the right; a bike on the carriageway pays more.
+- **Bikes keep to the edge.** A bike joining a road of another width starts in its rightmost strip whatever the turn, and the ring lane rule applies to cars only, so a bike rides round a roundabout on the outer edge.
+
+![A bike round Piața Spitalului in Arad on the outer edge](screenshots/lanes-bike-roundabout.png)
 
 **Turn restrictions win.** Lane tags never change the road route. If no lane's arrows serve a movement the route makes, the tags are presumed wrong: every lane stays open and the junction counts as a conflict. Arrows are soft costs, so a mistagged lane cannot make a route impossible.
 
