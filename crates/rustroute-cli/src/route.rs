@@ -1,19 +1,21 @@
 //! Schema 1 file and flag interfaces share validation and response handling.
-use super::{live::LiveFlags, parent, protect, write_json};
+use super::{live::LiveFlags, parent, protect, serve::Prebuilt, write_json};
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use rustroute_core::{
-    Coord, Coverage, Diagnostics, Graph, Mode, Profile, RouteError, Snap, Traversal, TripContext,
+    Cancel, Coord, Coverage, Diagnostics, Graph, Mode, Profile, RouteError, Snap, Traversal,
+    TripContext,
     guidance::Step,
     lanes::{LaneChoice, LanePath},
-    live::Report,
+    live::{Live, Report},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     fs::File,
     io::{self, Read},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 // Independent CLI switches, one per optional response section.
@@ -59,6 +61,9 @@ pub(super) struct RouteArgs {
     lanes: bool,
     #[command(flatten)]
     live: LiveFlags,
+    /// Search algorithm. A* returns the same costs as Dijkstra and settles fewer states.
+    #[arg(long, value_parser = ["astar", "dijkstra"], default_value = "astar")]
+    search: String,
     /// Write JSON to a file. Defaults to stdout.
     #[arg(short, long)]
     output: Option<PathBuf>,
@@ -73,7 +78,7 @@ fn parse_point(raw: &str) -> Result<[f64; 2]> {
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Request {
+pub(super) struct Request {
     schema: u32,
     mode: Mode,
     locations: [[f64; 2]; 2],
@@ -234,7 +239,40 @@ pub(super) fn report(result: Result<()>) -> Result<()> {
 
 fn route(args: &RouteArgs) -> Result<()> {
     let request = request(args)?;
+    let graph = Graph::open(&args.graph).context(Failure::GraphError)?;
+    let live = args.live.pinned(&graph, &request.context)?;
+    let explain = args.explain || request.explain;
+    let response = answer(
+        &graph,
+        request,
+        live,
+        &Options {
+            explain,
+            astar: args.search == "astar",
+            cancel: Cancel::default(),
+        },
+        None,
+    )?;
+    publish(args, &response).context(Failure::OutputError)
+}
+
+/// Per-call settings that are not part of the schema 1 request.
+pub(super) struct Options {
+    pub explain: bool,
+    pub astar: bool,
+    pub cancel: Cancel,
+}
+
+/// Answer one schema 1 route request against an open graph. Shared by the CLI and server.
+pub(super) fn answer(
+    graph: &Graph,
+    request: Request,
+    live: Option<Arc<Live>>,
+    options: &Options,
+    cached: Option<&Prebuilt>,
+) -> Result<Value> {
     ensure!(request.schema == 1, "unsupported request schema");
+    let builtin = request.profile.is_none() && request.context == TripContext::default();
     let profile = request
         .profile
         .unwrap_or_else(|| Profile::new(request.mode));
@@ -243,16 +281,30 @@ fn route(args: &RouteArgs) -> Result<()> {
     let (from, to) = (coordinate(a)?, coordinate(b)?);
     let radius = request.radius_m.unwrap_or(100.);
     ensure!(radius.is_finite() && radius >= 0., "invalid snap radius");
-    let graph = Graph::open(&args.graph).context(Failure::GraphError)?;
-    let policy = graph.policy(&profile, &request.context)?;
-    let (policy, live) = args.live.attach(&graph, policy, &request.context)?;
+    // A prebuilt policy serves requests with the built-in profile and default context.
+    let owned;
+    let policy = match cached {
+        Some(p) if builtin && options.astar => p.get(request.mode),
+        _ => {
+            let mut built = graph
+                .policy(&profile, &request.context)?
+                .with_acceleration(options.astar);
+            if let Some(live) = live {
+                built = built.with_live(live);
+            }
+            owned = built;
+            &owned
+        }
+    };
+    let report = policy.live().map(|l| l.report().clone());
     let result = policy
-        .route(
+        .route_until(
             from,
             to,
             radius,
             request.connected,
-            args.explain || request.explain,
+            options.explain || request.explain,
+            &options.cancel,
         )
         .context(Failure::SearchError)?;
     let lane_path: Option<LanePath> = request.lanes.then(|| policy.lane_path(&result));
@@ -292,13 +344,13 @@ fn route(args: &RouteArgs) -> Result<()> {
                 steps: policy.directions(&result),
             }]
         }),
-        live,
+        live: report,
         settled: result.settled,
     };
-    publish(args, &response).context(Failure::OutputError)
+    Ok(serde_json::to_value(&response)?)
 }
 
-fn publish(args: &RouteArgs, response: &Response<'_>) -> Result<()> {
+fn publish(args: &RouteArgs, response: &Value) -> Result<()> {
     if let Some(output) = &args.output {
         protect(&args.graph, output)?;
         for path in [&args.request, &args.profile, &args.context]

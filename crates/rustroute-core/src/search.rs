@@ -1,6 +1,6 @@
 //! Snapshot least-weight paths. A state includes the approach and any longer restriction history.
 use super::{
-    ArcId, Coord, Explanation, Graph, Mode, Policy, RouteError, Snap, Span, VertexId,
+    ArcId, Cancel, Coord, Explanation, Graph, Mode, Policy, RouteError, Snap, Span, VertexId,
     policy::Phase, spatial::Position,
 };
 use anyhow::{Context, Result, bail};
@@ -159,13 +159,69 @@ impl Labels for Lean {
     }
 }
 
+/// Queue entries order by estimated total, then by the cost so far.
 struct Search<L> {
-    queue: BinaryHeap<Reverse<(Cost, State)>>,
+    queue: BinaryHeap<Reverse<(Cost, Cost, State)>>,
     labels: L,
+    potential: Option<Potential>,
+}
+
+/// An admissible lower bound on the remaining cost to one target point (A*). Rounding of
+/// per-traversal costs is covered by a small slack, and settled states may be reopened.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Potential {
+    target: Coord,
+    ms_per_mm: f64,
+    weight_per_ms: f64,
+}
+
+/// Fraction of the straight-line bound used, leaving room for integer rounding per step.
+const SLACK: f64 = 0.98;
+
+impl Potential {
+    fn at(&self, graph: &Graph, state: State) -> Cost {
+        let State::Arrival(arc, ..) = state else {
+            return Cost::default();
+        };
+        let v = graph.segment(arc).ends(arc.reverse()).1;
+        let mm = graph.vertices()[v.0 as usize]
+            .coord
+            .distance_mm(self.target) as f64
+            * SLACK;
+        let ms = mm * self.ms_per_mm;
+        Cost {
+            weight: (ms * self.weight_per_ms) as u64,
+            ms: ms as u64,
+            mm: mm as u64,
+        }
+    }
+}
+
+fn plus(a: Cost, b: Cost) -> Cost {
+    Cost {
+        weight: a.weight.saturating_add(b.weight),
+        ms: a.ms.saturating_add(b.ms),
+        mm: a.mm.saturating_add(b.mm),
+    }
 }
 
 impl<L: Labels> Search<L> {
-    fn relax(&mut self, from: State, to: State, base: Cost, step: Option<Step>) -> Result<()> {
+    fn new(labels: L, potential: Option<Potential>) -> Self {
+        Self {
+            queue: BinaryHeap::new(),
+            labels,
+            potential,
+        }
+    }
+
+    fn relax(
+        &mut self,
+        graph: &Graph,
+        from: State,
+        to: State,
+        base: Cost,
+        step: Option<Step>,
+    ) -> Result<()> {
         let cost = if let Some(step) = step {
             Cost {
                 weight: base
@@ -183,7 +239,8 @@ impl<L: Labels> Search<L> {
         };
         if self.labels.cost(to).is_none_or(|old| cost < old) {
             self.labels.record(to, cost, from, step);
-            self.queue.push(Reverse((cost, to)));
+            let estimate = self.potential.map_or(cost, |p| plus(cost, p.at(graph, to)));
+            self.queue.push(Reverse((estimate, cost, to)));
         }
         Ok(())
     }
@@ -298,6 +355,20 @@ impl Policy<'_> {
         connected: bool,
         explain: bool,
     ) -> Result<Route> {
+        self.route_until(from, to, radius_m, connected, explain, &self.cancel)
+    }
+
+    /// Like [`Policy::route`], with a per-call cancellation so one policy can serve
+    /// concurrent requests with their own deadlines.
+    pub fn route_until(
+        &self,
+        from: Coord,
+        to: Coord,
+        radius_m: f64,
+        connected: bool,
+        explain: bool,
+        cancel: &Cancel,
+    ) -> Result<Route> {
         let [a, b] = if connected {
             self.connected_snaps(from, to, radius_m)?
         } else {
@@ -313,6 +384,7 @@ impl Policy<'_> {
             b.position(self.graph),
             [a.location, b.location],
             explain,
+            cancel,
         )?;
         route.snaps = Some([a, b]);
         Ok(route)
@@ -331,6 +403,7 @@ impl Policy<'_> {
             Position::Node(to),
             [location(from)?, location(to)?],
             explain,
+            &self.cancel,
         )
     }
 
@@ -340,12 +413,18 @@ impl Policy<'_> {
         to: Position,
         locations: [[f64; 2]; 2],
         explain: bool,
+        cancel: &Cancel,
     ) -> Result<Route> {
-        let mut search = Search {
-            queue: BinaryHeap::new(),
-            labels: HashMap::new(),
-        };
-        let (settled, found) = self.explore(&mut search, from, &[to])?;
+        let potential = self.accelerate.then(|| {
+            let (mm_per_ms, weight_per_ms) = self.search_bounds();
+            Potential {
+                target: Coord::from_degrees(locations[1][1], locations[1][0]),
+                ms_per_mm: 1. / mm_per_ms,
+                weight_per_ms,
+            }
+        });
+        let mut search = Search::new(HashMap::new(), potential);
+        let (settled, found) = self.explore(&mut search, from, &[to], cancel)?;
         if found == 0 {
             bail!(RouteError::NoPath)
         }
@@ -358,13 +437,11 @@ impl Policy<'_> {
         scratch: &mut Lean,
         from: Position,
         targets: &[Position],
+        cancel: &Cancel,
     ) -> Result<Vec<Option<Cost>>> {
         scratch.reset(targets.len());
-        let mut search = Search {
-            queue: BinaryHeap::new(),
-            labels: std::mem::replace(scratch, Lean::new(0)),
-        };
-        let result = self.explore(&mut search, from, targets);
+        let mut search = Search::new(std::mem::replace(scratch, Lean::new(0)), None);
+        let result = self.explore(&mut search, from, targets, cancel);
         *scratch = search.labels;
         result?;
         Ok(scratch.goals.clone())
@@ -376,11 +453,13 @@ impl Policy<'_> {
         search: &mut Search<L>,
         from: Position,
         targets: &[Position],
+        cancel: &Cancel,
     ) -> Result<(usize, usize)> {
-        search.relax(State::Start, State::Start, Cost::default(), None)?;
+        let graph = self.graph;
+        search.relax(graph, State::Start, State::Start, Cost::default(), None)?;
         let mut settled = 0;
         let mut found = 0;
-        while let Some(Reverse((cost, state))) = search.queue.pop() {
+        while let Some(Reverse((_, cost, state))) = search.queue.pop() {
             if search.labels.cost(state) != Some(cost) {
                 continue;
             }
@@ -392,6 +471,9 @@ impl Policy<'_> {
                 continue;
             }
             settled += 1;
+            if (settled == 1 || settled % 4096 == 0) && cancel.raised() {
+                bail!(RouteError::Cancelled);
+            }
             let (position, history, phase, incoming) = match state {
                 State::Start => (from, 0, Phase::Origin, None),
                 State::Arrival(arc, history, phase) => (
@@ -404,7 +486,7 @@ impl Policy<'_> {
             };
             for (i, &to) in targets.iter().enumerate() {
                 if position == to {
-                    search.relax(state, State::Goal(i as u32), cost, None)?;
+                    search.relax(graph, state, State::Goal(i as u32), cost, None)?;
                 }
             }
             let candidates;
@@ -452,11 +534,12 @@ impl Policy<'_> {
                         && arc.segment() == id
                         && (if reverse { end < start } else { end > start })
                     {
-                        search.relax(state, State::Goal(i as u32), cost, travel(end))?;
+                        search.relax(graph, state, State::Goal(i as u32), cost, travel(end))?;
                     }
                 }
                 let end = if reverse { 0 } else { segment.length_mm };
                 search.relax(
+                    graph,
                     state,
                     State::Arrival(arc, next, next_phase),
                     cost,

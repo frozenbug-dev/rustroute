@@ -3,13 +3,17 @@ use super::{
     live::LiveFlags,
     parent, protect,
     route::{Failure, coordinate, read_json, report},
+    serve::Prebuilt,
     write_json,
 };
 use anyhow::{Context, Result, ensure};
 use clap::{Args, ValueEnum};
-use rustroute_core::{CellStatus, Graph, Mode, Profile, Snap, TripContext, live::Report};
+use rustroute_core::{
+    Cancel, CellStatus, Graph, Mode, Profile, Snap, TripContext,
+    live::{Live, Report},
+};
 use serde::{Deserialize, Serialize};
-use std::{io, path::PathBuf};
+use std::{io, path::PathBuf, sync::Arc};
 
 /// Dense matrices beyond this many cells should be split into row blocks by the caller.
 const MAX_CELLS: usize = 4_000_000;
@@ -42,7 +46,7 @@ enum StopBehavior {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Request {
+pub(super) struct Request {
     schema: u32,
     mode: Mode,
     stops: Vec<Stop>,
@@ -93,7 +97,33 @@ pub(super) fn run(args: &MatrixArgs) -> Result<()> {
 }
 
 fn matrix(args: &MatrixArgs) -> Result<()> {
-    let mut request: Request = read_json(&args.request)?;
+    let request: Request = read_json(&args.request)?;
+    let graph = Graph::open(&args.graph).context(Failure::GraphError)?;
+    let live = args.live.pinned(&graph, &request.context)?;
+    let response = answer(&graph, request, live, &Cancel::default(), None)?;
+    (|| {
+        if let Some(output) = &args.output {
+            protect(&args.graph, output)?;
+            protect(&args.request, output)?;
+            let mut file = tempfile::NamedTempFile::new_in(parent(output))?;
+            write_json(&mut file, &response)?;
+            file.persist(output)?;
+            Ok(())
+        } else {
+            write_json(io::stdout().lock(), &response)
+        }
+    })()
+    .context(Failure::OutputError)
+}
+
+/// Answer one schema 1 matrix request against an open graph. Shared by the CLI and server.
+pub(super) fn answer(
+    graph: &Graph,
+    mut request: Request,
+    live: Option<Arc<Live>>,
+    cancel: &Cancel,
+    cached: Option<&Prebuilt>,
+) -> Result<serde_json::Value> {
     ensure!(request.schema == 1, "unsupported request schema");
     ensure!(!request.stops.is_empty(), "at least one stop is required");
     let all: Vec<usize> = (0..request.stops.len()).collect();
@@ -115,6 +145,7 @@ fn matrix(args: &MatrixArgs) -> Result<()> {
         .iter()
         .map(|s| coordinate(s.location))
         .collect::<Result<Vec<_>>>()?;
+    let builtin = request.profile.is_none() && request.context == TripContext::default();
     let profile = request
         .profile
         .take()
@@ -122,11 +153,21 @@ fn matrix(args: &MatrixArgs) -> Result<()> {
     ensure!(profile.base == request.mode, "profile base must match mode");
     let radius = request.radius_m.unwrap_or(100.);
     ensure!(radius.is_finite() && radius >= 0., "invalid snap radius");
-    let graph = Graph::open(&args.graph).context(Failure::GraphError)?;
-    let policy = graph.policy(&profile, &request.context)?;
-    let (policy, live) = args.live.attach(&graph, policy, &request.context)?;
+    let owned;
+    let policy = match cached {
+        Some(p) if builtin => p.get(request.mode),
+        _ => {
+            let mut built = graph.policy(&profile, &request.context)?;
+            if let Some(live) = live {
+                built = built.with_live(live);
+            }
+            owned = built;
+            &owned
+        }
+    };
+    let live_report = policy.live().map(|l| l.report().clone());
     let m = policy
-        .matrix(&coords, &sources, &destinations, radius)
+        .matrix_until(&coords, &sources, &destinations, radius, cancel)
         .context(Failure::SearchError)?;
     let pick = |f: fn(&rustroute_core::Cost) -> u64| {
         m.cells
@@ -144,7 +185,7 @@ fn matrix(args: &MatrixArgs) -> Result<()> {
             graph_format: graph.format_version(),
             profile_sha256: profile.digest(),
             time_model: "snapshot",
-            live,
+            live: live_report,
         },
         stops: request
             .stops
@@ -169,19 +210,7 @@ fn matrix(args: &MatrixArgs) -> Result<()> {
             .map(|row| row.iter().map(|c| c.status).collect())
             .collect(),
     };
-    (|| {
-        if let Some(output) = &args.output {
-            protect(&args.graph, output)?;
-            protect(&args.request, output)?;
-            let mut file = tempfile::NamedTempFile::new_in(parent(output))?;
-            write_json(&mut file, &response)?;
-            file.persist(output)?;
-            Ok(())
-        } else {
-            write_json(io::stdout().lock(), &response)
-        }
-    })()
-    .context(Failure::OutputError)
+    Ok(serde_json::to_value(&response)?)
 }
 
 #[derive(Clone, Copy, ValueEnum)]

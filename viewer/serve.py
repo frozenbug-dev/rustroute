@@ -3,14 +3,20 @@
 
 Serves viewer/ and answers route requests by running the release `rustroute` binary against a
 graph in data/out/. Every request reopens the graph, so expect about a second per Romania route.
+With `--serve romania=http://127.0.0.1:8091` requests for that graph go to a running
+`rustroute serve` instead (milliseconds), as long as its live setting matches the request and no
+fixed instant is asked for.
 
     python3 viewer/serve.py [--port 8090] [--bin target/release/rustroute] [--graphs data/out]
+                            [--serve NAME=URL ...]
 """
 
 import argparse
 import json
 import re
 import subprocess
+import urllib.error
+import urllib.request
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -27,7 +33,10 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--bin", type=Path, default=ROOT / "target/release/rustroute")
     parser.add_argument("--graphs", type=Path, default=ROOT / "data/out")
+    parser.add_argument("--serve", action="append", default=[], metavar="NAME=URL",
+                        help="answer routes for graph NAME from `rustroute serve` at URL")
     args = parser.parse_args()
+    backends = dict(b.split("=", 1) for b in args.serve)
     if not args.bin.is_file():
         raise SystemExit(f"missing {args.bin}: run `cargo build --release` first")
 
@@ -59,6 +68,9 @@ def main():
                 return self.reply(400, {"error": f"unknown graph {graph!r}"})
             if mode not in MODES or not COORD.match(src) or not COORD.match(dst):
                 return self.reply(400, {"error": "bad mode or coordinates"})
+            if graph in backends and not one("at") and self.forward(backends[graph], q, mode,
+                                                                     src, dst):
+                return
             cmd = [str(args.bin), "route", str(names[graph]), "--mode", mode,
                    "--from", src, "--to", dst, "--steps", "--lanes"]
             radius = one("radius_m")
@@ -74,6 +86,43 @@ def main():
                     return self.reply(400, {"error": "no live store or bad instant"})
                 cmd += flags
             self.run(cmd)
+
+        def forward(self, base, q, mode, src, dst):
+            """Answer from `rustroute serve`; False to fall back to the CLI."""
+            one = lambda k, d=None: q.get(k, [d])[0]
+            try:
+                with urllib.request.urlopen(f"{base}/health", timeout=2) as r:
+                    health = json.load(r)
+            except (OSError, ValueError):
+                return False
+            if (health.get("live") is not None) != (one("live") == "1"):
+                return False
+            point = lambda s: [float(v) for v in s.split(",")]
+            request = {"schema": 1, "mode": mode, "locations": [point(src), point(dst)],
+                       "steps": True, "lanes": True, "connected": one("connected") == "1"}
+            radius = one("radius_m")
+            if radius and radius.isdigit():
+                request["radius_m"] = float(radius)
+            post = urllib.request.Request(f"{base}/route", json.dumps(request).encode(),
+                                          {"Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(post, timeout=30) as r:
+                    body = r.read()
+            except urllib.error.HTTPError as e:
+                try:
+                    message = json.load(e)["error"]["message"]
+                except (ValueError, KeyError, TypeError):
+                    message = f"backend answered {e.code}"
+                self.reply(422, {"error": message})
+                return True
+            except OSError:
+                return False
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return True
 
         def live_flags(self, graph, at):
             store = args.graphs / f"{graph}.live"

@@ -39,12 +39,13 @@ depends = ["lint"]
 run = "cargo test --workspace"
 
 [tasks."smoke:monaco"]
-description = "Compare spilled and in-memory builds, route in all modes and cross-check exports with matrices"
+description = "Compare spilled and in-memory builds, route in all modes, cross-check exports with matrices and A* with Dijkstra"
 depends = ["data:monaco"]
 run = [
   "python3 bench/measure.py data/in/monaco.osm.pbf 7.4212,43.7379 7.4281,43.7412 --sort-mib 1 --compare",
   "target/release/rustroute build data/in/monaco.osm.pbf -o data/out/monaco.rr",
   "python3 bench/export_check.py data/out/monaco.rr",
+  "python3 bench/astar_check.py data/out/monaco.rr --box 7.409,43.725,7.439,43.751 --pairs 30",
 ]
 
 [tasks."bench:romania"]

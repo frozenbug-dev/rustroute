@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand};
 mod live;
 mod matrix;
 mod route;
+mod serve;
 mod trip;
 use live::LiveArgs;
 use matrix::{ExportArgs, MatrixArgs};
@@ -16,6 +17,7 @@ use rustroute_core::{Graph, SegmentId};
 use rustroute_osm::BuildOptions;
 use serde::Serialize;
 use serde_json::json;
+use serve::ServeArgs;
 use trip::TripArgs;
 
 #[global_allocator]
@@ -63,6 +65,8 @@ enum Command {
     Matrix(MatrixArgs),
     /// Write the graph as CSV tables for external solvers.
     Export(ExportArgs),
+    /// Answer route and matrix requests over HTTP from one shared graph.
+    Serve(ServeArgs),
     /// Plan a combined trip: drive or ride, park at the best transfer point, walk on.
     Trip(TripArgs),
     /// Publish, inspect and roll back live traffic, closure and weather revisions.
@@ -198,5 +202,6 @@ fn main() -> Result<()> {
         Command::Export(args) => matrix::export(&args),
         Command::Live(args) => live::run(&args),
         Command::Trip(args) => trip::run(&args),
+        Command::Serve(args) => serve::run(&args),
     }
 }

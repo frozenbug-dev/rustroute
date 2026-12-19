@@ -21,7 +21,7 @@ use access::Facts;
 use anyhow::{Context, Result, ensure};
 pub use condition::{Purpose, TripContext};
 pub use matrix::{Cell, CellStatus, Matrix, State, Transition};
-pub use policy::{Coverage, Explanation, Phase, Policy, Rejection, RouteError};
+pub use policy::{Cancel, Coverage, Explanation, Phase, Policy, Rejection, RouteError};
 pub use profile::{Profile, Push, Turn};
 pub use search::{Cost, Route, Traversal};
 use serde::{Deserialize, Serialize};
@@ -54,7 +54,7 @@ impl Coord {
     fn valid(self) -> bool {
         self.lat_e7.unsigned_abs() <= 900_000_000 && self.lon_e7.unsigned_abs() <= 1_800_000_000
     }
-    fn distance_mm(self, other: Self) -> u64 {
+    pub(crate) fn distance_mm(self, other: Self) -> u64 {
         let a = self.lat().to_radians();
         let b = other.lat().to_radians();
         let h = ((b - a) * 0.5).sin().powi(2)

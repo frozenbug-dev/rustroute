@@ -41,6 +41,8 @@ pub enum RouteError {
     NoPath,
     IncompleteCoverage,
     RebuildRequired,
+    /// The search passed its deadline or was cancelled.
+    Cancelled,
 }
 impl std::fmt::Display for RouteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -52,6 +54,7 @@ impl std::fmt::Display for RouteError {
                 "incomplete graph or unresolved condition under strict routing"
             }
             Self::RebuildRequired => "rebuild the graph from its PBF to use policies",
+            Self::Cancelled => "search cancelled or past its deadline",
         })
     }
 }
@@ -137,6 +140,29 @@ pub struct Policy<'g> {
     coverage: Coverage,
     live: Option<Arc<Live>>,
     push: Option<PushTable>,
+    top_speed: OnceLock<u8>,
+    /// Use A* towards the target for single routes. Matrices always run Dijkstra.
+    pub(super) accelerate: bool,
+    pub(super) cancel: Cancel,
+}
+
+/// Stops a search at a deadline or when a shared flag is raised, checked every few
+/// thousand settled states.
+#[derive(Debug, Clone, Default)]
+pub struct Cancel {
+    pub deadline: Option<std::time::Instant>,
+    pub flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl Cancel {
+    pub(super) fn raised(&self) -> bool {
+        self.deadline
+            .is_some_and(|d| std::time::Instant::now() >= d)
+            || self
+                .flag
+                .as_ref()
+                .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+    }
 }
 
 /// Where a bike may be pushed: walking pace per class and direction, 0 where not allowed.
@@ -271,6 +297,9 @@ impl Graph {
             coverage,
             live: None,
             push,
+            top_speed: OnceLock::new(),
+            accelerate: true,
+            cancel: Cancel::default(),
         })
     }
 
@@ -317,6 +346,20 @@ impl Policy<'_> {
         self
     }
 
+    /// Choose plain Dijkstra (`false`) or A* (`true`, the default) for single routes.
+    #[must_use]
+    pub fn with_acceleration(mut self, on: bool) -> Self {
+        self.accelerate = on;
+        self
+    }
+
+    /// Give up with [`RouteError::Cancelled`] at a deadline or when the flag is raised.
+    #[must_use]
+    pub fn with_cancel(mut self, cancel: Cancel) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
     pub fn live(&self) -> Option<&Live> {
         self.live.as_deref()
     }
@@ -350,6 +393,33 @@ impl Policy<'_> {
             };
         }
         self.movement(None, id.arc(false)).is_ok() || self.movement(None, id.arc(true)).is_ok()
+    }
+
+    /// Bounds for an admissible A* potential: millimetres per millisecond at the fastest
+    /// possible speed, and the smallest weight per millisecond.
+    pub(super) fn search_bounds(&self) -> (f64, f64) {
+        let top = *self.top_speed.get_or_init(|| {
+            let classes = self
+                .classes
+                .iter()
+                .map(|c| c.access.speed[0].max(c.access.speed[1]));
+            let unclassified = self
+                .graph
+                .segments()
+                .iter()
+                .filter(|s| s.class == 0)
+                .map(|s| s.speeds[0][self.mode as usize].max(s.speeds[1][self.mode as usize]));
+            let push = self.push.as_ref().map(|p| p.speed);
+            classes
+                .chain(unclassified)
+                .chain(push)
+                .max()
+                .unwrap_or(1)
+                .max(1)
+        });
+        let (speed, weight) = self.program.bounds();
+        // km/h to mm per ms.
+        (f64::from(top) * speed / 3.6, weight)
     }
 
     /// Walking pace for pushing a bike along `arc`, if the profile allows it there.

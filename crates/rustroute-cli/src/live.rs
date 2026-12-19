@@ -78,6 +78,11 @@ impl LiveFlags {
         Ok((policy.with_live(Arc::new(live)), Some(report)))
     }
 
+    /// Pin and compile a revision for sharing, if `--live` was given.
+    pub(super) fn pinned(&self, graph: &Graph, context: &TripContext) -> Result<Option<Arc<Live>>> {
+        Ok(self.compile(graph, context)?.map(Arc::new))
+    }
+
     fn compile(&self, graph: &Graph, context: &TripContext) -> Result<Option<Live>> {
         let Some(dir) = &self.live else {
             return Ok(None);

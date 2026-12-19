@@ -2,7 +2,7 @@
 
 A Rust library and CLI for routing on OpenStreetMap extracts. Build one graph and query it by car, bicycle or on foot. The returned GeoJSON line can be drawn over tiles made by [rustile](https://github.com/frozenbug-dev/rustile).
 
-**Prototype.** The router evaluates a fixed snapshot of user costs and a subset of OSM rules. Check the graph diagnostics before using a route. Unresolved restrictions can leave prohibited turns available. This version does not provide live conditions, lane guidance, turn instructions or transfers between modes.
+**Prototype.** The router evaluates a snapshot of user costs, live observations and a subset of OSM rules. Check the graph diagnostics before using a route. Unresolved restrictions can leave prohibited turns available. Predicted (time-dependent) travel times are not modeled yet.
 
 ## Try Monaco
 
@@ -79,13 +79,22 @@ target/release/rustroute route data/out/romania.rr --from 26.0975,44.435 --to 26
 
 Feeds of speeds, closures, turn delays and rain are merged into numbered revisions that are published atomically and can be rolled back. A route, matrix or export pins one revision and one instant. Live data never grants access, and observations that do not match the graph are quarantined. See [live costs](docs/live.md).
 
+### Serve over HTTP
+
+```sh
+target/release/rustroute serve data/out/romania.rr --live data/out/romania.live
+curl -s localhost:8091/route -d '{"schema":1,"mode":"car","locations":[[26.0963,44.4378],[26.1180,44.4268]]}'
+```
+
+One graph stays in memory and `POST /route` and `POST /matrix` take the same requests as the CLI, in 5–12 ms for a warm Bucharest route. A bounded queue answers 503 when full, every search has a deadline (504), live revisions are picked up in the background and SIGTERM drains in-flight requests. Routes use an exact A* (`--search dijkstra` on the CLI to compare). See [serving and acceleration](docs/serve.md).
+
 ### See it on a map
 
 ```sh
 mise run viewer          # builds the release binary, then serves http://127.0.0.1:8090/
 ```
 
-The [route viewer](viewer/index.html) lists the graphs in `data/out/`. Click to place A and B, drag the pins to reroute, and switch between car, bike and walk. It shows the snaps, distance, duration, graph diagnostics and the OSM ways on the route. You can also drop a JSON file written by `rustroute route -o` onto the map. The panel lists the turn-by-turn steps; click one to zoom to it and see its lanes. From z16 the route is drawn in its selected lane. The base map is OpenFreeMap. Pass `?style=<url>` to use another MapLibre style. The `rustile` base draws [rustile](../rustile)'s street detail with lanes underneath the route: run `docker compose up -d` to serve its `streets.mbtiles` through Martin on :3001, then open `?base=rustile`. `/out/<file>` serves JSON from `data/out/`, and `?overlay=<file>` draws it as GeoJSON. [`viewer/serve.py`](viewer/serve.py) runs the CLI once per request, so every route reopens the graph (about a second for Romania).
+The [route viewer](viewer/index.html) lists the graphs in `data/out/`. Click to place A and B, drag the pins to reroute, and switch between car, bike and walk. It shows the snaps, distance, duration, graph diagnostics and the OSM ways on the route. You can also drop a JSON file written by `rustroute route -o` onto the map. The panel lists the turn-by-turn steps; click one to zoom to it and see its lanes. From z16 the route is drawn in its selected lane. The base map is OpenFreeMap. Pass `?style=<url>` to use another MapLibre style. The `rustile` base draws [rustile](../rustile)'s street detail with lanes underneath the route: run `docker compose up -d` to serve its `streets.mbtiles` through Martin on :3001, then open `?base=rustile`. `/out/<file>` serves JSON from `data/out/`, and `?overlay=<file>` draws it as GeoJSON. [`viewer/serve.py`](viewer/serve.py) runs the CLI once per request, so every route reopens the graph (about a second for Romania). Pass `--serve romania=http://127.0.0.1:8091` to route that graph through a running `rustroute serve` instead.
 
 ### How points are matched
 
@@ -120,7 +129,7 @@ RR v2 stores a dictionary of shared road attributes, contextual nodes and turn c
 ### Routing coverage
 
 - Base speed estimates depend on road class, mode and numeric car speed limits, including directional limits and mph. A profile can add delays. There is no automatic traffic, elevation or signal model.
-- Access checks cover common mode, direction, one-way, roundabout, contraflow and barrier tags. Private access stays closed. Delivery access requires a delivery purpose. Destination-only streets can serve the start and end of a route. Dismounting and walking a bike are outside this model. Regional laws and vehicle dimensions are not modeled.
+- Access checks cover common mode, direction, one-way, roundabout, contraflow and barrier tags. Private access stays closed. Delivery access requires a delivery purpose. Destination-only streets can serve the start and end of a route. A bike profile can opt in to pushing the bike where only walking is allowed. Regional laws and vehicle dimensions are not modeled.
 - Routing follows mapped lines and shared OSM nodes. It retains partial edges, disconnected networks, repeated refs and original way geometry. It does not infer a junction from a geometric crossing or route across open areas.
 - Turn-aware Dijkstra tracks the arrival arc and active restriction prefixes. It handles supported `no_*` and `only_*` relations with a via node or ordered via ways, including mode exceptions. Generic vehicle restrictions do not apply to walking. The importer does not infer legal turns from lane markings.
 - `missing_refs` counts omitted node references. The importer never draws a line across a missing reference. `conditional_objects` counts encountered conditional tags by object on nodes, highway ways and restriction relations. The router supports wet and basic weekday and time conditions. It excludes unresolved access, direction and speed movements, and keeps unresolved supported turn bans or obligations active. See [conditional coverage](docs/policies.md#trip-context).
@@ -130,7 +139,7 @@ RR v2 stores a dictionary of shared road attributes, contextual nodes and turn c
 
 ```sh
 mise run check           # formatting, clippy, dependency checks and offline fixtures
-mise run smoke:monaco    # survey, compare two builds, reopen and route in all modes
+mise run smoke:monaco    # survey, compare two builds, route in all modes, check exports and A*
 mise run bench:romania   # measure a larger build and three Bucharest routes
 ```
 

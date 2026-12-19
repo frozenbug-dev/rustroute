@@ -1,6 +1,6 @@
 //! Stop matrices and the evaluated state graph shared by exports and embedded solvers.
 use crate::{
-    ArcId, Coord, Policy, Snap, VertexId,
+    ArcId, Cancel, Coord, Policy, Snap, VertexId,
     policy::Phase,
     search::{Cost, Lean},
     spatial::Position,
@@ -45,6 +45,18 @@ impl Policy<'_> {
         destinations: &[usize],
         radius_m: f64,
     ) -> Result<Matrix> {
+        self.matrix_until(stops, sources, destinations, radius_m, &self.cancel)
+    }
+
+    /// Like [`Policy::matrix`], with a per-call cancellation.
+    pub fn matrix_until(
+        &self,
+        stops: &[Coord],
+        sources: &[usize],
+        destinations: &[usize],
+        radius_m: f64,
+        cancel: &Cancel,
+    ) -> Result<Matrix> {
         let snaps: Vec<Option<Snap>> = stops.par_iter().map(|&c| self.snap(c, radius_m)).collect();
         let targets: Vec<(usize, Position)> = destinations
             .iter()
@@ -66,7 +78,8 @@ impl Policy<'_> {
                     let Some(snap) = snaps[s] else {
                         return Ok(row);
                     };
-                    let costs = self.costs(scratch, snap.position(self.graph), &positions)?;
+                    let costs =
+                        self.costs(scratch, snap.position(self.graph), &positions, cancel)?;
                     for (&(j, _), cost) in targets.iter().zip(costs) {
                         row[j] = Cell {
                             status: if cost.is_some() {

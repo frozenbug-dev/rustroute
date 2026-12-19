@@ -202,6 +202,19 @@ fn fixed(value: Option<f64>, max: f64) -> Result<u64> {
     Ok((v * SCALE as f64).round() as u64)
 }
 
+impl Program {
+    /// The largest speed factor and the smallest weight factor any combination of rules can
+    /// produce, for admissible search bounds.
+    pub(super) fn bounds(&self) -> (f64, f64) {
+        let (mut speed, mut weight) = (1., 1.);
+        for a in self.actions.iter().filter(|a| !a.forbid) {
+            speed *= (a.speed as f64 / SCALE as f64).max(1.);
+            weight *= (a.weight as f64 / SCALE as f64).min(1.);
+        }
+        (speed, weight)
+    }
+}
+
 fn multiply(a: u64, b: u64) -> u64 {
     ((u128::from(a) * u128::from(b) + u128::from(SCALE / 2)) / u128::from(SCALE)) as u64
 }

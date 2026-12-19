@@ -11,7 +11,7 @@ pub enum Purpose {
     Delivery,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TripContext {
     pub purpose: Purpose,
