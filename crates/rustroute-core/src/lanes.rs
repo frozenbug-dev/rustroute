@@ -9,6 +9,7 @@
 
 use serde::Serialize;
 
+use crate::access::{Facts, hierarchy};
 use crate::guidance::{modifier, signed, tiers};
 use crate::section::{CrossSection, Direction, Strip};
 use crate::{ArcId, Mode, Policy, Route};
@@ -148,6 +149,50 @@ struct Candidate {
     offset: f64,
     kind: Strip,
     turn: Option<String>,
+    /// Closed to this mode by per-lane access tags.
+    closed: bool,
+}
+
+/// Lanes `mode` may not use by per-lane access (`access:lanes=yes|yes|no` on a bus lane
+/// mapped without `bus:lanes`) are closed, unless that would close them all. They stay in
+/// the section so the lanes beside them keep their places.
+fn close_lanes(facts: &Facts, mode: Mode, dir: Direction, lanes: &mut [Candidate]) {
+    let oneway = matches!(
+        facts.get("oneway").map(String::as_str),
+        Some("yes" | "1" | "-1")
+    );
+    let key = match (oneway, dir) {
+        (true, _) => "",
+        (false, Direction::Forward) => ":forward",
+        (false, _) => ":backward",
+    };
+    let driving: Vec<usize> = (0..lanes.len())
+        .filter(|&k| matches!(lanes[k].kind, Strip::Driving(_)))
+        .collect();
+    let closed = |n: usize| {
+        hierarchy(mode).iter().find_map(|class| {
+            let values: Vec<&str> = facts
+                .get(&format!("{class}:lanes{key}"))?
+                .split('|')
+                .collect();
+            // A list that does not match the lanes says nothing about them.
+            if values.len() != driving.len() {
+                return None;
+            }
+            match values[n].trim() {
+                "" => None,
+                v => Some(matches!(v, "no" | "private")),
+            }
+        }) == Some(true)
+    };
+    let shut: Vec<bool> = (0..lanes.len())
+        .map(|k| driving.iter().position(|&d| d == k).is_some_and(closed))
+        .collect();
+    if shut.contains(&false) {
+        for (c, shut) in lanes.iter_mut().zip(shut) {
+            c.closed = shut;
+        }
+    }
 }
 
 struct Options {
@@ -159,7 +204,7 @@ struct Options {
     two_way: bool,
 }
 
-fn tagged(facts: &crate::access::Facts) -> bool {
+fn tagged(facts: &Facts) -> bool {
     facts
         .keys()
         .any(|k| k == "lanes" || k.starts_with("lanes:") || k.starts_with("turn:lanes"))
@@ -209,6 +254,7 @@ impl Policy<'_> {
                         },
                         kind: s.parts[i].strip,
                         turn: s.parts[i].turn.clone(),
+                        closed: false,
                     })
                     .collect()
             };
@@ -232,6 +278,7 @@ impl Policy<'_> {
                     walk
                 }
             };
+            close_lanes(facts, self.mode, dir, &mut lanes);
         }
         Options {
             section,
@@ -336,7 +383,7 @@ impl Policy<'_> {
             let (Some(a), Some(b)) = (facts(i), facts(i + 1)) else {
                 return false;
             };
-            let tag = |f: &crate::access::Facts, k: &str| f.get(k).cloned();
+            let tag = |f: &Facts, k: &str| f.get(k).cloned();
             tag(a, "highway") == tag(b, "highway")
                 && (tag(a, "name") == tag(b, "name")
                     || (tag(a, "ref").is_some() && tag(a, "ref") == tag(b, "ref")))
@@ -624,10 +671,15 @@ impl Policy<'_> {
                 0.
             }
         };
+        let closed = |i: usize, j: usize| options[i].lanes.get(j).is_some_and(|c| c.closed);
         // Viterbi over traversals.
         let mut best: Vec<Vec<f64>> = vec![
             (0..width(0))
-                .map(|j| prefer(0, j) + ring_cost(ring_lane[0], j))
+                .map(|j| {
+                    prefer(0, j)
+                        + ring_cost(ring_lane[0], j)
+                        + if closed(0, j) { WRONG_ARROW } else { 0. }
+                })
                 .collect(),
         ];
         let mut back: Vec<Vec<usize>> = vec![vec![0; width(0)]];
@@ -641,6 +693,9 @@ impl Policy<'_> {
                     let natural = entry(i, j, k);
                     let c = leave
                         + squeeze(i, j) as f64 * SQUEEZE
+                        // A lane that carries on as a closed one ends for this mode there.
+                        + if closed(i + 1, natural) { SQUEEZE } else { 0. }
+                        + if closed(i + 1, k) { WRONG_ARROW } else { 0. }
                         + changes_cost(i + 1, natural, k)
                         + prefer(i + 1, k)
                         + ring_cost(ring_lane[i + 1], k);

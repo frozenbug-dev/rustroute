@@ -34,7 +34,7 @@ pub fn modes(key: &str) -> u8 {
     }
 }
 
-fn hierarchy(mode: Mode) -> &'static [&'static str] {
+pub(crate) fn hierarchy(mode: Mode) -> &'static [&'static str] {
     match mode {
         Mode::Car => &["motorcar", "motor_vehicle", "vehicle", "access"],
         Mode::Bike => &["bicycle", "vehicle", "access"],
