@@ -86,14 +86,16 @@ fn preference_delay_and_ban_have_different_effects() {
     let base = fixture.query(&normal);
     assert_eq!(ways(&base), [10, 11, 14]);
     assert!(base["trace"][0].get("explanation").is_none());
-    assert_eq!(base["duration_ms"], base["weight"]);
+    // A bike in mixed traffic weighs more than its duration.
     let time = base["duration_ms"].as_u64().unwrap();
+    let weight = base["weight"].as_u64().unwrap();
+    assert!(weight > time);
     let prefer = run(
         json!({"id":"rough","when":{"field":"surface","in":["gravel","sand"]},"weight_factor":1.4}),
     );
     assert_eq!(ways(&prefer), ways(&base));
     assert_eq!(prefer["duration_ms"], time);
-    assert!(prefer["weight"].as_u64().unwrap() > time);
+    assert!(prefer["weight"].as_u64().unwrap() > weight);
     assert_eq!(prefer["trace"][0]["explanation"]["rules"], json!(["rough"]));
     assert_eq!(
         prefer["trace"][0]["explanation"]["facts"]["surface"],
@@ -102,10 +104,10 @@ fn preference_delay_and_ban_have_different_effects() {
     assert_ne!(prefer["profile_sha256"], base["profile_sha256"]);
     let delay = run(json!({"when":{"field":"way","eq":10},"delay_ms":1200}));
     assert_eq!(delay["duration_ms"], time + 1200);
-    assert_eq!(delay["weight"], time + 1200);
+    assert_eq!(delay["weight"], weight + 1200);
     let penalty = run(json!({"when":{"field":"facility","eq":"lane"},"penalty_ms":1200}));
     assert_eq!(penalty["duration_ms"], time);
-    assert_eq!(penalty["weight"], time + 1200);
+    assert_eq!(penalty["weight"], weight + 1200);
     let detour = run(json!({"when":{"field":"surface","eq":"gravel"},"weight_factor":10}));
     assert_eq!(ways(&detour), [12, 13, 14]);
     let ban = run(json!({"when":{"field":"way","eq":10},"forbid":true}));

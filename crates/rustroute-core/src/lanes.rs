@@ -464,12 +464,33 @@ impl Policy<'_> {
             .geometry
             .first()
             .map_or(0., |p| p[1].to_radians().cos());
+        // A short piece tagged unlike the road on both sides of it (a few metres mapped with
+        // extra lanes where an approach merges) is drawn in line with its neighbours rather
+        // than as a bulge.
+        let mut draw: Vec<Option<f64>> = vec![None; n];
+        for i in 1..n.saturating_sub(1) {
+            let t = &route.trace[i];
+            let (before, here, after) = (
+                traversals[i - 1].offset_m,
+                traversals[i].offset_m,
+                traversals[i + 1].offset_m,
+            );
+            if t.start_mm.abs_diff(t.end_mm) < SPIKE_MM
+                && (before - after).abs() <= SPIKE_SAME_M
+                && (here - before).abs() > SPIKE_JUMP_M
+                && !options[i].lanes.is_empty()
+            {
+                draw[i] = Some(f64::midpoint(before, after));
+            }
+        }
         let mut parts = Vec::with_capacity(n);
         for i in 0..n {
             let start = if i == 0 { 0 } else { route.ends[i - 1] };
             let points = &route.geometry[start..=route.ends[i].min(route.geometry.len() - 1)];
-            let to = traversals[i].offset_m;
-            let from = if i > 0 && !options[i].lanes.is_empty() {
+            let to = draw[i].unwrap_or(traversals[i].offset_m);
+            let from = if draw[i].is_some() {
+                to
+            } else if i > 0 && !options[i].lanes.is_empty() {
                 options[i]
                     .lanes
                     .get(entry(i - 1, chosen[i - 1]))
@@ -496,6 +517,11 @@ impl Policy<'_> {
         }
     }
 }
+
+/// Pieces shorter than this whose strip jumps out and back are drawn in line.
+const SPIKE_MM: u32 = 12_000;
+const SPIKE_SAME_M: f64 = 0.5;
+const SPIKE_JUMP_M: f64 = 1.;
 
 const M_PER_DEG_LAT: f64 = 110_540.;
 const M_PER_DEG_LON: f64 = 111_320.;

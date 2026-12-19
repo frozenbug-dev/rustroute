@@ -320,6 +320,14 @@ impl<'a> Tags<'a> {
             "steps" => [0, 0, 3],
             _ => return None,
         };
+        // A bike may cross the road at a pedestrian crossing, at walking pace unless the
+        // crossing is signed for bicycles.
+        if highway == "footway"
+            && self.get("footway") == Some("crossing")
+            && self.get("bicycle").is_none()
+        {
+            defaults[1] = 6;
+        }
         if self.get("motorroad") == Some("yes") {
             defaults[1..].fill(0);
         }
@@ -482,6 +490,17 @@ mod tests {
         );
     }
 
+    #[test]
+    fn bikes_cross_at_pedestrian_crossings() {
+        let crossing = [("highway", "footway"), ("footway", "crossing")];
+        assert_eq!(Tags(&crossing).speeds(), Some([[0, 6, 5], [0, 6, 5]]));
+        let signed = [crossing[0], crossing[1], ("bicycle", "yes")];
+        assert_eq!(Tags(&signed).speeds(), Some([[0, 10, 5], [0, 10, 5]]));
+        let banned = [crossing[0], crossing[1], ("bicycle", "no")];
+        assert_eq!(Tags(&banned).speeds(), Some([[0, 0, 5], [0, 0, 5]]));
+        let sidewalk = [("highway", "footway"), ("footway", "sidewalk")];
+        assert_eq!(Tags(&sidewalk).speeds(), Some([[0, 0, 5], [0, 0, 5]]));
+    }
     #[test]
     fn barrier_exceptions() {
         let tags = Tags(&[("barrier", "gate"), ("access", "private"), ("foot", "yes")]);

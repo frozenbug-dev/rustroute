@@ -1,8 +1,10 @@
 # Routing policies
 
-A trip fixes the graph, mode, profile and context for the entire search. The default objective is elapsed time. The router minimizes weight, breaking ties by duration and then distance. Changing a profile or the weather input requires a new query. RR v2 keeps the same graph for all of them.
+A trip fixes the graph, mode, profile and context for the entire search. The default objective is elapsed time. A bike also prefers its own infrastructure: each second weighs 1.0 on cycleways, tracks and ways designated for bicycles, 1.1 in a cycle lane or on paths, footways, living streets and tracks, 1.2 on residential, unclassified and service roads, and 1.4 in other mixed traffic, so a cycleway wins over a road up to about 40 % shorter. Profile weight factors multiply on top. Pedestrian crossings (`footway=crossing`) are open to bikes at walking pace (6 km/h) unless tagged `bicycle=no`; one tagged `bicycle=yes` or `designated` is ridden at the normal speed. The router minimizes weight, breaking ties by duration and then distance. Changing a profile or the weather input requires a new query. RR v2 keeps the same graph for all of them.
 
-Start with the [Monaco bicycle example](../examples/monaco-bike.json) and the [build instructions](../README.md#try-monaco). On the pinned Monaco extract the default bike trip takes 224,990 ms. The example reduces travel on secondary streets and adds five left-turn waits. It takes 262,692 ms and has a weight of 297,939. These are illustrative estimates.
+Start with the [Monaco bicycle example](../examples/monaco-bike.json) and the [build instructions](../README.md#try-monaco). On the pinned Monaco extract the default bike trip takes 229,289 ms with a weight of 309,785. The example reduces travel on secondary streets and adds five left-turn waits. It takes 266,991 ms and has a weight of 393,636. These are illustrative estimates.
+
+![A bike crossing Calea 13 Septembrie on the zebra crossings between two cycle paths](screenshots/bike-crossing.png)
 
 ## Supplying a policy
 

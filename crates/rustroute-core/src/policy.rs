@@ -124,6 +124,28 @@ pub struct Explanation {
 struct Class {
     access: Access,
     mask: u64,
+    /// Base weight factor of the mode, in `profile::SCALE` units.
+    bias: u64,
+}
+
+/// The mode's base weight factor in `profile::SCALE` units. A bike prefers its own
+/// infrastructure: riding in mixed traffic weighs more per second, so a cycleway wins over
+/// a somewhat shorter road. Never below 1, so A* stays admissible.
+fn bias(mode: Mode, facts: &Facts) -> u64 {
+    let factor = if mode != Mode::Bike || facts.get("bicycle").is_some_and(|v| v == "designated") {
+        1.
+    } else {
+        match profile::facility(facts) {
+            "cycleway" | "track" => 1.,
+            "lane" => 1.1,
+            _ => match facts.get("highway").map_or("", String::as_str) {
+                "path" | "footway" | "pedestrian" | "living_street" | "track" => 1.1,
+                "residential" | "unclassified" | "service" | "road" => 1.2,
+                _ => 1.4,
+            },
+        }
+    };
+    (factor * profile::SCALE as f64).round() as u64
 }
 
 #[derive(Debug)]
@@ -221,6 +243,7 @@ impl Graph {
             classes.push(Class {
                 access,
                 mask: program.class(facts),
+                bias: bias(mode, facts),
             });
         }
         if coverage.unresolved_classes > 0 {
@@ -488,8 +511,13 @@ impl Policy<'_> {
     fn movement(&self, incoming: Option<ArcId>, arc: ArcId) -> Result<Movement, Denied> {
         let s = self.graph.segment(arc);
         let dir = usize::from(arc.reverse());
-        let (base, destination, mask) = if s.class == 0 {
-            (s.speeds[dir][self.mode as usize], false, self.unknown_mask)
+        let (base, destination, mask, bias) = if s.class == 0 {
+            (
+                s.speeds[dir][self.mode as usize],
+                false,
+                self.unknown_mask,
+                profile::SCALE,
+            )
         } else {
             let class = &self.classes[s.class as usize - 1];
             if class.access.unresolved[dir] {
@@ -499,6 +527,7 @@ impl Policy<'_> {
                 class.access.speed[dir],
                 class.access.destination[dir],
                 class.mask,
+                class.bias,
             )
         };
         if self.live.as_ref().is_some_and(|l| l.closed(arc, self.mode)) {
@@ -529,6 +558,7 @@ impl Policy<'_> {
             .program
             .apply(mask, base)
             .ok_or(Denied::Profile(mask))?;
+        metric.weight = profile::multiply(metric.weight, bias);
         if let Some(live) = &self.live {
             metric.speed = live.speed(self.graph, arc, self.mode, metric.speed).max(1);
             if let Some(prev) = incoming

@@ -87,7 +87,7 @@ enum Field {
     Zone,
 }
 
-fn facility(facts: &Facts) -> &'static str {
+pub(crate) fn facility(facts: &Facts) -> &'static str {
     if facts.get("highway").is_some_and(|s| s == "cycleway") {
         return "cycleway";
     }
@@ -215,7 +215,7 @@ impl Program {
     }
 }
 
-fn multiply(a: u64, b: u64) -> u64 {
+pub(super) fn multiply(a: u64, b: u64) -> u64 {
     ((u128::from(a) * u128::from(b) + u128::from(SCALE / 2)) / u128::from(SCALE)) as u64
 }
 

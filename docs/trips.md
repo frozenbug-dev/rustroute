@@ -25,7 +25,7 @@ Get back on your bike along Ride Street
 You have arrived
 ```
 
-Without `push`, the built-in bike profile never leaves the cycling network.
+Without `push`, the built-in bike profile never leaves the cycling network, except to cross the road at pedestrian crossings ([policies](policies.md)).
 
 ## Park and walk
 
