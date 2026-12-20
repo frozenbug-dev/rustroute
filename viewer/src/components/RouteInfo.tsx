@@ -58,27 +58,38 @@ export function RouteInfo({ route, step, onStep }: { route: Route; step: number 
       </section>
 
       {steps.length > 0 && (
-        <ListBox
-          aria-label="Steps" className="steps" selectionMode="single"
-          selectedKeys={step === null ? [] : [step]}
-          onSelectionChange={(keys) => { const [k] = [...keys]; if (k !== undefined) onStep(Number(k)) }}
-        >
-          {steps.map((s, i) => {
-            const at = s.intersections.find((x) => x.lanes && x.geometry_index === s.geometry_range[0]) ?? (s.maneuver.type === 'depart' ? null : s.intersections[0])
-            const via = vias.get(i)
-            const text = via ? `Via point ${via} reached` : s.instruction
-            return (
-              <ListBoxItem key={i} id={i} className={`step${via ? ' via' : ''}`} textValue={text}>
-                <span className="glyph"><Icon d={via ? PATHS.via : maneuverPath(s.maneuver)} size={16} width={2.2} /></span>
-                <span className="body">
-                  <span>{text}</span>
-                  <Lanes at={at} />
-                </span>
-                <span className="dist">{s.distance_mm ? meters(s.distance_mm) : ''}</span>
-              </ListBoxItem>
-            )
-          })}
-        </ListBox>
+        <Disclosure className="engine guidance" defaultExpanded>
+          <Heading>
+            <Button slot="trigger" className="engine-trigger">
+              <Icon d="M9 6l6 6-6 6" size={14} width={2.5} />
+              Directions
+              <span className="count muted">{steps.length} steps{vias.size ? ` · ${vias.size} via point${vias.size === 1 ? '' : 's'}` : ''}</span>
+            </Button>
+          </Heading>
+          <DisclosurePanel>
+            <ListBox
+              aria-label="Steps" className="steps" selectionMode="single"
+              selectedKeys={step === null ? [] : [step]}
+              onSelectionChange={(keys) => { const [k] = [...keys]; if (k !== undefined) onStep(Number(k)) }}
+            >
+              {steps.map((s, i) => {
+                const at = s.intersections.find((x) => x.lanes && x.geometry_index === s.geometry_range[0]) ?? (s.maneuver.type === 'depart' ? null : s.intersections[0])
+                const via = vias.get(i)
+                const text = via ? `Via point ${via} reached` : s.instruction
+                return (
+                  <ListBoxItem key={i} id={i} className={`step${via ? ' via' : ''}`} textValue={text}>
+                    <span className="glyph"><Icon d={via ? PATHS.via : maneuverPath(s.maneuver)} size={16} width={2.2} /></span>
+                    <span className="body">
+                      <span>{text}</span>
+                      <Lanes at={at} />
+                    </span>
+                    <span className="dist">{s.distance_mm ? meters(s.distance_mm) : ''}</span>
+                  </ListBoxItem>
+                )
+              })}
+            </ListBox>
+          </DisclosurePanel>
+        </Disclosure>
       )}
 
       <Disclosure className="engine">
