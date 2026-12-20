@@ -1,0 +1,106 @@
+# Builds the route viewer image (linux/amd64 and linux/arm64), checks that it answers from a
+# rustroute server configured at runtime, and pushes it to quay.io/frozenbug/rustroute-viewer.
+#
+# Tags: `latest` and `sha-<commit>` from main; `1.2.3`, `1.2` and `1` from a `v1.2.3` tag.
+# Pull requests build and test the image but do not push it.
+name: Viewer Docker image
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths:
+      - "viewer/**"
+      - ".github/workflows/docker-viewer.yml"
+  pull_request:
+    paths:
+      - "viewer/**"
+      - ".github/workflows/docker-viewer.yml"
+
+concurrency:
+  group: docker-viewer-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: quay.io/frozenbug/rustroute-viewer
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Image tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,format=short,enable=${{ github.event_name != 'pull_request' }}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+
+      - name: Build (amd64, for testing)
+        uses: docker/build-push-action@v6
+        with:
+          context: viewer
+          platforms: linux/amd64
+          load: true
+          tags: rustroute-viewer:test
+          cache-from: type=gha,scope=viewer
+          cache-to: type=gha,mode=max,scope=viewer
+
+      # The viewer finds the server only through its runtime environment.
+      - name: Test the image
+        run: |
+          docker image inspect rustroute-viewer:test --format 'size: {{.Size}} bytes'
+          mkdir -p smoke && sudo chmod 777 smoke
+          curl -fsSL -o smoke/monaco.osm.pbf https://download.geofabrik.de/europe/monaco-latest.osm.pbf
+          docker run --rm -v "$PWD/smoke:/data" quay.io/frozenbug/rustroute:latest \
+            build monaco.osm.pbf -o monaco.rr
+          docker network create smoke
+          docker run -d --name rustroute --network smoke -v "$PWD/smoke:/data" \
+            quay.io/frozenbug/rustroute:latest serve monaco.rr --listen 0.0.0.0:8091
+          docker run -d --name viewer --network smoke -p 127.0.0.1:8090:8090 \
+            -e RUSTROUTE_SERVE=http://rustroute:8091 -e RUSTROUTE_PUBLIC_API=http://localhost:8091 \
+            rustroute-viewer:test
+          for i in $(seq 1 30); do curl -fsS -o /dev/null localhost:8090/ && break; sleep 1; done
+          curl -fsS localhost:8090/ | grep -q '<script'
+          # /docs is rendered on the server from the OpenAPI document of rustroute:8091, listing
+          # the server's public address.
+          curl -fsS localhost:8090/docs | tee docs.html | grep -q 'OpenAPI from'
+          grep -q 'rustroute:8091' docs.html
+          grep -q 'localhost:8091' docs.html
+          test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8090/out/missing.json)" = 404
+          docker logs viewer
+          docker rm -f viewer rustroute
+
+      - name: Log in to Quay
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: quay.io
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Build and push (amd64, arm64)
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: viewer
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          cache-from: type=gha,scope=viewer
+          cache-to: type=gha,mode=max,scope=viewer

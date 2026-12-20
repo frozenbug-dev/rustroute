@@ -16,7 +16,7 @@ import type { Search } from '../lib/search'
 import { fmtPoint, legacyHash, parseView, point, validateSearch } from '../lib/search'
 import { BASES, loadStyle } from '../lib/style'
 import type { LngLat, Mode, Route as RouteJson, RouteParams } from '../lib/types'
-import { getGraphs, getLive, getOutput, getRoute, parseLive, parseRoute, saveReport } from '../server/api.functions'
+import { getConfig, getGraphs, getLive, getOutput, getRoute, parseLive, parseRoute, saveReport } from '../server/api.functions'
 
 export const Route = createFileRoute('/')({
   validateSearch,
@@ -57,8 +57,10 @@ function Viewer() {
   const a = point(search.a)
   const b = point(search.b)
   const reviewing = search.review === true
-  const martin = search.martin ?? `${location.protocol}//${location.hostname}:3001`
-  const base = search.style ? 'custom' : (search.base && BASES[search.base] ? search.base : 'rustile')
+  const config = useQuery({ queryKey: ['config'], queryFn: () => getConfig(), staleTime: Infinity })
+  const martin = search.martin ?? config.data?.tiles ?? `${location.protocol}//${location.hostname}:3001`
+  const fallback = config.data?.base && BASES[config.data.base] ? config.data.base : 'rustile'
+  const base = search.style ? 'custom' : (search.base && BASES[search.base] ? search.base : fallback)
 
   const graphs = useQuery({ queryKey: ['graphs'], queryFn: () => getGraphs(), staleTime: 60_000 })
   const graph = search.graph && graphs.data?.graphs.includes(search.graph) ? search.graph : (graphs.data?.graphs.find((g) => g === 'romania') ?? graphs.data?.graphs[0])
@@ -67,6 +69,7 @@ function Viewer() {
   const style = useQuery({
     queryKey: ['style', base, search.style, martin],
     queryFn: () => (search.style ? Promise.resolve({ style: search.style, warning: undefined }) : loadStyle(base, martin)),
+    enabled: config.isFetched,
     staleTime: Infinity,
   })
 
@@ -120,9 +123,11 @@ function Viewer() {
     const bb = bounds(coords)
     if (bb) mapRef.current?.fitBounds(bb, { padding: PAD, maxZoom, duration: 500 })
   }, [])
+  // The map is created once its style has loaded, which can be after the route arrives.
+  const [mapLoaded, setMapLoaded] = useState(false)
   useEffect(() => {
-    if (route && !fitted.current) { fit(route.geometry.coordinates); fitted.current = true }
-  }, [route, fit])
+    if (route && mapLoaded && !fitted.current) { fit(route.geometry.coordinates); fitted.current = true }
+  }, [route, fit, mapLoaded])
   useEffect(() => {
     if (overlay.data) fit(overlay.data.features.flatMap((f: GeoJSON.Feature) => {
       const g = f.geometry
@@ -252,7 +257,7 @@ function Viewer() {
           onPoint={(at) => dispatch({ type: 'point', at })}
           onUnpoint={(n, k) => dispatch({ type: 'unpoint', n, k })}
           onManeuver={focusStep}
-          onLoad={() => { window.viewerMap = mapRef.current?.getMap() }}
+          onLoad={() => { window.viewerMap = mapRef.current?.getMap(); setMapLoaded(true) }}
         />
       </DropZone>
 

@@ -1,9 +1,10 @@
-# rustroute with Docker Compose: build a routing graph once, then serve it over HTTP.
+# rustroute with Docker Compose: build a routing graph once, then serve it over HTTP, with the
+# route viewer in front of it.
 #
 #   mkdir -p data/in && curl -fL -o data/in/monaco.osm.pbf \
 #     https://download.geofabrik.de/europe/monaco-latest.osm.pbf
 #   docker compose run --rm graph          # build data/out/monaco.rr (rebuild after a new extract)
-#   docker compose up -d rustroute         # serve it on http://localhost:8091
+#   docker compose up -d                   # serve it on http://localhost:8091, viewer on :8090
 #
 # Set REGION to the extract's name (data/in/<REGION>.osm.pbf), e.g. REGION=romania. Set
 # RUSTROUTE_API_KEY (in the environment or a .env file next to this one) to allow publishing
@@ -32,3 +33,24 @@ services:
       - 0.0.0.0:8091
       - --live
       - out/${REGION:-monaco}.live
+
+  # The viewer asks the server over the Compose network; the browser reaches the server (for the
+  # API docs' requests) and the tiles at the published addresses. Without street tiles, use the
+  # positron base map. Review reports go to the `reports` volume:
+  #   docker compose cp viewer:/data/reports ./reports
+  viewer:
+    image: quay.io/frozenbug/rustroute-viewer:latest
+    restart: unless-stopped
+    depends_on: [rustroute]
+    ports:
+      - "127.0.0.1:8090:8090"
+    volumes:
+      - reports:/data
+    environment:
+      RUSTROUTE_SERVE: http://rustroute:8091
+      RUSTROUTE_PUBLIC_API: http://localhost:8091
+      RUSTROUTE_BASE: ${RUSTROUTE_BASE:-positron}
+      RUSTROUTE_TILES: ${RUSTROUTE_TILES:-}
+
+volumes:
+  reports:

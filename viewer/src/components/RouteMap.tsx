@@ -1,6 +1,8 @@
 import { Layer, Map, Marker, NavigationControl, ScaleControl, Source } from '@vis.gl/react-maplibre'
 import type { MapLayerMouseEvent, MapRef } from '@vis.gl/react-maplibre'
 import type { ExpressionSpecification, StyleSpecification } from 'maplibre-gl'
+import { setWorkerUrl } from 'maplibre-gl'
+import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url'
 import type { Ref } from 'react'
 import { useMemo, useState } from 'react'
 
@@ -9,6 +11,10 @@ import { arcLabel } from '../lib/geometry'
 import type { Review } from '../lib/review'
 import { colorOf, issueOf } from '../lib/review'
 import type { LiveLayer, LngLat, Route } from '../lib/types'
+
+// MapLibre finds its worker next to its own module, which the production bundle does not copy;
+// point it at the worker file as an asset instead.
+setWorkerUrl(workerUrl)
 
 export const MODE_COLOR = { car: '#d6336c', bike: '#2f9e44', walk: '#1c7ed6' } as const
 const LANE_ZOOM = 16

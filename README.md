@@ -39,16 +39,17 @@ Coordinates are always `[longitude, latitude]`. The image runs from `/data`, so 
 
 ## Docker Compose
 
-[examples/docker/compose.yaml](examples/docker/compose.yaml) builds the graph and keeps the server running. Copy it into a folder that has `data/in/<region>.osm.pbf`:
+[examples/docker/compose.yaml](examples/docker/compose.yaml) builds the graph and keeps the server and the [route viewer](#see-routes-on-a-map) running. Copy it into a folder that has `data/in/<region>.osm.pbf`:
 
 ```sh
 docker compose run --rm graph        # build data/out/monaco.rr
-docker compose up -d rustroute       # serve it on http://localhost:8091
+docker compose up -d                 # the API on http://localhost:8091, the viewer on http://localhost:8090
 ```
 
 - `REGION=romania` picks `data/in/romania.osm.pbf` instead of Monaco, for both services.
 - `RUSTROUTE_API_KEY` (in the environment or a `.env` file next to the compose file) enables publishing live traffic over HTTP. Use a long random value, e.g. `openssl rand -hex 24`.
 - After downloading a newer extract, run `docker compose run --rm graph` again, then `docker compose restart rustroute`.
+- The viewer uses the positron base map; set `RUSTROUTE_TILES` to a [Martin](https://martin.maplibre.org/) serving rustile street tiles and `RUSTROUTE_BASE=rustile` to draw lanes. Its settings are listed [below](#see-routes-on-a-map).
 - The server only listens on `127.0.0.1`. Put a reverse proxy with TLS in front of it before exposing it, especially with an API key set.
 
 ## Using the HTTP API
@@ -202,7 +203,25 @@ Feeds are merged into numbered revisions, published atomically and can be rolled
 
 ## See routes on a map
 
-The [route viewer](viewer/) is a web app for looking at routes. It asks a running `rustroute serve` for everything, so start a server first. It needs a source checkout, [mise](https://mise.jdx.dev/) and Docker:
+The [route viewer](viewer/) is a web app for looking at routes. It asks a running `rustroute serve` for everything, so start a server first. The quickest way is the Docker image, `quay.io/frozenbug/rustroute-viewer` (the [Compose example](#docker-compose) runs it next to the server):
+
+```sh
+# Linux, with a server on http://127.0.0.1:8091; open http://127.0.0.1:8090/
+docker run --rm --network host -e RUSTROUTE_BASE=positron quay.io/frozenbug/rustroute-viewer
+```
+
+It is configured when it starts, so one image works with any server and tile host:
+
+| Variable | What it sets | Default |
+|---|---|---|
+| `RUSTROUTE_SERVE` | The servers the viewer asks, comma separated, one graph each (`URL`, or `NAME=URL` to rename a graph) | `http://127.0.0.1:8091` |
+| `RUSTROUTE_PUBLIC_API` | The same servers as the browser reaches them, in the same order, for requests from the API docs page | `RUSTROUTE_SERVE` |
+| `RUSTROUTE_TILES` | Martin serving rustile street tiles, as the browser reaches it | this host on port 3001 |
+| `RUSTROUTE_BASE` | The default base map: `rustile`, `positron` or `liberty` | `rustile` |
+| `RUSTROUTE_OUT` | Where review reports are written and overlays read; mount a volume there | `/data` in the image, `data/out` from a checkout |
+| `PORT` | The port it listens on | `8090` |
+
+From a source checkout with [mise](https://mise.jdx.dev/) and Docker, run it with street tiles:
 
 ```sh
 mise run serve:romania   # the server on :8091 (or any rustroute serve, see below)
@@ -211,7 +230,7 @@ mise run tiles           # serve them on :3001
 mise run viewer          # http://127.0.0.1:8090/
 ```
 
-Click to place A and B, drag the pins to reroute and switch between car, bike and walk. The panel shows distance, time, the steps and the OSM ways on the route; from zoom 16 the route is drawn in its lane over rustile's street detail. **Review route** lets you flag wrong parts of a route and export a report. `/docs` shows the API reference. The viewer talks to `http://127.0.0.1:8091` by default; set `RUSTROUTE_SERVE` to a comma-separated list of server URLs (for example the Docker Compose one) to use others, one graph per server.
+Click to place A and B, drag the pins to reroute and switch between car, bike and walk. The panel shows distance, time, the steps and the OSM ways on the route; from zoom 16 the route is drawn in its lane over rustile's street detail. **Review route** lets you flag wrong parts of a route and export a report. `/docs` shows the API reference.
 
 ## Reference
 

@@ -6,6 +6,8 @@ import * as rr from './rustroute.server'
 
 export const getGraphs = createServerFn().handler(() => rr.listGraphs())
 
+export const getConfig = createServerFn().handler(() => rr.config())
+
 export const getRoute = createServerFn()
   .validator((p: RouteParams) => p)
   .handler(async ({ data }) => JSON.stringify(await rr.route(data)))

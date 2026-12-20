@@ -204,17 +204,19 @@ Most changes happen here. The modules, grouped by what they are for:
 - **`viewer/`** is a TanStack Start app (TanStack Query, React Aria Components, MapLibre 6 through `@vis.gl/react-maplibre`).
   - `src/routes/index.tsx` is the page; it keeps its state in the URL, so a link reproduces a view.
   - `src/server/rustroute.server.ts` sends every request to a running `rustroute serve` over HTTP (`RUSTROUTE_SERVE=URL,...`, default `http://127.0.0.1:8091`; each server's `/health` names its graph) and writes review reports. It never runs the binary.
+  - All settings are environment variables read when the server starts (`RUSTROUTE_SERVE`, `RUSTROUTE_PUBLIC_API`, `RUSTROUTE_TILES`, `RUSTROUTE_BASE`, `RUSTROUTE_OUT`, `PORT`; listed at the top of `rustroute.server.ts` and in the README). The page gets the ones it needs from the `getConfig` server function. Never use `import.meta.env` or anything else that fixes a setting at build time: one image must work everywhere.
   - `/out/<file>` serves JSON results from `data/out/`.
   - `src/routes/docs.tsx` renders the server's OpenAPI document with Scalar at `/docs`.
   - `shoot.mjs` takes Playwright screenshots (into `docs/screenshots/` by default).
   - `mise run viewer` serves it on `:8090` (start a server first); `mise run viewer:check` typechecks and builds it (not part of `mise run check`).
+  - `Dockerfile` builds `quay.io/frozenbug/rustroute-viewer`: `npm start` (srvx) serving `dist/`. The production server bundles its dependencies (`ssr.noExternal` in `vite.config.ts`), so the image carries no `node_modules`. `.github/workflows/docker-viewer.yml` builds, tests and pushes it.
 - **`compose.yaml`**: the `rustile` service (the published rustile image, `RUSTILE_IMAGE` to override) builds `data/out/streets.mbtiles`, and `martin` serves it on `:3001` as the viewer's base map.
 - **`tiles/`**: the Martin config and rustile's street style (`streets.json`) and sprites (`arrows/`, `patterns/`), copied from rustile's `viewer/`. Copy them again when rustile's style changes.
 - **`docs/`**: `policies.md` (profiles and rules), `directions.md` (steps), `lanes.md` (lane choice), `live.md`, `prediction.md`, `trips.md`, `serve.md`, `optimizer.md`, `scale.md` (measured memory and time, and the limits for bigger extracts).
 - **`schemas/`**: the schema 1 contracts for route, matrix and trip requests, errors, live feeds and typical speeds.
 - **`bench/`**: `measure.py` times builds and routes and asserts basic sanity, `astar_check.py` checks that A\* and Dijkstra agree, `export_check.py` checks exports against matrices.
 - **`examples/`**: request files, `live/bucharest.json` (a sample feed), `predict/bucharest-typical.json` (typical speeds), `trip/old-town.json` (park and walk), `export/shortest.py` (an independent Dijkstra over an export) and `ortools/vrp.py` (`mise run example:ortools`).
-- **`.github/workflows/`**: `ci.yml` runs `mise run check` and then `mise run smoke:monaco`; `docker.yml` builds the image.
+- **`.github/workflows/`**: `ci.yml` runs `mise run check` and then `mise run smoke:monaco`; `docker.yml` builds the rustroute image and `docker-viewer.yml` the viewer image.
 
 ## Working on the code
 

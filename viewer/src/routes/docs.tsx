@@ -12,11 +12,17 @@ const openapi = {
 }
 
 // /docs: the HTTP API of `rustroute serve`, rendered by Scalar. "Try it" sends requests to
-// the servers listed in the document (RUSTROUTE_SERVE, or serve's default address).
+// the servers listed in the document (RUSTROUTE_PUBLIC_API, else RUSTROUTE_SERVE).
 export const Route = createFileRoute('/docs')({
   head: () => ({ meta: [{ title: 'rustroute API' }], links: [{ rel: 'stylesheet', href: scalarCss }] }),
   loader: ({ context }) => context.queryClient.ensureQueryData(openapi),
   component: Docs,
+  errorComponent: ({ error }) => (
+    <div className="docs">
+      <nav className="docs-bar"><Link to="/">← Viewer</Link></nav>
+      <p className="docs-loading err">{(error as Error).message}. Start a server with <code>mise run serve:romania</code>, or point <code>RUSTROUTE_SERVE</code> at yours.</p>
+    </div>
+  ),
 })
 
 function Docs() {
