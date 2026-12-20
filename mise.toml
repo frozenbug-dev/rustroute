@@ -64,6 +64,30 @@ description = "Typecheck and build the viewer"
 dir = "viewer"
 run = ["npm ci --no-fund --no-audit", "npm run typecheck", "npm run build"]
 
+[tasks."serve:monaco"]
+description = "rustroute serve on :8091 over Monaco (builds the graph if missing). Set RUSTROUTE_API_KEY to publish live feeds over HTTP"
+depends = ["data:monaco"]
+run = [
+  "cargo build --release",
+  "test -f data/out/monaco.rr || target/release/rustroute build data/in/monaco.osm.pbf -o data/out/monaco.rr",
+  "target/release/rustroute serve data/out/monaco.rr --listen 127.0.0.1:8091 --live data/out/monaco.live",
+]
+
+[tasks."serve:romania"]
+description = "rustroute serve on :8091 over Romania with live data and typical speeds (builds the graph if missing). Set RUSTROUTE_API_KEY to publish live feeds over HTTP"
+depends = ["data:romania"]
+run = [
+  "cargo build --release",
+  "test -f data/out/romania.rr || target/release/rustroute build data/in/romania.osm.pbf -o data/out/romania.rr --sort-mib 512",
+  "target/release/rustroute serve data/out/romania.rr --listen 127.0.0.1:8091 --live data/out/romania.live --typical examples/predict/bucharest-typical.json",
+]
+
+[tasks."viewer:serve"]
+description = "Route viewer on :8090 answering Romania from a running `mise run serve:romania`"
+dir = "viewer"
+env = { RUSTROUTE_SERVE = "romania=http://127.0.0.1:8091" }
+run = ["npm ci --no-fund --no-audit", "npm run dev"]
+
 [tasks."example:ortools"]
 description = "Solve a two-van Monaco delivery problem with OR-Tools on a rustroute matrix, then replay it"
 depends = ["data:monaco"]

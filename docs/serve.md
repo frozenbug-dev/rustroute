@@ -9,6 +9,8 @@ target/release/rustroute serve data/out/romania.rr --listen 127.0.0.1:8091 \
 curl -s localhost:8091/route -d '{"schema":1,"mode":"car","locations":[[26.0963,44.4378],[26.1180,44.4268]]}'
 ```
 
+`mise run serve:romania` (or `serve:monaco`) builds the graph if it is missing and starts the server on `:8091` with a live store in `data/out/<name>.live`; set `RUSTROUTE_API_KEY` first to enable live writes. `mise run viewer:serve` starts the viewer answering Romania from it.
+
 On start the server prints `{"listening": "<address>"}` on stdout (`--listen 127.0.0.1:0` picks a free port), then logs with `tracing`.
 
 ## API documentation

@@ -283,6 +283,8 @@ mise run smoke:monaco   # builds Monaco with different threads and sort budgets 
 mise run fmt            # format Rust and TOML
 mise run fix            # apply clippy's fixes, then format
 mise run bench:romania  # time the build and three Bucharest routes
+mise run serve:romania  # the HTTP server on :8091 with live data (serve:monaco for the small extract)
+mise run viewer:serve   # the viewer answering Romania from that server
 ```
 
 - **Unit tests** live next to the code. **Integration tests** in `crates/rustroute-cli/tests/` run the real binary on the synthetic PBF, so ordinary tests need no downloads. Regenerate that PBF with `python3 crates/rustroute-cli/tests/fixtures/generate.py`.
