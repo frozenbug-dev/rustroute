@@ -17,19 +17,23 @@ import {
   ToggleButtonGroup,
 } from 'react-aria-components'
 
-export function Picker({ label, value, options, onChange, compact }: {
+import { Icon, PATHS } from './icons'
+
+export function Picker({ label, value, options, onChange, compact, className = '' }: {
   label: string
   value: string | null
   options: string[]
   onChange: (v: string) => void
+  /** Hide the visible label (it stays the accessible name). */
   compact?: boolean
+  className?: string
 }) {
   return (
-    <Select className={`field picker${compact ? ' compact' : ''}`} value={value} onChange={(k: Key | null) => k !== null && onChange(String(k))} aria-label={label}>
+    <Select className={`field picker ${className}`} value={value} onChange={(k: Key | null) => k !== null && onChange(String(k))} aria-label={label}>
       {!compact && <Label>{label}</Label>}
       <Button className="picker-button">
         <SelectValue />
-        <span aria-hidden="true" className="chev">▾</span>
+        <span className="chev"><Icon d={PATHS.chevron} size={12} width={2.5} /></span>
       </Button>
       <Popover className="popover">
         <ListBox className="menu">
@@ -42,15 +46,16 @@ export function Picker({ label, value, options, onChange, compact }: {
   )
 }
 
-export function Segmented<T extends string>({ label, value, options, onChange }: {
+export function Segmented<T extends string>({ label, value, options, onChange, className = '' }: {
   label: string
   value: T
   options: { id: T; label: ReactNode }[]
   onChange: (v: T) => void
+  className?: string
 }) {
   return (
     <ToggleButtonGroup
-      className="segmented"
+      className={`segmented ${className}`}
       aria-label={label}
       selectionMode="single"
       disallowEmptySelection

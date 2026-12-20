@@ -2,14 +2,15 @@ import { keepPreviousData, useMutation, useQuery } from '@tanstack/react-query'
 import { createFileRoute, Link, useNavigate } from '@tanstack/react-router'
 import type { MapRef } from '@vis.gl/react-maplibre'
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
-import { Disclosure, DisclosurePanel, DropZone, Heading } from 'react-aria-components'
+import { Disclosure, DisclosurePanel, DropZone, Heading, Input, TextField } from 'react-aria-components'
 import type { DropItem, FileDropItem } from 'react-aria-components'
 
 import { ReviewPanel } from '../components/ReviewPanel'
 import { RouteInfo } from '../components/RouteInfo'
-import { MODE_COLOR, RouteMap } from '../components/RouteMap'
+import { Icon, PATHS } from '../components/icons'
+import { MODE_COLOR, MODE_EDGE, MODE_LIGHT, RouteMap } from '../components/RouteMap'
 import { Button, Num, Picker, Segmented, Text, Toggle } from '../components/ui'
-import { bounds, buildArcs } from '../lib/geometry'
+import { bounds, buildArcs, duration } from '../lib/geometry'
 import type { Review } from '../lib/review'
 import { buildReport, emptyReview, reduce } from '../lib/review'
 import type { Search } from '../lib/search'
@@ -29,7 +30,12 @@ const CENTERS: Record<string, { zoom: number; center: LngLat }> = {
   monaco: { zoom: 14, center: [7.4246, 43.7384] },
   romania: { zoom: 12, center: [26.1025, 44.4268] },
 }
-const PAD = { top: 60, bottom: 60, left: 380, right: 60 }
+/** Map padding that keeps a fitted route clear of the floating panel and controls (or, on phones, of the bottom sheet). */
+function pad() {
+  if (typeof window === 'undefined' || window.innerWidth > 640) return { top: 60, bottom: 60, left: 448, right: 290 }
+  const sheet = document.querySelector('.panel.collapsed') ? 152 : Math.min(window.innerHeight * 0.62, 560)
+  return { top: 110, bottom: sheet + 30, left: 30, right: 70 }
+}
 
 declare global {
   interface Window {
@@ -121,7 +127,7 @@ function Viewer() {
   const fitted = useRef(!!view)
   const fit = useCallback((coords: LngLat[], maxZoom = 17) => {
     const bb = bounds(coords)
-    if (bb) mapRef.current?.fitBounds(bb, { padding: PAD, maxZoom, duration: 500 })
+    if (bb) mapRef.current?.fitBounds(bb, { padding: pad(), maxZoom, duration: 500 })
   }, [])
   // The map is created once its style has loaded, which can be after the route arrives.
   const [mapLoaded, setMapLoaded] = useState(false)
@@ -233,10 +239,14 @@ function Viewer() {
   }
 
   const [depart, setDepart] = useState(search.depart ?? '')
+  const [sheetOpen, setSheetOpen] = useState(true)
   const error = routeQuery.isError ? (routeQuery.error as Error).message : null
+  const modeLabel = { car: 'Car', bike: 'Bike', walk: 'Walk' }[mode]
+  const reviewSummary = route ? `${modeLabel} · ${(route.distance_mm / 1e6).toFixed(2)} km · ${duration(route.duration_ms)}` : modeLabel
+  const appStyle = { '--mode': MODE_COLOR[mode], '--mode-light': MODE_LIGHT[mode], '--mode-edge': MODE_EDGE[mode] } as React.CSSProperties
 
   return (
-    <div className="app" style={{ '--mode': MODE_COLOR[mode] } as React.CSSProperties}>
+    <div className="app" style={appStyle}>
       <DropZone className="map-wrap" aria-label="Drop a route JSON" onDrop={(e) => onDrop(e.items)}>
         <RouteMap
           mapRef={mapRef}
@@ -261,68 +271,126 @@ function Viewer() {
         />
       </DropZone>
 
-      <aside className="panel">
-        <header>
-          <div className="title">
-            <h1>rustroute</h1>
-            <Link className="btn" to="/docs">API docs</Link>
-            <Button className={`btn review-toggle${reviewing ? ' on' : ''}`} onPress={() => setSearch({ review: reviewing ? undefined : true })}>
-              {reviewing ? 'Done reviewing' : 'Review route'}
-            </Button>
-          </div>
-          <Segmented label="Mode" value={mode} onChange={(m) => { setDropped(null); setSearch({ mode: m }) }}
-            options={[{ id: 'car', label: 'Car' }, { id: 'bike', label: 'Bike' }, { id: 'walk', label: 'Walk' }]} />
-          <div className="row">
-            <Picker label="Graph" value={graph ?? null} options={graphs.data?.graphs ?? []} onChange={(g) => { fitted.current = false; setSearch({ graph: g }) }} />
-            <Picker label="Base" value={base} options={search.style ? ['custom'] : Object.keys(BASES)} onChange={(v) => setSearch({ base: v })} />
-          </div>
-          <Disclosure className="disclosure">
-            <Heading><Button slot="trigger" className="disclosure-trigger">Options</Button></Heading>
-            <DisclosurePanel className="options">
-              <Num label="Snap radius" unit="m" value={search.radius ?? 100} onChange={(v) => setSearch({ radius: Math.round(v) })} />
-              <Toggle isSelected={search.connected ?? true} onChange={(v) => setSearch({ connected: v ? undefined : false })}>Connected snapping</Toggle>
-              {hasLive && (
-                <Toggle isSelected={search.live === true} onChange={(v) => setSearch({ live: v || undefined })}>
-                  Show live traffic {live.data?.live && <span className="muted">rev {live.data.live.revision}: {live.data.live.closed_arcs} closed, {live.data.live.speed_arcs} slowed</span>}
-                </Toggle>
-              )}
-              <form onSubmit={(e) => { e.preventDefault(); setSearch({ depart: depart.trim() || undefined }) }}
-                onBlur={() => setSearch({ depart: depart.trim() || undefined })}>
-                <Text label="Depart at (UTC, typical speeds)" value={depart} onChange={setDepart} placeholder="now (snapshot), e.g. 2026-12-16T06:15:00Z" />
-              </form>
-            </DisclosurePanel>
-          </Disclosure>
+      <aside className={`panel${sheetOpen ? '' : ' collapsed'}`}>
+        <Button className="sheet-handle" aria-label={sheetOpen ? 'Collapse the panel' : 'Expand the panel'} onPress={() => setSheetOpen(!sheetOpen)}>
+          <span />
+        </Button>
+        <header className="panel-head">
+          <span className="logo"><Icon d={PATHS.logo} size={22} /></span>
+          <h1>rustroute</h1>
+          <Picker label="Graph" compact className="chip-picker" value={graph ?? null} options={graphs.data?.graphs ?? []}
+            onChange={(g) => { fitted.current = false; setSearch({ graph: g }) }} />
+          <span className="grow" />
+          <Link className="btn docs-link" to="/docs">API</Link>
+          <Button className={`btn${reviewing ? ' danger-solid' : ' dark'}`} onPress={() => setSearch({ review: reviewing ? undefined : true })}>
+            {reviewing ? 'Done' : 'Review'}
+          </Button>
         </header>
 
+        {!reviewing && (
+          <>
+            <div className="points">
+              <div className="point-fields">
+                <PointField label="A" value={search.a} onCommit={(p) => place('a', p)} />
+                <PointField label="B" value={search.b} onCommit={(p) => place('b', p)} />
+              </div>
+              <Button className="btn icon" aria-label="Swap A and B" onPress={() => setSearch({ a: search.b, b: search.a, step: undefined })}>
+                <Icon d={PATHS.swap} />
+              </Button>
+            </div>
+            <Segmented label="Mode" className="modes" value={mode} onChange={(m) => { setDropped(null); setSearch({ mode: m }) }}
+              options={(['car', 'bike', 'walk'] as const).map((m) => ({ id: m, label: <><Icon d={PATHS[m]} />{{ car: 'Car', bike: 'Bike', walk: 'Walk' }[m]}</> }))} />
+          </>
+        )}
+
         <div className="scroll">
-          {style.data?.warning && <div className="warn">{style.data.warning}</div>}
-          {graphs.isError && <div className="err">No API: {(graphs.error as Error).message}</div>}
-          {graphs.data && !graphs.data.graphs.length && <div className="err">No rustroute server answers at {graphs.data.servers.join(', ')}. Start one with <code>mise run serve:romania</code>, or point <code>RUSTROUTE_SERVE</code> at yours.</div>}
-          {graphs.data && graphs.data.graphs.length > 0 && graphs.data.down.length > 0 && <div className="warn">Not answering: {graphs.data.down.join(', ')}</div>}
-          {dropError && <div className="err">{dropError}</div>}
+          {style.data?.warning && <div className="notice warn">{style.data.warning}</div>}
+          {graphs.isError && <div className="notice err">No API: {(graphs.error as Error).message}</div>}
+          {graphs.data && !graphs.data.graphs.length && <div className="notice err">No rustroute server answers at {graphs.data.servers.join(', ')}. Start one with <code>mise run serve:romania</code>, or point <code>RUSTROUTE_SERVE</code> at yours.</div>}
+          {graphs.data && graphs.data.graphs.length > 0 && graphs.data.down.length > 0 && <div className="notice warn">Not answering: {graphs.data.down.join(', ')}</div>}
+          {dropError && <div className="notice err">{dropError}</div>}
           {reviewing ? (
             route ? (
-              <ReviewPanel review={review} arcs={arcs} dispatch={dispatch}
+              <ReviewPanel review={review} arcs={arcs} summary={reviewSummary} dispatch={dispatch}
                 onZoom={(n) => {
                   const issue = review.issues.find((i) => i.n === n)
                   if (issue) fit([...issue.arcs.flatMap((k) => arcs[k]?.centre ?? []), ...issue.points], 18.5)
                 }}
                 onExport={() => save.mutate()} onDownload={download} onCopy={copy} exporting={save.isPending} message={message} />
-            ) : <p className="muted">Place A and B first, then flag what is wrong with the route.</p>
+            ) : <p className="hint">Place A and B first, then flag what is wrong with the route.</p>
           ) : (
             <>
-              <p className="hint">
-                Click to place <b>A</b>, then <b>B</b>. Drag pins to reroute, <kbd>Shift</kbd>-click moves A. Drop a route JSON on the map to show it.{' '}
-                <Button className="link" onPress={() => setSearch({ a: search.b, b: search.a })}>Swap</Button> ·{' '}
-                <Button className="link" onPress={() => { setDropped(null); setSearch({ a: undefined, b: undefined, step: undefined }) }}>Clear</Button>
-              </p>
-              {routeQuery.isFetching && <div className="muted routing">Routing…</div>}
-              {error && <div className="err">{error}</div>}
+              {!route && !routeQuery.isFetching && (
+                <p className="hint">
+                  Click the map to place <b>A</b>, then <b>B</b>. Drag the pins to reroute; <kbd>Shift</kbd>-click moves A.
+                  Drop a route JSON on the map to show it.
+                </p>
+              )}
+              {routeQuery.isFetching && !route && <div className="hint">Routing…</div>}
+              {error && <div className="notice err">{error}</div>}
               {route && !error && <RouteInfo route={route} step={step} onStep={focusStep} />}
+              {(a || b) && (
+                <p className="hint small">
+                  <Button className="link" onPress={() => { setDropped(null); setSearch({ a: undefined, b: undefined, step: undefined }) }}>Clear the route</Button>
+                  {routeQuery.isFetching && route && <span> · updating…</span>}
+                </p>
+              )}
             </>
           )}
         </div>
       </aside>
+
+      <div className="controls">
+        <Segmented label="Base map" className="bases" value={base} onChange={(v) => setSearch({ base: v })}
+          options={(search.style ? ['custom'] : Object.keys(BASES)).map((b) => ({ id: b, label: b }))} />
+        <div className="card options">
+          <h2 className="eyebrow">Layers</h2>
+          {hasLive ? (
+            <>
+              <Toggle isSelected={search.live === true} onChange={(v) => setSearch({ live: v || undefined })}>
+                Live traffic <span className="legend" aria-hidden="true"><i className="closed" /><i className="slow" /></span>
+              </Toggle>
+              {live.data?.live && <span className="small muted">{live.data.live.closed_arcs} closed, {live.data.live.speed_arcs} slowed · revision {live.data.live.revision}</span>}
+            </>
+          ) : <span className="small muted">No live traffic on this server.</span>}
+          <Disclosure className="more">
+            <Heading><Button slot="trigger" className="more-trigger"><Icon d="M9 6l6 6-6 6" size={12} width={2.5} />Route options</Button></Heading>
+            <DisclosurePanel className="more-panel">
+              <Num label="Snap radius" unit="m" value={search.radius ?? 100} onChange={(v) => setSearch({ radius: Math.round(v) })} />
+              <Toggle isSelected={search.connected ?? true} onChange={(v) => setSearch({ connected: v ? undefined : false })}>Connected snapping</Toggle>
+              <form onSubmit={(e) => { e.preventDefault(); setSearch({ depart: depart.trim() || undefined }) }}
+                onBlur={() => setSearch({ depart: depart.trim() || undefined })}>
+                <Text label="Depart at (UTC, typical speeds)" value={depart} onChange={setDepart} placeholder="e.g. 2026-12-16T06:15:00Z" />
+              </form>
+            </DisclosurePanel>
+          </Disclosure>
+        </div>
+        <div className="zoom" role="group" aria-label="Zoom">
+          <Button className="zoom-btn" aria-label="Zoom in" onPress={() => mapRef.current?.zoomIn()}><Icon d={PATHS.plus} /></Button>
+          <Button className="zoom-btn" aria-label="Zoom out" onPress={() => mapRef.current?.zoomOut()}><Icon d={PATHS.minus} /></Button>
+        </div>
+      </div>
     </div>
+  )
+}
+
+/** A or B as "lon,lat": shows the pin's coordinates, and moves the pin when a new pair is typed. */
+function PointField({ label, value, onCommit }: { label: 'A' | 'B'; value?: string; onCommit: (p: LngLat | null) => void }) {
+  const [text, setText] = useState(value ?? '')
+  useEffect(() => setText(value ?? ''), [value])
+  const commit = () => {
+    const t = text.trim()
+    if (t === (value ?? '')) return
+    if (!t) return onCommit(null)
+    const p = point(t.replace(/\s+/g, ''))
+    if (p) onCommit(p)
+    else setText(value ?? '')
+  }
+  return (
+    <TextField className="point" value={text} onChange={setText} aria-label={`Point ${label}, longitude,latitude`}>
+      <span className="pin-mark" aria-hidden="true">{label}</span>
+      <Input className="point-input" placeholder="Click the map, or type lon,lat"
+        onBlur={commit} onKeyDown={(e) => { if (e.key === 'Enter') commit() }} />
+    </TextField>
   )
 }

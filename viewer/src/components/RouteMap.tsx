@@ -1,4 +1,4 @@
-import { Layer, Map, Marker, NavigationControl, ScaleControl, Source } from '@vis.gl/react-maplibre'
+import { Layer, Map, Marker, ScaleControl, Source } from '@vis.gl/react-maplibre'
 import type { MapLayerMouseEvent, MapRef } from '@vis.gl/react-maplibre'
 import type { ExpressionSpecification, StyleSpecification } from 'maplibre-gl'
 import { setWorkerUrl } from 'maplibre-gl'
@@ -16,7 +16,10 @@ import type { LiveLayer, LngLat, Route } from '../lib/types'
 // point it at the worker file as an asset instead.
 setWorkerUrl(workerUrl)
 
-export const MODE_COLOR = { car: '#d6336c', bike: '#2f9e44', walk: '#1c7ed6' } as const
+export const MODE_COLOR = { car: '#4F46E5', bike: '#0F766E', walk: '#C2410C' } as const
+/** The top of a raised button's gradient and its edge, per mode (styles.css: --mode-light, --mode-edge). */
+export const MODE_LIGHT = { car: '#6366F1', bike: '#14857B', walk: '#D4520F' } as const
+export const MODE_EDGE = { car: '#4338CA', bike: '#115E59', walk: '#9A3412' } as const
 const LANE_ZOOM = 16
 const EMPTY = { type: 'FeatureCollection' as const, features: [] }
 const laneWidth = (extra: number): ExpressionSpecification =>
@@ -129,7 +132,6 @@ export function RouteMap(p: Props) {
         onMouseLeave={() => setHover(null)}
         onLoad={p.onLoad}
       >
-        <NavigationControl position="top-right" />
         <ScaleControl position="bottom-right" />
 
         {/* Live closures (red dashes) and slowed arcs (orange) from `rustroute live show`, under the route. */}
@@ -205,7 +207,7 @@ export function RouteMap(p: Props) {
         )))}
       </Map>
       {hover && <div className="hover">{hover.text}</div>}
-      {p.reviewing && <div className="banner">Review mode: click the route to flag it · <kbd>Shift</kbd>-click for a range · <kbd>Esc</kbd> to leave</div>}
+      {p.reviewing && <div className="banner"><span className="dot" />Review mode: click the route to flag it · <kbd>Shift</kbd>-click for a range · <kbd>Esc</kbd> to leave</div>}
     </>
   )
 }
