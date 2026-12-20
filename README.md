@@ -9,7 +9,7 @@ rustroute is a routing engine for [OpenStreetMap](https://www.openstreetmap.org/
 - **Departure times**: the earliest arrival for a given departure, from typical speeds by time of week.
 - **Custom rules**: avoid road types, penalise left turns, forbid steps, set vehicle size and more, per request.
 
-It ships as a single binary and a 6 MB Docker image, with an HTTP API described by OpenAPI. The routes can be drawn lane by lane over map tiles made by its sister project [rustile](https://github.com/frozenbug-dev/rustile).
+It ships as a single binary with an HTTP API described by OpenAPI, and as two Docker images: the server (6 MB) and a [route viewer](#see-routes-on-a-map) web app. The routes can be drawn lane by lane over map tiles made by its sister project [rustile](https://github.com/frozenbug-dev/rustile).
 
 > **Status: prototype.** The router follows a subset of OSM rules. Check the graph diagnostics before relying on a route: unresolved turn restrictions can leave prohibited turns available. Departure-time routes use hand-written typical speeds, not calibrated historical data.
 
@@ -33,9 +33,21 @@ docker run --rm -p 8091:8091 -v "$PWD/data:/data" \
 # 4. Ask for a route (in another terminal)
 curl -s localhost:8091/route \
   -d '{"schema": 1, "mode": "walk", "locations": [[7.4212, 43.7379], [7.4281, 43.7412]]}'
+
+# 5. Or open the viewer on http://localhost:8090/?graph=monaco and click two points
+docker run --rm -p 8090:8090 --add-host host.docker.internal:host-gateway \
+  -e RUSTROUTE_SERVE=http://host.docker.internal:8091 -e RUSTROUTE_PUBLIC_API=http://localhost:8091 \
+  -e RUSTROUTE_BASE=positron quay.io/frozenbug/rustroute-viewer
 ```
 
-Coordinates are always `[longitude, latitude]`. The image runs from `/data`, so paths are relative to the folder you mount.
+Coordinates are always `[longitude, latitude]`. The server image runs from `/data`, so paths are relative to the folder you mount. The viewer is described in [the viewer image](#the-viewer-image).
+
+| Image | What it is |
+|---|---|
+| `quay.io/frozenbug/rustroute` | The `rustroute` binary on an empty image (about 6 MB): build graphs, serve them, every [command](#command-line) |
+| `quay.io/frozenbug/rustroute-viewer` | The [route viewer](#see-routes-on-a-map) on Node (about 190 MB), configured with environment variables when it starts |
+
+Both are built for `linux/amd64` and `linux/arm64`. `latest` follows the `main` branch, `sha-<commit>` pins a build, and releases are tagged `1.2.3`, `1.2` and `1`.
 
 ## Docker Compose
 
@@ -49,7 +61,7 @@ docker compose up -d                 # the API on http://localhost:8091, the vie
 - `REGION=romania` picks `data/in/romania.osm.pbf` instead of Monaco, for both services.
 - `RUSTROUTE_API_KEY` (in the environment or a `.env` file next to the compose file) enables publishing live traffic over HTTP. Use a long random value, e.g. `openssl rand -hex 24`.
 - After downloading a newer extract, run `docker compose run --rm graph` again, then `docker compose restart rustroute`.
-- The viewer uses the positron base map; set `RUSTROUTE_TILES` to a [Martin](https://martin.maplibre.org/) serving rustile street tiles and `RUSTROUTE_BASE=rustile` to draw lanes. Its settings are listed [below](#see-routes-on-a-map).
+- The viewer uses the positron base map; set `RUSTROUTE_TILES` to a [Martin](https://martin.maplibre.org/) serving rustile street tiles and `RUSTROUTE_BASE=rustile` to draw lanes (see [the viewer image](#the-viewer-image)). Its review reports go to the `reports` volume: `docker compose cp viewer:/data/reports ./reports`.
 - The server only listens on `127.0.0.1`. Put a reverse proxy with TLS in front of it before exposing it, especially with an API key set.
 
 ## Using the HTTP API
@@ -203,34 +215,54 @@ Feeds are merged into numbered revisions, published atomically and can be rolled
 
 ## See routes on a map
 
-The [route viewer](viewer/) is a web app for looking at routes. It asks a running `rustroute serve` for everything, so start a server first. The quickest way is the Docker image, `quay.io/frozenbug/rustroute-viewer` (the [Compose example](#docker-compose) runs it next to the server):
+The [route viewer](viewer/) is a web app for looking at routes. Click to place A and B, drag the pins to reroute and switch between car, bike and walk. The panel shows distance, time, the steps and the OSM ways on the route; from zoom 16 the route is drawn in its lane over rustile's street detail. **Review route** lets you flag wrong parts of a route and export a report, and `/docs` shows the API reference, where you can try every endpoint.
 
-```sh
-# Linux, with a server on http://127.0.0.1:8091; open http://127.0.0.1:8090/
-docker run --rm --network host -e RUSTROUTE_BASE=positron quay.io/frozenbug/rustroute-viewer
-```
+The viewer runs no routing itself: it asks one or more running `rustroute serve` instances for everything, so start a server first.
 
-It is configured when it starts, so one image works with any server and tile host:
+### The viewer image
+
+`quay.io/frozenbug/rustroute-viewer` runs the viewer on port 8090. It is configured with environment variables when the container starts, never when the image is built, so the same image works with any server and tile host:
 
 | Variable | What it sets | Default |
 |---|---|---|
-| `RUSTROUTE_SERVE` | The servers the viewer asks, comma separated, one graph each (`URL`, or `NAME=URL` to rename a graph) | `http://127.0.0.1:8091` |
-| `RUSTROUTE_PUBLIC_API` | The same servers as the browser reaches them, in the same order, for requests from the API docs page | `RUSTROUTE_SERVE` |
-| `RUSTROUTE_TILES` | Martin serving rustile street tiles, as the browser reaches it | this host on port 3001 |
-| `RUSTROUTE_BASE` | The default base map: `rustile`, `positron` or `liberty` | `rustile` |
-| `RUSTROUTE_OUT` | Where review reports are written and overlays read; mount a volume there | `/data` in the image, `data/out` from a checkout |
+| `RUSTROUTE_SERVE` | The servers the viewer asks, comma separated, one graph each (`URL`, or `NAME=URL` to rename a graph). The viewer's server calls them, so use addresses reachable from inside the container | `http://127.0.0.1:8091` |
+| `RUSTROUTE_PUBLIC_API` | The same servers as the browser reaches them, in the same order. Only the API docs page uses it, to send requests from the browser | `RUSTROUTE_SERVE` |
+| `RUSTROUTE_TILES` | A [Martin](https://martin.maplibre.org/) serving rustile street tiles, as the browser reaches it | the viewer's host on port 3001 |
+| `RUSTROUTE_BASE` | The base map shown first: `rustile` (rustile's streets over positron, needs `RUSTROUTE_TILES`), `positron` or `liberty` | `rustile` |
+| `RUSTROUTE_OUT` | Where review reports are written (`reports/`) and overlay files are read; mount a volume here to keep them | `/data` |
 | `PORT` | The port it listens on | `8090` |
 
-From a source checkout with [mise](https://mise.jdx.dev/) and Docker, run it with street tiles:
+The graph list comes from the servers: each one's `/health` names the graph it serves, and `?graph=<name>` in the URL picks one.
+
+Next to a server in the same Docker network (this is what the [Compose example](#docker-compose) does):
 
 ```sh
-mise run serve:romania   # the server on :8091 (or any rustroute serve, see below)
+docker network create rustroute
+docker run -d --name rustroute --network rustroute -p 8091:8091 -v "$PWD/data:/data" \
+  quay.io/frozenbug/rustroute serve out/monaco.rr --listen 0.0.0.0:8091
+docker run -d --name viewer --network rustroute -p 8090:8090 -v viewer-reports:/data \
+  -e RUSTROUTE_SERVE=http://rustroute:8091 -e RUSTROUTE_PUBLIC_API=http://localhost:8091 \
+  -e RUSTROUTE_BASE=positron quay.io/frozenbug/rustroute-viewer
+```
+
+With a server already running on your machine, reach it through `host.docker.internal`, as in the [quick start](#quick-start-with-docker). The server must listen on an address the container can reach (`--listen 0.0.0.0:8091`, or a port published from its own container). On Linux, `--network host` is shorter: the viewer then sees `http://127.0.0.1:8091`, its default.
+
+To draw routes lane by lane, serve rustile street tiles with Martin (the repository's `compose.yaml` and `mise run tiles:build` make them) and point the viewer at it with `RUSTROUTE_TILES=http://localhost:3001` and `RUSTROUTE_BASE=rustile`. Without tiles, the rustile base falls back to positron and shows a warning.
+
+The image runs as the `node` user (uid 1000). A named volume at `/data` works as is; a host folder mounted there must be writable by uid 1000 for reports to be saved.
+
+### From a source checkout
+
+With [mise](https://mise.jdx.dev/) and Docker, run the server, street tiles and the viewer in development mode:
+
+```sh
+mise run serve:romania   # the server on :8091
 mise run tiles:build     # street tiles with lanes, built with the rustile image (optional)
 mise run tiles           # serve them on :3001
 mise run viewer          # http://127.0.0.1:8090/
 ```
 
-Click to place A and B, drag the pins to reroute and switch between car, bike and walk. The panel shows distance, time, the steps and the OSM ways on the route; from zoom 16 the route is drawn in its lane over rustile's street detail. **Review route** lets you flag wrong parts of a route and export a report. `/docs` shows the API reference.
+The same variables apply; here `RUSTROUTE_OUT` defaults to `data/out`.
 
 ## Reference
 
