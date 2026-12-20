@@ -1,140 +1,309 @@
 # AGENTS.md
 
-Guidance for coding agents (and humans) working on rustroute. The README is for users; this file is for whoever changes the code. Open work is tracked in local, git-ignored plan files under `.agents/plans/`. They may be missing in a fresh clone.
+This file is for whoever changes the code, human or agent. The README explains how to *use* rustroute; this file explains how it works inside and how to work on it.
+
+It starts with the big picture (what the project is, how to get it running, the words we use, how a route is made), then shows where things live, then lists the rules and the detailed notes you need when touching a specific part.
+
+Open work is tracked in local, git-ignored plan files under `.agents/plans/`. They may be missing in a fresh clone.
 
 ## What rustroute is
 
-A single Rust binary for routing on OpenStreetMap data. It complements [rustile](../rustile) (OSM PBF → vector tiles): rustile draws the map, rustroute finds the way across it and draws the route in its lane on rustile's street geometry. The two share conventions (workspace layout, lints, tooling, cross-section parsing) so code and habits carry over.
+rustroute finds routes on OpenStreetMap (OSM) data, by car, by bike or on foot. It is a single Rust binary:
 
-Priorities, in order:
+1. You give it an OSM extract (a `.osm.pbf` file, e.g. Romania from Geofabrik).
+2. It **builds** a routing graph from it once and saves it as an `.rr` file.
+3. You then ask it for **routes**, **matrices** (travel times between many points) or **exports**, either from the command line or through a small HTTP server.
 
-1. throughput and predictable memory, up to the planet;
-2. correct routing semantics from OSM tags (access, oneway, turn restrictions);
-3. guidance a driver, rider or walker can follow (steps, lanes, drawing), which never changes the route itself.
+A route comes back as JSON: the line to draw, distance, time, turn-by-turn steps and, optionally, which lane to be in at every point.
 
-## Codebase structure
+rustroute is the sister project of [rustile](../rustile), which turns the same OSM data into map tiles. rustile draws the map, including every lane of every street; rustroute finds the way and draws the route *inside the right lane* of that map. Both projects share the same workspace layout, lints and tooling, and they parse street lanes with the same code (`section.rs` here mirrors rustile's parser).
 
-Cargo workspace, edition 2024, MSRV 1.90 (`rust-version`), `publish = false` everywhere. Shared dependencies are declared once in the root `Cargo.toml` under `[workspace.dependencies]`; crates use `dep.workspace = true`.
+What matters most, in order:
 
-| Crate | Role | Key files |
-|---|---|---|
-| `rustroute-core` | The graph and everything that reads it | `lib.rs` (`Graph`, `GraphBuilder`, `Coord` in E7, `Mode`, ids, `Limits`, `Capacity`), `storage.rs` (RR v1/v2 files), `access.rs` (OSM access hierarchy, `Facts`, barriers), `profile.rs` (car, bike, walk profiles), `policy.rs` (`Policy`: access, speeds, weights, `transition`, `movement`, `explore`), `condition.rs` (conditional tags, `TripContext`), `turns.rs` (restrictions), `search.rs` (A*, `Route`, `Cost`), `matrix.rs` (many-target Dijkstra, `State`), `spatial.rs` (snapping), `guidance.rs` (steps), `section.rs` (rustile cross-sections), `lanes.rs` (lane choice and drawing), `live.rs`, `predict.rs`, `trip.rs`, `export.rs`, `tests.rs` |
-| `rustroute-osm` | PBF to graph | `build.rs` (passes and `BuildOptions`), `spill.rs` (external sort), `restriction.rs`, `survey.rs`, `lib.rs` (`count`) |
-| `rustroute-cli` | The `rustroute` binary (clap): `inspect`, `build`, `validate`, `route`, `matrix`, `export`, `live`, `trip`, `serve` (std-only HTTP) | `main.rs`, `route.rs`, `matrix.rs`, `trip.rs`, `live.rs`, `predict.rs`, `serve.rs`. Synthetic PBF under `tests/fixtures/` |
+1. **Speed and predictable memory.** The design has to scale from a city to a whole country and eventually the planet.
+2. **Correct routing.** Respect what OSM says: who may use a road (access), one-way streets and turn restrictions.
+3. **Guidance people can follow.** Steps, lanes and the drawn line must make sense to a driver, cyclist or pedestrian. Guidance explains the route; it never changes it.
 
-Outside `crates/`:
+## Getting started
 
-- `viewer/`: a TanStack Start app (TanStack Query, React Aria Components, MapLibre 6 through `@vis.gl/react-maplibre`). `src/server/rustroute.server.ts` shells out to the release binary or forwards to `rustroute serve` (`RUSTROUTE_SERVE=NAME=URL,...`) and writes review reports to `data/out/reports/`; `src/routes/index.tsx` is the page and keeps its state in search params; `/out/<file>` serves JSON results from `data/out/`. `shoot.mjs` takes Playwright screenshots into `docs/screenshots/`. `mise run viewer` serves it on `:8090`; `mise run viewer:check` typechecks and builds it (not part of `mise run check`). A review report (`schema: rustroute-review/1`) holds the request, the flagged arcs with their OSM ways, lane choices and steps, dropped points, notes and the full route JSON, plus a PNG of the map.
-- `compose.yaml`: Martin serving `../rustile` street tiles, styles and sprites on `:3001` for the viewer's `rustile` base.
-- `docs/`: one page per feature (`policies.md`, `directions.md`, `lanes.md`, `live.md`, `prediction.md`, `trips.md`, `serve.md`, `optimizer.md`, `scale.md`). Update the page with the behaviour.
-- `schemas/`: JSON Schema contracts (schema 1) for route, matrix, trip and error documents, live feeds and typical speeds.
-- `bench/`: `measure.py` (build and route timings, smoke assertions), `astar_check.py` (A* against Dijkstra), `export_check.py` (exports against matrices).
-- `examples/`: request files, `live/bucharest.json` (a sample feed), `predict/bucharest-typical.json` (typical speeds), `trip/old-town.json` (park and walk), `export/shortest.py` (independent Dijkstra over an evaluated export) and `ortools/vrp.py` (`mise run example:ortools`).
-- `.github/workflows/`: `ci.yml` (`mise run check`, then `mise run smoke:monaco`), `docker.yml` (the image).
-- `data/`: git-ignored. Holds `in/` (downloads) and `out/` (graphs, results, reports).
+You need [mise](https://mise.jdx.dev/); it installs Rust, taplo, cargo-deny and Node at the versions the project expects.
 
-### How a request flows
+```sh
+mise install                      # install the tools
+mise run data:monaco              # download Monaco, a tiny extract that builds in a second
+cargo build --release --locked
 
-```mermaid
-flowchart TD
-    pbf[(OSM PBF)] --> build["rustroute-osm build: survey, extract ways and nodes,<br/>external sort by node, segments, restrictions"]
-    build --> rr[("RR v2 graph file<br/>written to a temp file, then renamed")]
-    rr --> graph["Graph (fixed-width tables in memory)"]
-    req["Request: points, mode, profile, context,<br/>live revision, depart_at"] --> policy
-    graph --> policy["Policy: access, speeds, weights, turn rules,<br/>live and predicted speeds"]
-    policy --> snap["Snap points (spatial.rs)"]
-    snap --> search["A* over State (arc, restriction prefix, phase)<br/>Policy::transition for every step"]
-    search --> route["Route: traversals, cost, geometry"]
-    route --> guidance["guidance.rs: steps (replays transitions)"]
-    route --> lanes["lanes.rs: lane per traversal (Viterbi), drawn geometry"]
+# build a graph, then ask for a route (coordinates are longitude,latitude)
+target/release/rustroute build data/in/monaco.osm.pbf -o data/out/monaco.rr
+target/release/rustroute route data/out/monaco.rr --mode walk \
+  --from 7.4212,43.7379 --to 7.4281,43.7412 --connected -o data/out/route.json
+
+mise run check                    # what CI runs: formatting, lints, dependency audit, tests
 ```
 
-Matrices and exports share `Policy::transition` and `Policy::explore`, so a matrix cell always equals the route between the same points.
+For real work use Romania, which is big enough to show real problems and still builds in about 10 seconds:
 
-## Rules
+```sh
+mise run data:romania
+target/release/rustroute build data/in/romania.osm.pbf -o data/out/romania.rr --sort-mib 512
+```
 
-### Code
+To **see** routes, run the viewer and the tile server:
 
-- **Lints are strict.** Clippy `pedantic` is on workspace-wide and CI runs `-D warnings`. Numeric casts and a few noisy pedantic lints are allowed in the root `Cargo.toml`. Also enforced: `unreachable_pub`, `missing_debug_implementations`, `unused_qualifications`, `unsafe_op_in_unsafe_fn = deny`.
-- **Fix lints rather than `#[allow]` them.** If an `allow` (or better, `#[expect]`) is unavoidable, justify it with a comment. `too_many_lines` means split the function: extract a helper with a name that says what it decides (see `close_lanes`, `walk_sides` in `lanes.rs`).
-- **No `println!`/`eprintln!`/`dbg!`/`todo!`.** Log with `tracing`, with structured fields (`info!(elapsed = ?t.elapsed(), ...)`). `RUST_LOG` controls the level (default `info`). Temporary debug prints must be gone before committing; grep for them.
-- `unsafe` needs a `// SAFETY:` comment.
-- **Formatting:** `rustfmt.toml` sets style edition 2024 and max width 100. TOML is formatted with taplo. Run `mise run fmt` before `mise run check`.
-- **Visibility:** keep crate APIs small. Use `pub(crate)` for helpers shared inside a crate (e.g. `access::hierarchy`); widen only when another crate needs it.
-- **Comments say what something is and why**, in plain sentences, not what the code does. State units everywhere: millimetres (`_mm`), milliseconds (`_ms`), metres (`_m`), km/h, E7 degrees. Named constants carry a doc comment with their meaning and unit (`/// A pedestrian on a road without a sidewalk walks this far inside its right edge.`).
-- **Integers on the hot path.** Distances are `u32`/`u64` millimetres, durations milliseconds, coordinates E7 `i32`. Use floats for geometry and costs that are not persisted, and never compare float costs for exact equality where ties matter; keep tie rules explicit.
-- **Errors:** library crates return typed errors (`RouteError`, `Rejection`, capacity errors that name the table). `anyhow` stays in the CLI.
-- **Dependencies:** add them to `[workspace.dependencies]`, turn off default features you don't need and keep `cargo deny check` green (licenses in `deny.toml`). Prefer the standard library; `serve` is std-only on purpose.
+```sh
+docker compose up -d martin       # serves rustile's street tiles on :3001 (needs ../rustile/data/out/streets.mbtiles)
+mise run viewer                   # the route viewer on http://127.0.0.1:8090
+```
+
+Then open e.g. `http://127.0.0.1:8090/?graph=romania&mode=car&a=21.2809,46.1691&b=21.2900,46.1700`. In the viewer you can click parts of a route that look wrong, write a note and export a **review report** into `data/out/reports/`. Those reports are the main way bugs reach us (see [Fixing a review report](#fixing-a-review-report)).
+
+## Glossary
+
+**OSM terms**
+
+- **Node, way, relation.** OSM's building blocks: a node is a point, a way is a line through nodes (a road, a footpath), a relation groups things (a turn restriction is a relation).
+- **Tags.** Key/value pairs on OSM objects, e.g. `highway=primary`, `oneway=yes`, `lanes=3`, `sidewalk=both`. Almost everything rustroute knows comes from tags.
+- **Access tags.** Tags that say who may use a road: `access`, `vehicle`, `motor_vehicle`, `motorcar`, `bicycle`, `foot`, `bus`, `psv` and their `*:lanes` variants, which give one value per lane, e.g. `bus:lanes=yes|yes|designated`.
+- **`turn:lanes`.** The arrows painted on each lane, e.g. `left|through|through;right`. Lists in `*:lanes` tags go from the leftmost lane to the rightmost.
+- **Turn restriction.** A relation forbidding (or requiring) a turn from one way to another, e.g. "no left turn".
+- **Barrier.** A node that may block passage: a gate, bollard or kerb.
+
+**rustroute terms**
+
+- **Mode.** Car, bike or walk.
+- **Graph / RR file.** The routing network rustroute builds from a PBF. Saved as an `.rr` file (format "RR v2"), loaded into memory to answer queries.
+- **Vertex.** A point where roads meet (or end).
+- **Segment.** A piece of road between two vertices, with its shape (the points it passes through).
+- **Arc.** A segment in one direction. Every segment has two possible arcs, forward and reverse; a one-way street only has one usable arc.
+- **Facts.** The subset of a way's tags that rustroute keeps in the graph (`Tags::facts()`) for guidance and lanes: names, refs, lane and sidewalk tags, etc. A tag not kept here is invisible after the build.
+- **Profile.** User-adjustable routing rules for one mode, e.g. "avoid motorways" or "prefer cycleways" (schema 1 JSON).
+- **Policy.** Everything one query needs to decide what is allowed and what it costs: the mode, the profile, the trip context (time, vehicle), live data. Built once per query, or shared between queries in `serve`.
+- **Transition.** One step of the search: from one arc to the next. `Policy::transition` decides whether it is legal and what it costs. Routes, matrices and exports all use it.
+- **State.** What the search remembers at each step: the arc it arrived on, how far into a turn restriction it is, and whether it is allowed to be in a restricted destination area. Two visits to the same arc can be different states.
+- **Weight, duration, distance.** Weight is what the search minimises (by default equal to duration, but profiles add penalties). Duration is the estimated travel time in milliseconds, distance the length in millimetres.
+- **A\* and Dijkstra.** The search algorithms. Routes use A\*, which is guided toward the destination by a **potential** (an estimate of the remaining cost). The estimate must never be too high (it must be **admissible**), otherwise A\* can return a wrong route. Matrices use plain Dijkstra.
+- **Snapping.** Moving the user's clicked point onto the nearest usable road. `--connected` makes sure that road is connected to the rest of the network (not an isolated island).
+- **Traversal.** One arc of the finished route, with when and where it is entered.
+- **Steps / guidance.** Turn-by-turn instructions ("turn left onto…", "take the 2nd exit").
+- **Cross-section.** The street seen across its width, left to right: sidewalk, bike lane, parking, car lanes, bus lanes… Built from tags by `section.rs`, the same way rustile builds it.
+- **Strip.** One element of a cross-section, e.g. one lane or one sidewalk, with a width and offset.
+- **Lane choice.** For each traversal, the strip the route uses. Chosen after the route is found, by a Viterbi pass (a dynamic-programming search over lanes) in `lanes.rs`.
+- **Live data.** Real-time observations (slow traffic, closures, weather) fed in as JSON and stored as numbered **revisions**.
+- **Prediction.** Routing for a given departure time (`depart_at`), using typical speeds by time of week.
+- **Trip.** A combined journey: drive or ride somewhere, park, then walk.
+- **Review report.** A JSON file exported from the viewer describing a route someone thinks is wrong.
+
+**Lane conventions** (Romanian practice, which the lane code follows)
+
+- Lanes are counted from the right: **lane 1 is the rightmost**.
+- Keep right where you have a free choice of lane, stay in the same lane across junctions and roundabouts when you can, and change late rather than early when both are equally good.
+- Pedestrians keep to the sidewalk (or the edge of the road when there is none) and walk round the outside of roundabouts.
+
+## How a route is made
+
+**1. Build (once per extract), in `rustroute-osm`.** The PBF is read in passes. Every road's node references are written out and sorted by node with an external sort: when the data does not fit the memory budget (`--sort-mib`), sorted chunks are spilled to disk and merged. Walking the sorted list shows where roads meet, which gives vertices and segments. Turn restriction relations are matched to the segments they mention. The result is saved atomically as an RR file (written to a temporary file, then renamed).
+
+**2. Load.** The RR file is read into memory as fixed-width tables. Derived structures (adjacency lists, the spatial index for snapping, the turn restriction automaton) are rebuilt on open.
+
+**3. Prepare the query.** A `Policy` is made from the mode, profile, trip context and live data. It decides, for any arc, whether this mode may use it and how fast, and, for any turn, whether it is legal and what it costs.
+
+**4. Snap.** The start and end points are moved onto the nearest usable arcs.
+
+**5. Search.** A\* explores states from the start to the end. Every step goes through `Policy::transition`. Ties are broken by weight, then duration, then distance, so results are deterministic.
+
+**6. Describe.** The found route is fixed now. Two things are computed on top of it, and neither can change it:
+- **Guidance** (`guidance.rs`) replays the route through the same transitions to produce steps and lane hints.
+- **Lanes** (`lanes.rs`) pick a strip for every traversal and draw the line inside that strip, with smooth curves at lane changes and junctions.
+
+**Matrices and exports** use the same policy and transitions (with Dijkstra and many targets), so a matrix cell always equals the route between the same two points.
+
+## Where things live
+
+```
+rustroute/
+├── crates/
+│   ├── rustroute-core/     the graph and everything that reads it (the bulk of the code)
+│   ├── rustroute-osm/      turns a PBF into a graph
+│   └── rustroute-cli/      the `rustroute` binary
+├── viewer/                 web app to look at routes and file review reports
+├── docs/                   one page per feature, for users
+├── schemas/                JSON Schema for every request and response document
+├── bench/                  benchmark and cross-check scripts
+├── examples/               sample requests, live feeds, typical speeds, optimizer demos
+├── compose.yaml            Martin tile server for the viewer's map
+└── data/                   git-ignored: in/ for downloads, out/ for graphs, results, reports
+```
+
+### `rustroute-core`: the graph and everything that reads it
+
+Most changes happen here. The modules, grouped by what they are for:
+
+- **The graph itself.** `lib.rs` defines `Graph` and `GraphBuilder` and the basic types: `Coord` (longitude and latitude as integers in 1e-7 degrees, "E7"), `Mode`, `VertexId`, `SegmentId`, `ArcId`, table `Limits` and `Capacity`. `storage.rs` reads and writes RR files.
+- **What is allowed and what it costs.** `access.rs` reads OSM access tags, barriers and `Facts`. `profile.rs` parses user profiles. `condition.rs` evaluates conditional tags (`access:conditional`, …) for one moment and vehicle. `turns.rs` holds turn restrictions. `policy.rs` combines all of these into `Policy`; this is the place for speeds, weights and preferences, such as bikes preferring cycleways or pedestrians preferring sidewalks.
+- **Finding routes.** `spatial.rs` snaps points to roads. `search.rs` is the A\* route search. `matrix.rs` is the many-target Dijkstra used by matrices and exports.
+- **Describing routes.** `guidance.rs` produces steps. `section.rs` reads cross-sections (kept in sync with rustile). `lanes.rs` chooses lanes and draws the route in them.
+- **Extras.** `live.rs` (live data), `predict.rs` (departure-time routing), `trip.rs` (park and walk), `export.rs` (CSV exports for external optimizers).
+- **Tests.** Unit tests sit at the bottom of each module. `tests.rs` holds larger core tests, including an independent turn restriction interpreter used as a reference.
+
+### `rustroute-osm`: from PBF to graph
+
+`build.rs` runs the build passes, `spill.rs` is the external sort, `restriction.rs` resolves turn restriction relations, `survey.rs` and `lib.rs` back the `inspect` command.
+
+### `rustroute-cli`: the binary
+
+`main.rs` defines the commands with clap: `inspect`, `build`, `validate`, `route`, `matrix`, `export`, `live`, `trip`, `serve`. Each larger command has its own file (`route.rs`, `matrix.rs`, `trip.rs`, `live.rs`, `predict.rs`, `serve.rs`). `serve.rs` is a small HTTP server written with the standard library only. Integration tests in `tests/` run the binary against a synthetic PBF in `tests/fixtures/`, generated by `generate.py`.
+
+### Outside the crates
+
+- **`viewer/`** is a TanStack Start app (TanStack Query, React Aria Components, MapLibre 6 through `@vis.gl/react-maplibre`).
+  - `src/routes/index.tsx` is the page; it keeps its state in the URL, so a link reproduces a view.
+  - `src/server/rustroute.server.ts` runs the release binary for each request, or forwards to a running `rustroute serve` (`RUSTROUTE_SERVE=NAME=URL,...`), and writes review reports.
+  - `/out/<file>` serves JSON results from `data/out/`.
+  - `shoot.mjs` takes Playwright screenshots (into `docs/screenshots/` by default).
+  - `mise run viewer` serves it on `:8090`; `mise run viewer:check` typechecks and builds it (not part of `mise run check`).
+- **`compose.yaml`** runs Martin on `:3001`, serving `../rustile`'s street tiles, styles and sprites as the viewer's base map.
+- **`docs/`**: `policies.md` (profiles and rules), `directions.md` (steps), `lanes.md` (lane choice), `live.md`, `prediction.md`, `trips.md`, `serve.md`, `optimizer.md`, `scale.md` (measured memory and time, and the limits for bigger extracts).
+- **`schemas/`**: the schema 1 contracts for route, matrix and trip requests, errors, live feeds and typical speeds.
+- **`bench/`**: `measure.py` times builds and routes and asserts basic sanity, `astar_check.py` checks that A\* and Dijkstra agree, `export_check.py` checks exports against matrices.
+- **`examples/`**: request files, `live/bucharest.json` (a sample feed), `predict/bucharest-typical.json` (typical speeds), `trip/old-town.json` (park and walk), `export/shortest.py` (an independent Dijkstra over an export) and `ortools/vrp.py` (`mise run example:ortools`).
+- **`.github/workflows/`**: `ci.yml` runs `mise run check` and then `mise run smoke:monaco`; `docker.yml` builds the image.
+
+### Where to start for common changes
+
+- *A road is wrongly allowed or forbidden for a mode:* `access.rs` (tags, barriers), then `policy.rs`.
+- *Routes prefer the wrong kind of road:* `policy.rs` (`bias`, `walk_bias`) and the profile defaults in `profile.rs`.
+- *A wrong turn is allowed or a legal one refused:* `turns.rs`, `rustroute-osm/src/restriction.rs`, and the state handling in `search.rs`.
+- *The steps say the wrong thing:* `guidance.rs`.
+- *The route is in the wrong lane, or drawn in the wrong place:* `lanes.rs` (and `docs/lanes.md`). If the *map* draws lanes wrongly, the fix is in rustile.
+- *A tag you need is not available in guidance or lanes:* add it to `Tags::facts()` in `access.rs` and rebuild the graph.
+
+## Working on the code
+
+### The daily loop
+
+1. Make the change, with a test next to the code where possible.
+2. If it changes what is stored in the graph (access, barriers, facts, anything decided at build time), rebuild the Romania graph.
+3. Look at the result in the viewer, before and after, on a few real places.
+4. `mise run fmt`, then `mise run check`. Run `mise run smoke:monaco` when you touch the build, search, matrices or exports.
+5. Update the matching `docs/` page (and the README if users see the change).
+6. Commit when it works and the checks pass. Push only when asked.
+
+### Code style
+
+- **Lints are strict, and we fix them instead of silencing them.** Clippy `pedantic` is on for the whole workspace and CI fails on any warning. Also on: `unreachable_pub`, `missing_debug_implementations`, `unused_qualifications`, and `unsafe_op_in_unsafe_fn` is an error. Numeric casts and a few noisy lints are allowed in the root `Cargo.toml`. If an `#[allow]` (or `#[expect]`) is truly needed, add a comment saying why. When clippy says a function is too long, split out a helper whose name says what it decides (as `close_lanes` and `walk_sides` in `lanes.rs`).
+- **Log with `tracing`, never print.** No `println!`, `eprintln!`, `dbg!` or `todo!`. Use structured fields: `info!(elapsed = ?t.elapsed(), "built graph")`. `RUST_LOG` sets the level (default `info`). Remove temporary debug output before committing.
+- **Every `unsafe` block needs a `// SAFETY:` comment** explaining why it is sound.
+- **Formatting** is `cargo fmt` (style edition 2024, width 100) and taplo for TOML. `mise run fmt` does both.
+- **Keep APIs small.** Use `pub(crate)` for helpers shared within a crate; make things `pub` only when another crate needs them.
+- **Comments explain why, not what.** Say what a thing is, why it exists, and what would go wrong otherwise. Always give units, in names and doc comments: `_mm` millimetres, `_ms` milliseconds, `_m` metres, km/h for speeds, E7 for coordinates. Constants get a doc comment, e.g. `/// A pedestrian on a road without a sidewalk walks this far inside its right edge.`
+- **Integers for stored and searched values, floats for geometry.** Distances, durations and coordinates in the graph and search are integers, which keeps them compact and exact. Floats are fine for drawing and for lane costs, but write tie rules explicitly instead of relying on exact float equality.
+- **Errors.** Library crates return typed errors (`RouteError`, `Rejection`, capacity errors naming the table that overflowed). `anyhow` is only for the CLI.
+- **Dependencies.** Prefer the standard library (`serve` is std-only on purpose). A new crate goes in `[workspace.dependencies]` in the root `Cargo.toml`, with default features off unless needed, and must pass `cargo deny check` (allowed licenses are in `deny.toml`).
 
 ### Determinism
 
-- The same PBF and settings must produce the same graph file regardless of thread count and sort budget. `smoke:monaco` builds with one and four threads and different budgets and compares them.
-- The same graph and request must produce the same route, steps and lanes. Never let results depend on hash-map iteration order, thread scheduling or an unstable sort of equal keys. Searches break ties by weight, then duration, then distance.
+The same input must always give the same output:
+
+- The same PBF and options must give the same graph file, whatever the number of threads or the sort budget. `smoke:monaco` checks this.
+- The same graph and request must give the same route, steps and lanes.
+
+So never let a result depend on hash-map iteration order, thread timing or an unstable sort of equal keys.
 
 ### Performance
 
-- **Memory is the first budget.** The graph lives in memory in fixed-width tables (see `docs/scale.md`). A new per-arc or per-vertex field multiplies by tens of millions on a country and by billions on the planet: prefer per-segment or per-class data (road classes are interned), bit-packing and on-demand reads from the shape table. Check `rustroute validate` for table use against capacity before widening a table.
-- **The build is a streaming external sort.** Keep it bounded by `--sort-mib`; spill instead of collecting. The sort budget excludes the graph and per-query memory.
-- **Per-query work is proportional to what the search settles.** Don't add per-request passes over the whole graph. Cache what a request needs in `Policy` (built once per profile, shared through `Prebuilt` in `serve`), not in the search loop.
-- **Keep A* admissible.** Every weight factor must be ≥ 1 relative to the potential's assumptions (top speed, largest speed factor, smallest weight factor). Express preferences as penalties on what is avoided, not discounts on what is preferred (the bike facility bias and walk bias both follow this). Live data and predictions may only add cost.
-- **Guidance and lanes run after the search** on one route, so they may be more expensive per traversal, but they must stay linear in route length (the lane Viterbi is states × lanes²; keep lane sets small).
-- **Measure performance changes.** Build Romania and time routes before and after (wall time and peak RSS), check that routes are unchanged unless meant to change, and record notable numbers in the commit message or `docs/scale.md`. Reference points on the 32-thread dev host: Romania builds in about 10 s at about 0.9 GB peak; a cold CLI route takes 1.3–1.4 s (graph load); a warm `serve` route takes 5–12 ms in a city and about 45–55 ms for 65 km with steps and lanes.
+- **Memory comes first.** The whole graph sits in memory in fixed-width tables. Romania has about 4 million arcs, Germany 55 million, the planet billions, so one extra byte per arc costs megabytes now and gigabytes later. Before adding data per arc or vertex, see if it can live per segment, per interned road class, in spare bits, or be read on demand from the shapes. `rustroute validate` shows how full each table is; read `docs/scale.md` before widening one.
+- **The build streams.** It must stay within `--sort-mib` by spilling to disk, never by collecting everything in memory. (The budget covers the sort only, not the finished graph or queries.)
+- **A query only pays for what it explores.** Never add a pass over the whole graph per request. Work that is the same for many requests belongs in `Policy`, which `serve` builds once and shares (`Prebuilt`).
+- **Keep A\* admissible.** The potential assumes the fastest possible travel. So a preference must be a *penalty* on what is avoided (factor ≥ 1), never a *discount* on what is preferred. The bike's cycleway preference and the pedestrian's sidewalk preference work this way. Live data and predictions may only slow things down. `bench/astar_check.py` must show identical costs for A\* and Dijkstra.
+- **Guidance and lanes may be slower per step, but must stay linear in route length.** They only run on the one found route. The lane Viterbi costs states × lanes², so keep the lane sets small.
+- **Measure performance changes.** Build Romania and time some routes before and after (wall time and peak memory), check that routes did not change unless intended, and write notable numbers in the commit message or `docs/scale.md`. For reference, on the 32-thread development machine:
 
-### Routing semantics
+  | | Time | Memory |
+  |---|---|---|
+  | Romania build | about 10 s | about 0.9 GB peak |
+  | Cold CLI route (mostly loading the graph) | 1.3–1.4 s | about 0.74 GB |
+  | Warm `serve` route in a city | 5–12 ms | |
+  | Warm `serve` route, 65 km, with steps and lanes | 45–55 ms | |
 
-- Access comes from OSM tags through `access.rs` (`hierarchy` lists the keys from most to least specific per mode, e.g. `motorcar`, `motor_vehicle`, `vehicle`, `access` for cars; the `*:lanes` variants follow the same order). Barriers are node pass rules computed at build time.
-- Turn restrictions are hard. Lane arrows (`turn:lanes`) are soft costs and hints, never permissions: a wrong arrow yields `lane_conflict` in guidance, never a different route.
-- Tags reach guidance and lanes through `Tags::facts()`. A tag that `facts()` drops is invisible later; adding a root there (as with `bus`/`psv`) needs a graph rebuild.
-- Lane conventions follow Romanian practice: lanes are counted from the right (lane 1 is the rightmost), keep right where a lane is picked, hold the same lane across junctions and roundabouts unless the route needs a change, and change late rather than early on ties. Pedestrians keep to the sidewalk, or the road edge, and walk round the outside of roundabouts. `docs/lanes.md` lists the cost terms; update it with them.
+### Routing rules that must hold
+
+- **Turn restrictions are hard rules. Lane arrows are hints.** `turn:lanes` is often wrong in OSM, so it only adds cost to a lane choice and produces lane hints. If a lane arrow contradicts a legal turn on the route, guidance reports `lane_conflict`; the route never changes because of it.
+- **Access is read from the most specific tag to the least.** For cars: `motorcar`, then `motor_vehicle`, `vehicle`, `access` (`access::hierarchy`). The `*:lanes` variants follow the same order.
+- **Barriers are decided at build time.** For example a kerb never blocks pedestrians, blocks bikes only when raised, and lets cars pass only when flush or lowered.
+- **Live data and predictions can only close roads or slow them down.** They never open a road or make it faster.
+- **Guidance and lanes never change the route.**
 
 ### Commits and docs
 
-- Commit when the work works and `mise run check` passes. Push only when asked.
-- Commit subjects are one plain sentence describing the change in behaviour (`Keep cars out of lanes closed by per-lane access tags`). Add the milestone in parentheses when there is one, e.g. `(M9)`. The body holds the details, with numbers when relevant.
-- In the README, docs and plan files, each paragraph goes on one line (no hard wrapping).
-- Behaviour changes update the matching `docs/` page and, if user-visible, the README.
+- Commit subjects are one plain sentence describing the change in behaviour, e.g. `Keep cars out of lanes closed by per-lane access tags`. Add the milestone in parentheses if there is one, e.g. `(M9)`. Details and numbers go in the body.
+- In the README, `docs/` and plan files, write each paragraph on one line (no hard wrapping).
 
-## Testing
+## Testing and checking
 
 ```sh
-mise run check          # fmt check, taplo, clippy -D warnings, cargo deny, cargo test --workspace (what CI runs)
-mise run smoke:monaco   # spilled and in-memory builds, all modes, exports against matrices, A* against Dijkstra
+mise run check          # formatting, taplo, clippy -D warnings, cargo deny, all tests (CI)
+mise run smoke:monaco   # builds Monaco with different threads and sort budgets and compares them, routes in all modes,
+                        # checks exports against matrices and A* against Dijkstra (CI)
 mise run fmt            # format Rust and TOML
-mise run fix            # clippy --fix, then fmt
+mise run fix            # apply clippy's fixes, then format
+mise run bench:romania  # time the build and three Bucharest routes
 ```
 
-- **Unit tests** live next to the code (`#[cfg(test)]`), plus `rustroute-core/src/tests.rs` (the exhaustive restriction interpreter, kept independent of the compiled rules) and CLI integration tests on the synthetic PBF. Ordinary workspace tests need no real extracts.
-- **Oracles stay independent.** The restriction interpreter, the `predict.rs` 100 ms path walker and `export/shortest.py` exist to catch the optimised code; never make them share its logic.
-- **Real data.** Romania (`mise run data:romania`) is the working extract. Rebuild the graph after changing anything that is baked in at build time (access, barriers, `facts()`, profiles' build-time rules):
+- **Unit tests** live next to the code. **Integration tests** in `crates/rustroute-cli/tests/` run the real binary on the synthetic PBF, so ordinary tests need no downloads. Regenerate that PBF with `python3 crates/rustroute-cli/tests/fixtures/generate.py`.
+- **Reference implementations stay separate.** Some tests compare the optimised code with a deliberately simple second implementation: the turn restriction interpreter in `tests.rs`, the 100 ms path walker for predictions, `examples/export/shortest.py`. Never let these share logic with the code they check, or they stop catching bugs.
+- **Rebuild the graph after build-time changes.** Anything in access, barriers, `facts()` or the build itself only shows up in a newly built graph.
+- **Look at it.** Lane and drawing changes must be checked in the viewer on several junctions and roundabouts, before and after. `viewer/shoot.mjs` can take the screenshots.
 
-  ```sh
-  target/release/rustroute build data/in/romania.osm.pbf -o data/out/romania.rr --sort-mib 512
-  ```
+### Fixing a review report
 
-- **Look at it.** Run `mise run viewer` and `docker compose up -d martin`, then open `http://127.0.0.1:8090/?graph=romania&mode=car&a=LON,LAT&b=LON,LAT`. Lane and drawing changes should be checked visually on a few junctions and roundabouts, before and after; `viewer/shoot.mjs` takes the screenshots.
-- **Review reports.** Users flag bad routes in the viewer; reports land in `data/out/reports/*.json`. Work from a report by reading its notes and flagged arcs (OSM ways, lane choices, steps), reproduce the request, fix it, then re-run the earlier reports' routes to check for regressions. When tag data is in doubt, check the way on OSM.
+1. Read the report in `data/out/reports/`: the note says what is wrong, the flagged arcs give the OSM ways, the lane choice and the steps at that spot, and the PNG shows the map.
+2. Check the tags of the ways involved. If the data is in doubt, look the way up on openstreetmap.org: the problem is sometimes a tag rustroute ignores (for example `bus:lanes` was once dropped by `facts()`).
+3. Reproduce the request, fix the code, and look at the result in the viewer.
+4. Re-run the routes from earlier reports to make sure nothing else got worse.
 
-## Implementation notes
+## Detailed notes by area
 
-- The build sorts occurrences by node, then way and reference index. Restriction resolution relies on the resulting segments being grouped in ascending way ID order. Keep the original inclusive reference positions.
-- Segment IDs encode the two possible directed arc IDs as `2 * segment + reverse`. An all-zero speed row means the arc is absent. Speeds are km/h for car, bike and walk. RR v2 rows encode potential adjacency. Use `Graph::policy` to resolve actual access, speeds and profile rules. Source stations always increase with OSM reference order.
-- Search state includes the incoming arc, the longest active restriction prefix and the destination-access phase. Minimize weight, then duration and distance. Suffix links preserve overlapping obligations. Keep the exhaustive interpreter in the core tests independent of the compiled rules.
-- RR v2 is little endian with a CRC32 trailer. Keep the v1 reader for static routes. Keep publication atomic, validate input before indexing and bump the format version for incompatible changes. Write to a real directory: atomic publication renames a temp file next to the target, so `-o /dev/null` fails.
-- Keep schema 1 contracts in `schemas/` aligned with the route and matrix CLI and the integration tests.
-- Route, matrix and export all go through `Policy::transition`. The matrix runs `Policy::explore` with many targets; keep a single search implementation so matrix cells equal routes.
-- Live data (`live.rs`) is matched by OSM way and node ids, compiled per query into a sparse `Live` for one revision and instant, and applied only in `Policy::movement`. It may close movements or lower speeds, never grant access or raise speed. Keep publication atomic: write the complete revision, then replace `CURRENT`.
-- `trip.rs` prices every transfer with one matrix per leg, then routes the winner; the legs must equal the priced cells. Bike push lives in `Policy::movement` and charges its dismount penalty only when the previous arc was ridden.
-- `section.rs` mirrors rustile's `CrossSection::read`; `section-vectors.json` holds expectations produced by rustile itself. Change both parsers together and regenerate the vectors.
-- `lanes.rs` chooses strips on a fixed route with a Viterbi over traversals (`Policy::lane_path`): lane arrows, closed lanes (`access:lanes` and friends), changes, late changes and keep-right are costs, never permissions. Lane lists are indexed over travel lanes in the direction of travel. Walks pick the sidewalk or road edge per side (`walk_sides`), and on rings the outer side comes from the signed turn of the ring pass, so it works for both driving sides.
-- Guidance (`guidance.rs`) replays the route's states through `Policy::transition` for junction legality. It never changes the route. `turn:lanes` only produces lane hints: a lane arrow that contradicts a legal routed turn yields `lane_conflict`, never a different route. Name, ref, lane and destination tags reach guidance through `Tags::facts()`.
-- Routes run A* (`search.rs`, `Potential`). The potential must stay admissible: it uses the policy's top speed, the profile's largest speed factor and smallest weight factor, and live data may only add cost. The bike's facility bias and the walk bias (`policy.rs`, `bias`, `walk_bias`) must never go below 1 for the same reason. `bench/astar_check.py` must report identical costs. Matrices stay on Dijkstra. Searches take a `Cancel` (deadline and flag) and check it every 4,096 settled states.
-- `serve.rs` shares prebuilt default policies per live snapshot (`Prebuilt`) and rebuilds them only when the live report changes. Requests with a profile or context build their own. Each request pins one `Arc<Prebuilt>`, so a refresh never changes a running request.
-- `predict.rs` answers `depart_at` by earliest arrival. Every arc's arrival function must stay FIFO: integrate speeds over time bands, keep closures closed once started, give turn delays their FIFO envelope and only ever lower speeds (A* stays admissible). The core oracle test walks every path in 100 ms steps; keep it independent of `Prediction`. Departure-time searches set weight to duration, and `Policy::with_prediction` excludes a snapshot `with_live`.
-- `GraphBuilder::with_limits` lowers table capacities for tests; capacity errors must name the table. `validate` reports `capacity`. See `docs/scale.md` before changing table widths.
-- Use `python3 crates/rustroute-cli/tests/fixtures/generate.py` to regenerate the synthetic PBF.
+Read the section for the part you are changing.
+
+### Graph and storage
+
+- The build sorts node references by node, then way, then position in the way. Turn restriction resolution relies on the resulting segments being grouped in ascending way ID order. Keep the original inclusive reference positions.
+- A segment's two arcs have IDs `2 * segment + reverse`. An all-zero speed row means that arc does not exist. Speeds are km/h for every mode. RR v2 rows only say which arcs *could* exist; always ask `Graph::policy` for actual access, speeds and profile rules. Source stations always increase in OSM reference order.
+- RR v2 is little endian and ends with a CRC32 of everything before it. Keep the v1 reader working for static routes. Validate input before indexing, keep publication atomic, and bump the format version for incompatible changes. Because publication writes a temporary file next to the target, `-o /dev/null` fails; write to a real directory.
+- `GraphBuilder::with_limits` lowers table capacities for tests. A capacity error must name the table that overflowed. `validate` reports `capacity`. Read `docs/scale.md` before changing table widths.
+
+### Search, matrices and exports
+
+- A search state holds the incoming arc, the longest active turn restriction prefix and the destination-access phase. Minimise weight, then duration, then distance. Suffix links keep overlapping restrictions correct.
+- Routes, matrices and exports all go through `Policy::transition`. Matrices use `Policy::explore` with many targets. Keep a single search implementation so matrix cells equal routes.
+- Routes run A\* (`search.rs`, `Potential`). The potential uses the policy's top speed, the profile's largest speed factor and smallest weight factor. The bike's facility bias and the pedestrian's walk bias (`policy.rs`, `bias`, `walk_bias`) must never go below 1. Matrices stay on Dijkstra.
+- Every search takes a `Cancel` (a deadline and a flag) and checks it every 4,096 settled states.
+- Keep the schema 1 contracts in `schemas/` in line with the CLI and the integration tests.
+
+### Guidance
+
+- `guidance.rs` replays the route's exact states through `Policy::transition`, so it knows which turns were legal at each junction. It never changes the route.
+- Names, refs, lane and destination tags reach guidance only through `Tags::facts()`.
+- Roundabout exits are counted in the direction of traffic. For a pedestrian walking round against traffic, the exit number in the step text may not match what they see.
+
+### Cross-sections and lanes
+
+- `section.rs` mirrors rustile's `CrossSection::read`; `section-vectors.json` holds expected results produced by rustile itself. Change both parsers together and regenerate the vectors.
+- `lanes.rs` picks one strip per traversal with a Viterbi pass (`lane_path`). Everything is a cost, never a permission: lanes whose arrows don't fit the turn, lanes closed by per-lane access tags (`access:lanes`, `motor_vehicle:lanes`, …), lane changes, late changes before a junction, extra lanes, and keeping right where a lane is picked. Per-lane lists are indexed over the travel lanes in the direction of travel. The cost values and their reasons are in `docs/lanes.md`; keep it updated.
+- For walking, `walk_sides` finds the sidewalk (or road edge) on each side. On a roundabout, the outside is worked out from which way the path turns, so it works in both left- and right-hand traffic countries.
+
+### Live data and departure times
+
+- `live.rs` matches observations by OSM way and node IDs and compiles them per query into a sparse `Live` for one revision and one moment. It is applied only in `Policy::movement`. To publish a revision, write it completely, then replace `CURRENT`.
+- `predict.rs` answers `depart_at` with earliest-arrival search. Every arc's arrival time must never get earlier when you leave later (FIFO): speeds are integrated over time bands, closures stay closed once started, and turn delays use their FIFO envelope. Its reference test walks every path in 100 ms steps; keep it independent of `Prediction`. Departure-time searches use duration as weight, and `Policy::with_prediction` cannot be combined with `with_live`.
+
+### Trips and the server
+
+- `trip.rs` prices every transfer point with one matrix per leg, then routes the best one. The routed legs must equal the priced cells. Bike pushing lives in `Policy::movement` and charges the dismount penalty only when the previous arc was ridden.
+- `serve.rs` shares prebuilt default policies per live revision (`Prebuilt`) and rebuilds them only when the live data changes. Requests with their own profile or context build their own policy. Each request holds one `Arc<Prebuilt>`, so a refresh never changes a request in flight.
 
 ## Working with rustile
 
-- rustile's street tiles (`rustile build --streets`) are the base the viewer draws on. A change to how lanes or strips look (for example bus lanes carried through junctions) belongs in rustile's `rustile-streets`; a change to which strip a route uses belongs here.
-- Rebuild the street tiles into a new file, swap it into `../rustile/data/out/streets.mbtiles` and run `docker compose restart martin`.
-- rustile's default branch is `master`, but its streets work lives on its own branch; check which branch is checked out before committing there, and follow rustile's AGENTS.md.
+- The viewer's map is rustile's street tiles (`rustile build --streets`). If the **map** draws lanes wrongly (for example bus lanes that should continue through junctions), fix it in rustile's `rustile-streets`. If the **route** picks the wrong lane, fix it here.
+- To refresh the map: build the street tiles into a new file, swap it into `../rustile/data/out/streets.mbtiles`, then run `docker compose restart martin` here.
+- rustile's default branch is `master`, but street work may be on another branch. Check which branch is checked out before committing there, and follow rustile's own AGENTS.md.
