@@ -117,6 +117,15 @@ Then open e.g. `http://127.0.0.1:8090/?graph=romania&mode=car&a=21.2809,46.1691&
 
 **Matrices and exports** use the same policy and transitions (with Dijkstra and many targets), so a matrix cell always equals the route between the same two points.
 
+## Where to start for common changes
+
+- *A road is wrongly allowed or forbidden for a mode:* `access.rs` (tags, barriers), then `policy.rs`.
+- *Routes prefer the wrong kind of road:* `policy.rs` (`bias`, `walk_bias`) and the profile defaults in `profile.rs`.
+- *A wrong turn is allowed or a legal one refused:* `turns.rs`, `rustroute-osm/src/restriction.rs`, and the state handling in `search.rs`.
+- *The steps say the wrong thing:* `guidance.rs`.
+- *The route is in the wrong lane, or drawn in the wrong place:* `lanes.rs` (and `docs/lanes.md`). If the *map* draws lanes wrongly, the fix is in rustile.
+- *A tag you need is not available in guidance or lanes:* add it to `Tags::facts()` in `access.rs` and rebuild the graph.
+
 ## Codebase structure
 
 ```
@@ -199,15 +208,6 @@ Most changes happen here. The modules, grouped by what they are for:
 - **`bench/`**: `measure.py` times builds and routes and asserts basic sanity, `astar_check.py` checks that A\* and Dijkstra agree, `export_check.py` checks exports against matrices.
 - **`examples/`**: request files, `live/bucharest.json` (a sample feed), `predict/bucharest-typical.json` (typical speeds), `trip/old-town.json` (park and walk), `export/shortest.py` (an independent Dijkstra over an export) and `ortools/vrp.py` (`mise run example:ortools`).
 - **`.github/workflows/`**: `ci.yml` runs `mise run check` and then `mise run smoke:monaco`; `docker.yml` builds the image.
-
-### Where to start for common changes
-
-- *A road is wrongly allowed or forbidden for a mode:* `access.rs` (tags, barriers), then `policy.rs`.
-- *Routes prefer the wrong kind of road:* `policy.rs` (`bias`, `walk_bias`) and the profile defaults in `profile.rs`.
-- *A wrong turn is allowed or a legal one refused:* `turns.rs`, `rustroute-osm/src/restriction.rs`, and the state handling in `search.rs`.
-- *The steps say the wrong thing:* `guidance.rs`.
-- *The route is in the wrong lane, or drawn in the wrong place:* `lanes.rs` (and `docs/lanes.md`). If the *map* draws lanes wrongly, the fix is in rustile.
-- *A tag you need is not available in guidance or lanes:* add it to `Tags::facts()` in `access.rs` and rebuild the graph.
 
 ## Working on the code
 
