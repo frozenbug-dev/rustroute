@@ -211,7 +211,7 @@ Most changes happen here. The modules, grouped by what they are for:
 
 ## Working on the code
 
-### The daily loop
+### Making a change
 
 1. Make the change, with a test next to the code where possible.
 2. If it changes what is stored in the graph (access, barriers, facts, anything decided at build time), rebuild the Romania graph.
