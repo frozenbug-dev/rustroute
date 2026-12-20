@@ -1,0 +1,34 @@
+# rustroute with Docker Compose: build a routing graph once, then serve it over HTTP.
+#
+#   mkdir -p data/in && curl -fL -o data/in/monaco.osm.pbf \
+#     https://download.geofabrik.de/europe/monaco-latest.osm.pbf
+#   docker compose run --rm graph          # build data/out/monaco.rr (rebuild after a new extract)
+#   docker compose up -d rustroute         # serve it on http://localhost:8091
+#
+# Set REGION to the extract's name (data/in/<REGION>.osm.pbf), e.g. REGION=romania. Set
+# RUSTROUTE_API_KEY (in the environment or a .env file next to this one) to allow publishing
+# live traffic with POST /live/feeds.
+services:
+  graph:
+    image: quay.io/frozenbug/rustroute:latest
+    profiles: ["build"]
+    volumes:
+      - ./data:/data
+    command: ["build", "in/${REGION:-monaco}.osm.pbf", "-o", "out/${REGION:-monaco}.rr"]
+
+  rustroute:
+    image: quay.io/frozenbug/rustroute:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8091:8091"
+    volumes:
+      - ./data:/data
+    environment:
+      RUSTROUTE_API_KEY: ${RUSTROUTE_API_KEY:-}
+    command:
+      - serve
+      - out/${REGION:-monaco}.rr
+      - --listen
+      - 0.0.0.0:8091
+      - --live
+      - out/${REGION:-monaco}.live

@@ -1,165 +1,269 @@
 # rustroute
 
-A Rust library and CLI for routing on OpenStreetMap extracts. Build one graph and query it by car, bicycle or on foot. The returned GeoJSON line can be drawn over tiles made by [rustile](https://github.com/frozenbug-dev/rustile).
+rustroute is a routing engine for [OpenStreetMap](https://www.openstreetmap.org/) data, written in Rust, in the same family as OSRM, GraphHopper or Valhalla. Give it an OSM extract of a city, a country or a region, and it answers "how do I get from A to B?" by car, by bike or on foot.
 
-**Prototype.** The router evaluates a snapshot of user costs, live observations and a subset of OSM rules. Check the graph diagnostics before using a route. Unresolved restrictions can leave prohibited turns available. Departure-time routes use hand-written typical speeds; calibrated historical speeds are not included.
+- **Routes** with distance, travel time, the line to draw (GeoJSON), turn-by-turn directions and, if you ask, the lane to be in at every point.
+- **Matrices**: travel times and distances between many stops at once, for delivery planning and optimizers.
+- **Combined trips**: drive or ride to the best car park, leave the vehicle, walk the rest.
+- **Live traffic**: slow roads, closures, turn delays and rain, published while the server runs.
+- **Departure times**: the earliest arrival for a given departure, from typical speeds by time of week.
+- **Custom rules**: avoid road types, penalise left turns, forbid steps, set vehicle size and more, per request.
 
-## Try Monaco
+It ships as a single binary and a 6 MB Docker image, with an HTTP API described by OpenAPI. The routes can be drawn lane by lane over map tiles made by its sister project [rustile](https://github.com/frozenbug-dev/rustile).
+
+> **Status: prototype.** The router follows a subset of OSM rules. Check the graph diagnostics before relying on a route: unresolved turn restrictions can leave prohibited turns available. Departure-time routes use hand-written typical speeds, not calibrated historical data.
+
+## Quick start with Docker
+
+You need Docker and an OSM extract in `.osm.pbf` format. [Geofabrik](https://download.geofabrik.de/) has one for every country and many regions. Monaco is tiny and good for a first try.
 
 ```sh
-mise install
-mise run data:monaco
-cargo build --release --locked
-target/release/rustroute inspect data/in/monaco.osm.pbf
-target/release/rustroute build data/in/monaco.osm.pbf -o data/out/monaco.rr
-target/release/rustroute validate data/out/monaco.rr
-target/release/rustroute route data/out/monaco.rr \
-  --mode bike --from 7.4212,43.7379 --to 7.4281,43.7412 --connected \
-  -o data/out/route.json
+# 1. Download an extract
+mkdir -p data/in
+curl -fL -o data/in/monaco.osm.pbf https://download.geofabrik.de/europe/monaco-latest.osm.pbf
+
+# 2. Build the routing graph (once per extract; Romania takes about 10 s)
+docker run --rm -v "$PWD/data:/data" --user "$(id -u):$(id -g)" \
+  quay.io/frozenbug/rustroute build in/monaco.osm.pbf -o out/monaco.rr
+
+# 3. Serve it over HTTP
+docker run --rm -p 8091:8091 -v "$PWD/data:/data" \
+  quay.io/frozenbug/rustroute serve out/monaco.rr --listen 0.0.0.0:8091
+
+# 4. Ask for a route (in another terminal)
+curl -s localhost:8091/route \
+  -d '{"schema": 1, "mode": "walk", "locations": [[7.4212, 43.7379], [7.4281, 43.7412]]}'
 ```
 
-Coordinates are **longitude,latitude** in WGS84 degrees. Use `--mode car` (default), `bike` or `walk`. Without `-o`, a route is written as JSON to stdout. Log messages go to stderr and follow `RUST_LOG`.
+Coordinates are always `[longitude, latitude]`. The image runs from `/data`, so paths are relative to the folder you mount.
 
-You can pass the same trip as `--request trip.json` in place of the route flags. The JSON reader requires schema 1, exactly two locations and a mode. Optional fields control snapping, preferences, trip context and explanations. Unsupported fields are rejected.
+## Docker Compose
 
-```json
+[examples/docker/compose.yaml](examples/docker/compose.yaml) builds the graph and keeps the server running. Copy it into a folder that has `data/in/<region>.osm.pbf`:
+
+```sh
+docker compose run --rm graph        # build data/out/monaco.rr
+docker compose up -d rustroute       # serve it on http://localhost:8091
+```
+
+- `REGION=romania` picks `data/in/romania.osm.pbf` instead of Monaco, for both services.
+- `RUSTROUTE_API_KEY` (in the environment or a `.env` file next to the compose file) enables publishing live traffic over HTTP. Use a long random value, e.g. `openssl rand -hex 24`.
+- After downloading a newer extract, run `docker compose run --rm graph` again, then `docker compose restart rustroute`.
+- The server only listens on `127.0.0.1`. Put a reverse proxy with TLS in front of it before exposing it, especially with an API key set.
+
+## Using the HTTP API
+
+The server speaks JSON over HTTP. Every request and response carries `"schema": 1`. Distances are in millimetres (`distance_mm`) and durations in milliseconds (`duration_ms`).
+
+**The full reference is the OpenAPI document at `GET /openapi.json`** (OpenAPI 3.1): every endpoint, field, status code and an example request for each. Load it into any OpenAPI tool to browse it or generate a client, or print it without a server with `rustroute openapi`. The route viewer renders it as interactive documentation at <http://127.0.0.1:8090/docs> (see [See routes on a map](#see-routes-on-a-map)).
+
+| Endpoint | What it does |
+|---|---|
+| `POST /route` | A route between two points |
+| `POST /matrix` | Costs between many stops |
+| `POST /trip` | Drive or ride to a transfer point, then walk |
+| `GET /live` | The live traffic revisions and the one in use |
+| `POST /live/feeds` | Publish live traffic (needs the API key) |
+| `POST /live/rollback` | Go back to an earlier live revision (needs the API key) |
+| `GET /health` | Whether the server is up, and which graph it serves |
+| `GET /openapi.json` | The API description |
+
+### A route
+
+```sh
+curl -s localhost:8091/route -d '{
+  "schema": 1,
+  "mode": "walk",
+  "locations": [[7.4212, 43.7379], [7.4281, 43.7412]],
+  "connected": true,
+  "steps": true
+}'
+```
+
+```jsonc
 {
   "schema": 1,
-  "locations": [[7.4212, 43.7379], [7.4281, 43.7412]],
-  "mode": "bike",
-  "radius_m": 100,
-  "connected": true
+  "mode": "walk",
+  "distance_mm": 774442,          // 774 m
+  "duration_ms": 557598,          // 9 min 18 s
+  "geometry": { "type": "LineString", "coordinates": [[7.4212, 43.7379], ...] },
+  "legs": [{ "steps": [{ "instruction": "Head north on the footway", ... },
+                       { "instruction": "Turn right onto Boulevard de Suisse", ... }] }],
+  "snaps": [...], "trace": [...], ...
 }
 ```
 
-### Customize a trip
+- `mode` is `car`, `bike` or `walk`.
+- `connected: true` only snaps to roads connected to the main network, which avoids "no path" from a point placed on an isolated road.
+- `steps: true` adds turn-by-turn directions; `lanes: true` adds the lane for every part of the route and the line drawn in it.
+- `profile` sets custom rules (see [routing policies](docs/policies.md)) and `depart_at` asks for the earliest arrival when leaving at that time.
 
-[The Monaco bike request](examples/monaco-bike.json) penalizes primary and secondary roads, slows travel on rough surfaces, adds four seconds per left turn and forbids steps. Run it on a newly built graph.
+### A matrix
 
 ```sh
-target/release/rustroute route data/out/monaco.rr \
-  --request examples/monaco-bike.json -o data/out/monaco-policies.json
+curl -s localhost:8091/matrix -d @examples/monaco-stops.json
 ```
 
-Open the output in the viewer or inspect `trace[].explanation` to see which rules applied. The router minimizes `weight`. Use `duration_ms` for the estimated travel time. See [routing policies](docs/policies.md) for rule syntax, zones, conditional access, limits and examples. The schema 1 [request](schemas/route-request-v1.json) and [error](schemas/route-error-v1.json) contracts are available as JSON Schema.
+Each table has one row per source and one column per destination: `duration_ms[0]` is `[0, 85161, 160670, null, null]` from the depot, and `status` says why a cell is empty (`unreachable`, `no_snap`). A cell always equals the route between the same two points.
+
+### A combined trip
+
+```sh
+curl -s localhost:8091/trip -d @examples/trip/old-town.json   # needs the Romania graph
+```
+
+The answer names the car park chosen, where the car was left, the cost of every candidate and both legs.
+
+### Live traffic
+
+Start the server with `--live <folder>` (the compose example does) and `RUSTROUTE_API_KEY` set, then publish a feed of closures and speeds:
+
+```sh
+curl -s localhost:8091/live/feeds \
+  -H "Authorization: Bearer $RUSTROUTE_API_KEY" \
+  --data-binary @examples/live/bucharest.json
+```
+
+The feed is merged into the current revision and applies to the next request. Observations are matched by OSM way and node IDs, can only close roads or slow them down, and expire on their own. See [live costs](docs/live.md) for the feed format.
+
+### Errors and limits
+
+Errors come back as `{"schema": 1, "error": {"code": "...", "message": "..."}}`:
+
+- 400: invalid request;
+- 401/403: missing or wrong API key, or live updates disabled;
+- 422: no route, e.g. `no_path` or `no_origin_snap`;
+- 503: the server is busy; retry after a second;
+- 504: the search took longer than its deadline (10 s, or less with `?timeout_ms=`).
+
+A warm city route takes about 5–12 ms. See [serving](docs/serve.md) for workers, queues, timeouts and shutdown.
+
+## Command line
+
+Everything the server does is also available from the command line, which reads and writes the same JSON. Use the Docker image as the binary, or build it from source with Rust (see [Development](#development)):
+
+```sh
+alias rustroute='docker run --rm -v "$PWD:/data" --user "$(id -u):$(id -g)" quay.io/frozenbug/rustroute'
+rustroute route data/out/monaco.rr --mode bike --from 7.4212,43.7379 --to 7.4281,43.7412 --connected
+```
+
+The alias mounts the current folder, so run it from a checkout of this repository to use the files in `examples/`. On the command line, points are `longitude,latitude`. Without `-o`, results go to stdout as JSON; log messages go to stderr and follow `RUST_LOG`.
+
+| Command | What it does |
+|---|---|
+| `build` | Build a graph from a PBF |
+| `route` | A route, from flags or `--request file.json` (the same body as `POST /route`) |
+| `matrix` | A matrix from `--request` |
+| `trip` | A combined trip from `--request` |
+| `export` | CSV tables of the graph for external solvers |
+| `live` | Publish, inspect and roll back live feeds |
+| `serve` | The HTTP server |
+| `openapi` | Print the OpenAPI document |
+| `inspect`, `validate` | Look inside a PBF or a graph |
+
+### Custom rules
+
+[The Monaco bike request](examples/monaco-bike.json) penalises primary and secondary roads, slows travel on rough surfaces, adds four seconds per left turn and forbids steps:
+
+```sh
+rustroute route data/out/monaco.rr --request examples/monaco-bike.json
+```
+
+`trace[].explanation` shows which rules applied. The router minimises `weight`; `duration_ms` is the travel time. See [routing policies](docs/policies.md) for the rule syntax, zones, conditional access and vehicle limits.
+
+### Directions and lanes
+
+`--steps` adds manoeuvres, roundabout exits, intersections and lane guidance from `turn:lanes`. `--lanes` picks a lane or strip for every part of the route (driving lanes for cars, cycle lanes for bikes, sidewalks on foot) and returns the route drawn in it. Lane tags only guide: turn restrictions decide the route, and a lane tag that contradicts it is reported as a conflict. See [directions](docs/directions.md) and [lanes](docs/lanes.md).
 
 ### Matrices and exports for optimizers
 
 ```sh
-target/release/rustroute matrix data/out/monaco.rr --request examples/monaco-stops.json
-target/release/rustroute export data/out/monaco.rr --view evaluated --mode car -o data/out/monaco-car-states
-mise run example:ortools   # two vans, time windows, OR-Tools, every leg replayed
+rustroute matrix data/out/monaco.rr --request examples/monaco-stops.json
+rustroute export data/out/monaco.rr --view evaluated --mode car -o data/out/monaco-car-states
 ```
 
-Matrix cells give weight, duration and distance of one path, with `ok`, `unreachable` or `no_snap` status. Exports are CSV tables of the raw graph (`base`) or of the legal states and transitions for one profile (`evaluated`). See [optimizer interfaces](docs/optimizer.md).
-
-### Turn-by-turn directions
-
-```sh
-target/release/rustroute route data/out/monaco.rr --from 7.4212,43.7379 --to 7.4281,43.7412 --mode car --steps
-```
-
-`--lanes` picks a lane or strip for every traversal (driving lanes for cars, cycle lanes and tracks for bikes, sidewalks on foot) and returns the route drawn in it, using the same cross-section rules as rustile's street strips. See [lanes and strips](docs/lanes.md). `--steps` (or `"steps": true` in a request) adds legs with maneuvers, roundabout exits, intersections and lane guidance from `turn:lanes`. Lane tags only guide: turn restrictions decide the route, and a lane tag that contradicts it is reported as a conflict. See [directions](docs/directions.md).
+Exports are CSV tables of the raw graph (`base`) or of the legal states and transitions for one profile (`evaluated`). `mise run example:ortools` plans two vans with time windows in OR-Tools on a rustroute matrix. See [optimizer interfaces](docs/optimizer.md).
 
 ### Combined trips
 
-```sh
-target/release/rustroute trip data/out/romania.rr --request examples/trip/old-town.json
-```
+Drive to the best of several car parks, counting parking time, fees and availability, then walk. The built-in bike dismounts and pushes where only walking is allowed. See [combined trips](docs/trips.md).
 
-Drive to the best of several car parks, taking parking time, fees and availability into account, then walk. The result names the transfer and where the car was left. The built-in bike, or a bike profile with `"push": {}`, dismounts and pushes where only walking is allowed. See [combined trips](docs/trips.md).
-
-### Live traffic, closures and weather
+### Live traffic and departure times
 
 ```sh
-target/release/rustroute live publish examples/live/bucharest.json --store data/out/romania.live --graph data/out/romania.rr
-target/release/rustroute route data/out/romania.rr --from 26.0975,44.435 --to 26.0874,44.446 --mode car \
-  --live data/out/romania.live --live-at 2026-12-19T08:00:00Z
+rustroute live publish examples/live/bucharest.json --store data/out/romania.live --graph data/out/romania.rr
+rustroute route data/out/romania.rr --from 26.0975,44.435 --to 26.0874,44.446 --live data/out/romania.live
+rustroute route data/out/romania.rr --from 26.0418,44.4475 --to 26.1520,44.4120 \
+  --depart-at 2026-12-16T06:15:00Z --typical examples/predict/bucharest-typical.json
 ```
 
-Feeds of speeds, closures, turn delays and rain are merged into numbered revisions that are published atomically and can be rolled back. A route, matrix or export pins one revision and one instant. Live data never grants access, and observations that do not match the graph are quarantined. See [live costs](docs/live.md).
+Feeds are merged into numbered revisions, published atomically and can be rolled back; observations that match nothing in the graph are quarantined. With a departure time, typical speeds and live observations count at the moment each road is reached: the same Bucharest trip takes 13.7 min at 03:00 and 26.4 min by another road at 08:15. See [live costs](docs/live.md) and [departure-time routes](docs/prediction.md).
 
-### Leave at a given time
+## See routes on a map
+
+The [route viewer](viewer/) is a web app for looking at routes. It needs a source checkout, [mise](https://mise.jdx.dev/) and Docker:
 
 ```sh
-target/release/rustroute route data/out/romania.rr --from 26.0418,44.4475 --to 26.1520,44.4120 --mode car \
-  --depart-at 2026-12-16T06:15:00Z --typical examples/predict/bucharest-typical.json --live data/out/romania.live
+mise run tiles:build     # street tiles with lanes, built with the rustile image (optional)
+mise run tiles           # serve them on :3001
+mise run viewer          # http://127.0.0.1:8090/
 ```
 
-With `depart_at` the route is the earliest arrival for that departure: typical speeds by local time of week and live observations count at the moment each road is reached. Closures that start during the trip apply, and live data stops counting after a forecast horizon. The same trip takes 13.7 min at 03:00 and 26.4 min on another road at 08:15. Matrices take `depart_at` too. See [departure-time routes](docs/prediction.md), and [scale](docs/scale.md) for Germany measurements and Europe and planet projections.
+Click to place A and B, drag the pins to reroute and switch between car, bike and walk. The panel shows distance, time, the steps and the OSM ways on the route; from zoom 16 the route is drawn in its lane over rustile's street detail. **Review route** lets you flag wrong parts of a route and export a report. `/docs` shows the API reference. The viewer runs the CLI for every request; `mise run serve:romania` and `mise run viewer:serve` route through a running server instead.
 
-### Serve over HTTP
-
-```sh
-target/release/rustroute serve data/out/romania.rr --live data/out/romania.live
-curl -s localhost:8091/route -d '{"schema":1,"mode":"car","locations":[[26.0963,44.4378],[26.1180,44.4268]]}'
-```
-
-One graph stays in memory and `POST /route`, `POST /matrix` and `POST /trip` take the same requests as the CLI, by car, bike or on foot, in 5–12 ms for a warm Bucharest route. With `RUSTROUTE_API_KEY` set, `POST /live/feeds` publishes live traffic over HTTP. A bounded queue answers 503 when full, every search has a deadline (504), live revisions are picked up in the background and SIGTERM drains in-flight requests. Routes use an exact A* (`--search dijkstra` on the CLI to compare). `GET /openapi.json` (or `rustroute openapi`) describes the API, and the viewer renders it at `/docs`. See [serving and acceleration](docs/serve.md).
-
-### See it on a map
-
-```sh
-mise run viewer          # builds the release binary, then serves http://127.0.0.1:8090/ (needs Node)
-```
-
-The [route viewer](viewer/) is a TanStack Start app. It lists the graphs in `data/out/`. Click to place A and B, drag the pins to reroute, and switch between car, bike and walk. It shows the snaps, distance, duration, graph diagnostics and the OSM ways on the route. You can also drop a JSON file written by `rustroute route -o` onto the map. The panel lists the turn-by-turn steps; click one to zoom to it and see its lanes. From z16 the route is drawn in its selected lane. **Review route** (or `R`) lets you click pieces of the route to flag them, drop points next to it and write notes per issue; **Export report** saves the report and a map snapshot to `data/out/reports/`. The base map is OpenFreeMap. Pass `?style=<url>` to use another MapLibre style. The `rustile` base draws [rustile](https://github.com/frozenbug-dev/rustile)'s street detail with lanes underneath the route: `mise run tiles:build` builds `data/out/streets.mbtiles` with the rustile Docker image (`TILES_REGION`, default `romania`), and `mise run tiles` serves it through Martin on :3001 with the style and sprites in `tiles/`. Open `?base=rustile` (the default). `/out/<file>` serves JSON from `data/out/`, and `?overlay=<file>` draws it as GeoJSON. The viewer's server runs the CLI once per request, so every route reopens the graph (about a second for Romania). Set `RUSTROUTE_SERVE=romania=http://127.0.0.1:8091` to route that graph through a running `rustroute serve` instead.
+## Reference
 
 ### How points are matched
 
-The router projects each point onto the nearest eligible segment within `--radius-m` (default 100). A disconnected path, one-way road or barrier can make that pair unreachable. With `--connected`, the router chooses the pair with the smallest total snap distance on a shared weakly connected component. It keeps exact contacts fixed. Component membership ignores direction and barriers, so a legal route may still be impossible. Check both reported snaps, especially around bridges, tunnels and parallel streets. Heading and level disambiguation are not implemented.
+The router projects each point onto the nearest eligible road within `radius_m` (default 100). A disconnected path, one-way road or barrier can make that pair unreachable. With `connected`, it chooses the pair with the smallest total snap distance on a shared connected part of the network, keeping exact contacts fixed. Connectivity ignores direction and barriers, so a legal route may still be impossible. Check both reported snaps, especially around bridges, tunnels and parallel streets. Heading and level hints are not implemented.
 
-The result includes the following fields.
+### Route fields
 
 | Field | Meaning |
 |---|---|
-| `geometry` | GeoJSON LineString between the snapped locations, including intermediate shape points |
-| `distance_mm`, `duration_ms`, `weight` | On-network length, elapsed time and objective. Weight defaults to duration. Snap distances are excluded. |
-| `snaps` | Projected coordinates, distance from input in metres, segment ID and station in millimetres |
-| `trace` | Directed arcs in order, OSM way and inclusive source reference indices, start and end stations in way order and each traversal’s duration, weight and optional explanation |
-| `source_sha256`, `diagnostics` | Input PBF fingerprint and graph-wide import diagnostics. Internal IDs are scoped to one graph. |
-| `context`, `time_model`, `profile_sha256`, `graph_format` | Effective trip context, snapshot model, normalized profile digest and RR version |
-| `coverage` | Unresolved road classes, nodes and turn sequences for this mode and context, with example source IDs |
+| `geometry` | GeoJSON LineString between the snapped points, including intermediate shape points |
+| `distance_mm`, `duration_ms`, `weight` | On-network length, travel time and the objective the router minimises (by default the travel time). Snap distances are excluded. |
+| `snaps` | Projected coordinates, distance from the input in metres, segment ID and station in millimetres |
+| `trace` | The directed pieces of road in order: OSM way, reference indices, stations, and each one's duration, weight and optional explanation |
+| `legs`, `lanes` | Turn-by-turn steps (`steps`) and lane choices (`lanes`), when asked for |
+| `source_sha256`, `diagnostics` | Fingerprint of the input PBF and import diagnostics. Internal IDs are scoped to one graph. |
+| `context`, `time_model`, `profile_sha256`, `graph_format` | Effective trip context, time model, profile digest and graph format version |
+| `coverage` | Road classes, nodes and turns this mode and context could not resolve, with example source IDs |
 | `settled` | Number of search states settled before the goal |
 
 ### Inspect and build
 
 ```sh
-target/release/rustroute inspect data/in/monaco.osm.pbf --survey
-target/release/rustroute inspect data/out/monaco.rr --way 4227277
+rustroute inspect data/in/monaco.osm.pbf --survey
+rustroute inspect data/out/monaco.rr --way 4227277
 ```
 
-Plain PBF inspection logs element counts. The survey counts tag presence, including negative values. Graph inspection returns graph counts, with optional per-way geometry, retained facts and directional speed rows in km/h. RR v2 rows describe potential adjacency for the importer. Conditional or purpose-dependent values are placeholders until evaluated. Use the route explanation for effective speeds. Each speed array holds car, bike and walk, in that order. The first array follows OSM way direction, the second is reversed. Zero indicates unavailable travel.
+Inspecting a PBF logs element counts; `--survey` counts tag presence. Inspecting a graph returns its counts, and `--way` shows one way's geometry, kept tags and speed rows in km/h (car, bike, walk; forward then reverse; zero means no travel).
 
-The importer sorts node occurrences and resolved way references, spilling to private files under the output directory or `--tmp-dir`. Use `--sort-mib` (default 256) to budget the sort buffers. The final graph, PBF block, merge buffers and restrictions need additional memory. Allow disk space for temporary runs. Complete graphs replace the destination by rename.
-
-RR v2 stores a dictionary of shared road attributes, contextual nodes and turn conditions. RR v1 graphs still support their original static routes. Rebuild them from the PBF to use profiles or trip context. The versioned graph uses a checked, buffered reader. Opening it verifies the checksum and rebuilds adjacency and turn tables. The spatial index is built on first use. Both graph and query state live in memory. Regional extracts are the current target. The format is experimental and may require rebuilding from the PBF after upgrades.
+`build` sorts node references on disk next to the output (or in `--tmp-dir`). `--sort-mib` (default 256) budgets the sort buffers; the finished graph needs memory on top. A finished graph replaces the destination atomically. The graph format is experimental: rebuild from the PBF after upgrading. See [scale](docs/scale.md) for Germany measurements and Europe and planet projections.
 
 ### Routing coverage
 
-- Base speed estimates depend on road class, mode and numeric car speed limits, including directional limits and mph. A profile can add delays. There is no automatic traffic, elevation or signal model.
-- Access checks cover common mode, direction, one-way, roundabout, contraflow and barrier tags. Kerbs (`barrier=kerb`) never stop a pedestrian; a bike rolls over all but `kerb=raised`, a car only over `flush` or `lowered`. Walking prefers sidewalks and footways over the road beside them. Private access stays closed. Delivery access requires a delivery purpose. Destination-only streets can serve the start and end of a route. The built-in bike pushes where only walking is allowed (a profile file opts in) and crosses roads at pedestrian crossings. Regional laws and vehicle dimensions are not modeled.
-- Routing follows mapped lines and shared OSM nodes. It retains partial edges, disconnected networks, repeated refs and original way geometry. It does not infer a junction from a geometric crossing or route across open areas.
-- Turn-aware Dijkstra tracks the arrival arc and active restriction prefixes. It handles supported `no_*` and `only_*` relations with a via node or ordered via ways, including mode exceptions. Generic vehicle restrictions do not apply to walking. The importer does not infer legal turns from lane markings.
-- `missing_refs` counts omitted node references. The importer never draws a line across a missing reference. `conditional_objects` counts encountered conditional tags by object on nodes, highway ways and restriction relations. The router supports wet and basic weekday and time conditions. It excludes unresolved access, direction and speed movements, and keeps unresolved supported turn bans or obligations active. See [conditional coverage](docs/policies.md#trip-context).
-- `unresolved_restrictions` and `unsupported_restrictions` count incomplete or unrecognized relations. Only resolved sequences are enforced. Use `build --strict` to fail on any nonzero diagnostic. `validate` checks file integrity and structural consistency. It cannot certify completeness of the source data.
+- Speeds come from road class, mode and numeric speed limits, including directional limits and mph. A profile can add delays. There is no automatic traffic, elevation or traffic-signal model.
+- Access covers common mode, direction, one-way, roundabout, contraflow and barrier tags. Kerbs never stop a pedestrian; a bike rolls over all but `kerb=raised`, a car only over `flush` or `lowered`. Walking prefers sidewalks and footways over the road beside them. Private roads stay closed, delivery access needs a delivery purpose, and destination-only streets can serve the start and end of a route. Bikes cross roads at pedestrian crossings. Regional laws are not modelled.
+- Routing follows mapped lines and shared OSM nodes. It never infers a junction from lines that merely cross, and never routes across open areas.
+- Supported `no_*` and `only_*` turn restrictions with a via node or via ways are enforced, including mode exceptions. Generic vehicle restrictions do not apply to walking. Lane markings never create or remove legal turns.
+- The graph diagnostics count missing node references, conditional tags, and unresolved or unsupported restrictions. Only resolved restrictions are enforced; `build --strict` fails on any nonzero count. `validate` checks file integrity, not the completeness of the source data. See [conditional coverage](docs/policies.md#trip-context).
 
 ## Development
 
-```sh
-mise run check           # formatting, clippy, dependency checks and offline fixtures
-mise run smoke:monaco    # survey, compare two builds, route in all modes, check exports and A*
-mise run bench:romania   # measure a larger build and three Bucharest routes
-```
-
-The extract tasks need Python 3 on Linux or macOS and download missing data. The [benchmark harness](bench/measure.py) measures separate release CLI processes, including graph loading and index construction. It checks pinned survey counts when the source digest matches. To reuse an existing extract directly, run the following command.
+You need [mise](https://mise.jdx.dev/); it installs Rust and the other tools.
 
 ```sh
-python3 bench/measure.py data/in/romania.osm.pbf 26.0975,44.435 26.0874,44.446 --compare
+mise install
+cargo build --release --locked   # target/release/rustroute
+mise run check                   # formatting, clippy, dependency checks and tests
+mise run smoke:monaco            # compare builds, route in all modes, check exports and A*
+mise run bench:romania           # time a larger build and three Bucharest routes
 ```
 
-The [fixture generator](crates/rustroute-cli/tests/fixtures/generate.py) produces the synthetic PBF used by the integration tests. See [AGENTS.md](AGENTS.md) for the workspace layout.
+[AGENTS.md](AGENTS.md) explains how the code is organised and how to work on it.
 
 ## License and data
 
-The software is MIT licensed. Example extracts are from [Geofabrik](https://download.geofabrik.de/) and contain © OpenStreetMap contributors data under the [ODbL](https://www.openstreetmap.org/copyright). Preserve the required attribution when sharing maps or graph data.
+The software is MIT licensed. Extracts from [Geofabrik](https://download.geofabrik.de/) contain © OpenStreetMap contributors data under the [ODbL](https://www.openstreetmap.org/copyright). Keep the attribution when you share maps, routes or graphs made from them.
