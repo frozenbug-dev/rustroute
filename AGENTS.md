@@ -167,7 +167,13 @@ Most changes happen here. The modules, grouped by what they are for:
 
 ### `rustroute-osm`: from PBF to graph
 
-- `build.rs`: the build passes and `BuildOptions`.
+- `build.rs`: the whole PBF → graph conversion, behind one function, `build(path, &BuildOptions)`. It runs four steps:
+  1. **Read.** One pass over the PBF keeps routable ways (with their road class) and turn restriction relations, and writes every node and every way's node references into a sort.
+  2. **Join nodes.** Sorting by node ID puts each node's coordinates right before the references to it. This attaches coordinates to every reference and shows which nodes are shared by several ways, which become vertices.
+  3. **Segments.** A second sort puts the references back in way order. Each way is then cut into segments at its vertices, with the points in between kept as the segment's shape.
+  4. **Restrictions.** `restriction.rs` matches each restriction relation to the segments it names.
+
+  `BuildOptions` holds the memory budget for the two sorts (`--sort-mib`), the directory for temporary files, and `strict`, which fails the build if any input was missing or unresolved instead of only reporting it in the diagnostics.
 - `spill.rs`: the external sort, spilling sorted chunks to disk when they exceed `--sort-mib`.
 - `restriction.rs`: matches turn restriction relations to segments.
 - `survey.rs`, `lib.rs`: element counts and surveys for the `inspect` command.
