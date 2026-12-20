@@ -1,7 +1,7 @@
 //! Stop matrices and the evaluated state graph shared by exports and embedded solvers.
 use crate::{
     ArcId, Cancel, Coord, Policy, Snap, VertexId,
-    policy::Phase,
+    policy::{Approach, Phase},
     search::{Cost, Lean},
     spatial::Position,
 };
@@ -130,7 +130,9 @@ impl Policy<'_> {
     /// Legal first traversals for a trip that starts exactly at `vertex`.
     pub fn departures(&self, vertex: VertexId, mut f: impl FnMut(Transition)) {
         for &arc in self.graph.outgoing(vertex) {
-            if let Ok((metric, history, phase)) = self.transition(None, 0, Phase::Origin, arc) {
+            if let Ok((metric, history, phase)) =
+                self.transition(Approach::Start, 0, Phase::Origin, arc)
+            {
                 f(self.full(arc, history, phase, &metric));
             }
         }
@@ -143,9 +145,12 @@ impl Policy<'_> {
             return;
         }
         for &arc in self.graph.outgoing(head) {
-            if let Ok((metric, history, phase)) =
-                self.transition(Some(state.arc), state.history, state.phase, arc)
-            {
+            if let Ok((metric, history, phase)) = self.transition(
+                Approach::Junction(state.arc),
+                state.history,
+                state.phase,
+                arc,
+            ) {
                 f(self.full(arc, history, phase, &metric));
             }
         }

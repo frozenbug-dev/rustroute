@@ -25,7 +25,7 @@ target/release/rustroute route data/out/romania.rr --from 26.0707,44.4700 --to 2
 
 ## Steps
 
-- A route through via points (`--via`, or more than two `locations`) has one leg per pair of consecutive points. Each leg starts with `depart` and ends with `arrive`; the next leg's `depart` starts at the point where the previous `arrive` sits. Each leg is searched on its own, so the route may turn back at a via point where the network allows it.
+- A route through via points (`--via`, or more than two `locations`) has one leg per pair of consecutive points. Each leg starts with `depart` and ends with `arrive`. The search chooses the best legal approach to each via point for the trip as a whole. A via point can mark a legal turn back, and it preserves the incoming turn restrictions and access rules. Repeating a point gives a zero-length leg.
 - `geometry_range` gives inclusive indices into the route `geometry` (the whole route, also for later legs). Consecutive steps share their boundary point. The final `arrive` step has a zero-length range.
 - Maneuver types: `depart`, `turn`, `continue`, `new name`, `fork`, `roundabout` (with `exit`) and `arrive`. Modifiers are `straight`, `slight left|right`, `left|right`, `sharp left|right` and `uturn`. They come from the signed angle between the bearing in and the bearing out.
 - A junction becomes a step when the name changes, when the turn is not an obvious continuation (a turn of 45° or more, or another legal road within 35° of the chosen one), at forks between two similar legal roads, and at roundabout entries.

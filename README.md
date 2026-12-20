@@ -108,8 +108,8 @@ curl -s localhost:8091/route -d '{
 ```
 
 - `mode` is `car`, `bike` or `walk`.
-- `locations` holds the origin, up to 23 via points in order, and the destination (2 to 25 points; `--via LON,LAT`, repeatable, on the command line). Each pair is routed as its own leg, so `legs` and `snaps` have one entry per leg and per point.
-- `connected: true` only snaps to roads connected to the main network, which avoids "no path" from a point placed on an isolated road.
+- `locations` holds 2 to 25 points. Use `--via LON,LAT` once per intermediate point on the command line. The router finds one continuous route through all points in order, preserving turn restrictions, barriers and destination access. It returns one snap per point and, with `steps`, one leg per consecutive pair.
+- `connected: true` chooses snaps on one shared connected component for the entire route.
 - `steps: true` adds turn-by-turn directions; `lanes: true` adds the lane for every part of the route and the line drawn in it.
 - `profile` sets custom rules (see [routing policies](docs/policies.md)) and `depart_at` asks for the earliest arrival when leaving at that time.
 
@@ -269,7 +269,7 @@ The same variables apply; here `RUSTROUTE_OUT` defaults to `data/out`.
 
 ### How points are matched
 
-The router projects each point onto the nearest eligible road within `radius_m` (default 100). A disconnected path, one-way road or barrier can make that pair unreachable. With `connected`, it chooses the pair with the smallest total snap distance on a shared connected part of the network, keeping exact contacts fixed. Connectivity ignores direction and barriers, so a legal route may still be impossible. Check both reported snaps, especially around bridges, tunnels and parallel streets. Heading and level hints are not implemented.
+The router projects each point onto the nearest eligible road within `radius_m` (default 100). At least one direction must be open to the mode at departure. With `connected`, the router minimises total snap distance across all points on a shared component, keeping exact contacts fixed. Connectivity ignores direction, turns and barriers, so a legal route may still be impossible. Check the reported snaps, especially around bridges, tunnels and parallel streets. Heading and level hints are not implemented.
 
 ### Route fields
 

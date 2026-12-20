@@ -8,7 +8,7 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use rustroute_core::{
-    Cost, Graph, Mode, Policy, Profile, Route, TripContext,
+    Cancel, Cost, Graph, Mode, Policy, Profile, Route, TripContext,
     guidance::Step,
     lanes::LanePath,
     live::{Live, Report},
@@ -145,7 +145,7 @@ fn trip(args: &TripArgs) -> Result<()> {
     let request: Request = read_json(&args.request)?;
     let graph = Graph::open(&args.graph).context(Failure::GraphError)?;
     let live = args.live.pinned(&graph, &request.context)?;
-    let (response, plan) = answer(&graph, request, live.as_ref())?;
+    let (response, plan) = answer(&graph, request, live.as_ref(), &Cancel::default())?;
     if let Some(path) = &args.geojson {
         protect(&args.graph, path)?;
         write_json(fs::File::create(path)?, &plan)?;
@@ -172,6 +172,7 @@ pub(super) fn answer(
     graph: &Graph,
     mut request: Request,
     live: Option<&Arc<Live>>,
+    cancel: &Cancel,
 ) -> Result<(Value, Value)> {
     ensure!(request.schema == 1, "unsupported request schema");
     ensure!(
@@ -181,6 +182,12 @@ pub(super) fn answer(
     ensure!(!request.transfers.is_empty(), "no transfer points");
     let radius = request.radius_m.unwrap_or(100.);
     ensure!(radius.is_finite() && radius >= 0., "invalid snap radius");
+    ensure!(
+        request
+            .max_second_leg_m
+            .is_none_or(|m| m.is_finite() && m >= 0.),
+        "max_second_leg_m must be nonnegative"
+    );
     let vot = request.value_of_time_per_hour;
     ensure!(
         vot.is_none_or(|v| v.is_finite() && v > 0.),
@@ -195,8 +202,8 @@ pub(super) fn answer(
         p1.base == request.modes[0] && p2.base == request.modes[1],
         "profile bases must match modes"
     );
-    let first = attach(graph.policy(&p1, &request.context)?, live);
-    let second = attach(graph.policy(&p2, &request.context)?, live);
+    let first = attach(graph.policy(&p1, &request.context)?, live).with_cancel(cancel.clone());
+    let second = attach(graph.policy(&p2, &request.context)?, live).with_cancel(cancel.clone());
     let max = request.max_second_leg_m.map(|m| (m * 1000.).round() as u64);
     let plan = combined(
         &first,

@@ -10,8 +10,8 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use rustroute_core::{
-    Cancel, Coord, Coverage, Diagnostics, Graph, Mode, Policy, Profile, Route, RouteError, Snap,
-    Traversal, TripContext,
+    Cancel, Coord, Coverage, Diagnostics, Graph, Mode, Profile, Route, RouteError, Snap, Traversal,
+    TripContext,
     guidance::Step,
     lanes::{LaneChoice, LanePath},
     live::{Live, Report},
@@ -53,7 +53,7 @@ pub(super) struct RouteArgs {
     /// Maximum distance from each point to the network. Defaults to 100 m.
     #[arg(long)]
     radius_m: Option<f64>,
-    /// Prefer a pair of snaps in the same weakly connected component.
+    /// Snap all points to a single weakly connected component.
     #[arg(long)]
     connected: bool,
     /// Read a schema 1 routing profile. Defaults to the built-in mode.
@@ -82,7 +82,7 @@ pub(super) struct RouteArgs {
     horizon_min: Option<u32>,
     #[command(flatten)]
     typical: TypicalFlag,
-    /// Search algorithm. A* returns the same costs as Dijkstra and settles fewer states.
+    /// Search algorithm. A* falls back to Dijkstra for discounted snapshot weights.
     #[arg(long, value_parser = ["astar", "dijkstra"], default_value = "astar")]
     search: String,
     /// Write JSON to a file. Defaults to stdout.
@@ -108,8 +108,8 @@ pub(super) struct Request {
     /// Always 1.
     schema: u32,
     mode: Mode,
-    /// Origin, via points in order, and destination as `[longitude, latitude]` in WGS84 degrees:
-    /// 2 to 25 points. Each pair is routed as its own leg.
+    /// Supply 2 to 25 WGS84 `[longitude, latitude]` points in order. The route keeps
+    /// turn and access restrictions across via points and reports one leg per pair.
     #[schema(min_items = 2, max_items = 25)]
     locations: Vec<[f64; 2]>,
     /// How far a point may be snapped to the network, in metres. Defaults to 100.
@@ -121,7 +121,7 @@ pub(super) struct Request {
     /// Add the rules that applied to every traversal.
     #[serde(default)]
     explain: bool,
-    /// Snap only to arcs in the network's largest connected part.
+    /// Snap all points to a single weakly connected component.
     #[serde(default)]
     connected: bool,
     /// Add a leg with turn-by-turn steps, intersections and lane guidance.
@@ -380,15 +380,22 @@ pub(super) fn answer(
         }
     };
     let report = policy.live().map(|l| l.report().clone());
-    let legs = route_legs(
-        graph,
-        policy,
-        &profile,
-        &request,
-        &points,
-        prediction.is_some(),
-        options,
-    )?;
+    let legs = policy
+        .route_through(
+            &points,
+            radius,
+            request.connected,
+            options.explain || request.explain,
+            &options.cancel,
+        )
+        .context(Failure::SearchError)?
+        .into_iter()
+        .map(|route| Routed {
+            lanes: request.lanes.then(|| policy.lane_path(&route)),
+            steps: request.steps.then(|| policy.directions(&route)),
+            route,
+        })
+        .collect();
     let joined = join(legs);
     let response = Response {
         lanes: joined.lanes.as_ref().map(|p| Lanes {
@@ -433,75 +440,6 @@ pub(super) fn answer(
     Ok(serde_json::to_value(&response)?)
 }
 
-/// Routes each pair of consecutive points as its own leg. With `timed` (a departure-time
-/// request) each leg leaves when the previous one arrived.
-fn route_legs(
-    graph: &Graph,
-    policy: &Policy<'_>,
-    profile: &Profile,
-    request: &Request,
-    points: &[Coord],
-    timed: bool,
-    options: &Options,
-) -> Result<Vec<Routed>> {
-    let radius = request.radius_m.unwrap_or(100.);
-    let mut legs = Vec::with_capacity(points.len() - 1);
-    for (i, pair) in points.windows(2).enumerate() {
-        let shifted;
-        let leg_policy = if timed && i > 0 {
-            let elapsed_ms = legs.iter().map(|l: &Routed| l.route.duration_ms).sum();
-            shifted = later_policy(graph, profile, request, elapsed_ms, options)?;
-            &shifted
-        } else {
-            policy
-        };
-        let route = leg_policy
-            .route_until(
-                pair[0],
-                pair[1],
-                radius,
-                request.connected,
-                options.explain || request.explain,
-                &options.cancel,
-            )
-            .context(Failure::SearchError)?;
-        legs.push(Routed {
-            lanes: request.lanes.then(|| leg_policy.lane_path(&route)),
-            steps: request.steps.then(|| leg_policy.directions(&route)),
-            route,
-        });
-    }
-    Ok(legs)
-}
-
-/// The policy for a departure-time leg that starts `elapsed_ms` after the request's departure.
-/// Live observations still stop at the request's own horizon.
-fn later_policy<'g>(
-    graph: &'g Graph,
-    profile: &Profile,
-    request: &Request,
-    elapsed_ms: u64,
-    options: &Options,
-) -> Result<Policy<'g>> {
-    let at = request.depart_at.as_deref().context("missing depart_at")?;
-    let (depart, horizon_ms) = rustroute_core::predict::departure(at, request.horizon_min)?;
-    let leave = depart.checked_add(jiff::SignedDuration::from_millis(elapsed_ms as i64))?;
-    let horizon_min = (horizon_ms.saturating_sub(elapsed_ms) / 60_000) as u32;
-    let mut context = request.context.clone();
-    context.instant = None;
-    let prediction = prepare(
-        graph,
-        request.mode,
-        (Some(&leave.to_string()), Some(horizon_min)),
-        &mut context,
-        &options.sources,
-    )?;
-    Ok(
-        own_policy(graph, profile, &context, prediction.as_ref(), None)?
-            .with_acceleration(options.astar),
-    )
-}
-
 /// One leg as routed, with its lanes and steps when asked for.
 struct Routed {
     route: Route,
@@ -525,6 +463,7 @@ struct Joined {
 /// Joins legs into one route. A leg starts where the previous one ended, so that shared point is
 /// kept once, and each leg's step geometry indices move to count in the joined geometry.
 fn join(legs: Vec<Routed>) -> Joined {
+    let stationary = legs.iter().all(|l| l.route.trace.is_empty());
     let mut out = Joined {
         distance_mm: 0,
         duration_ms: 0,
@@ -559,7 +498,11 @@ fn join(legs: Vec<Routed>) -> Joined {
             }
             _ => None,
         };
-        if let Some(lanes) = leg.lanes {
+        // A repeated waypoint has no lane and must not pull the offset line
+        // back to the road centre.
+        if let Some(lanes) = leg.lanes
+            && (!lanes.traversals.is_empty() || (stationary && i == 0))
+        {
             let all = out.lanes.get_or_insert_with(|| LanePath {
                 traversals: Vec::new(),
                 geometry: Vec::new(),

@@ -129,6 +129,7 @@ pub struct Explanation {
 #[derive(Debug)]
 struct Class {
     access: Access,
+    pushes: [bool; 2],
     mask: u64,
     /// Base weight factor of the mode, in `profile::SCALE` units.
     bias: u64,
@@ -211,8 +212,7 @@ pub struct Policy<'g> {
     coverage: Coverage,
     live: Option<Arc<Live>>,
     pub(super) prediction: Option<Arc<crate::predict::Prediction>>,
-    push: Option<PushTable>,
-    top_speed: OnceLock<u8>,
+    push: Option<crate::Push>,
     /// Use A* towards the target for single routes. Matrices always run Dijkstra.
     pub(super) accelerate: bool,
     pub(super) cancel: Cancel,
@@ -237,14 +237,6 @@ impl Cancel {
     }
 }
 
-/// Where a bike may be pushed: walking pace per class and direction, 0 where not allowed.
-#[derive(Debug)]
-struct PushTable {
-    classes: Vec<[u8; 2]>,
-    speed: u8,
-    dismount_ms: u64,
-}
-
 /// Pushing follows pedestrian access, except where a road explicitly bans bicycles.
 /// Steps without a ramp are slower: the bike is carried.
 fn push_speed(facts: &Facts, speed: u8) -> u8 {
@@ -263,6 +255,62 @@ fn push_speed(facts: &Facts, speed: u8) -> u8 {
         return if ramp { speed.min(3) } else { 1 };
     }
     speed
+}
+
+/// Resolve ride and push together so snaps, search and explanations agree on
+/// the effective speed and access in each direction.
+fn class_access(
+    facts: &Facts,
+    profile: &Profile,
+    snapshot: &crate::condition::Snapshot,
+) -> (Access, [bool; 2]) {
+    let pairs = access::pairs(facts);
+    let tags = Tags(&pairs);
+    let mut access = tags.resolve(profile.base, snapshot, false);
+    let mut pushes = [false; 2];
+    if let Some(p) = profile.push
+        && access.speed.contains(&0)
+    {
+        let speed = push_speed(facts, p.speed_kph);
+        let walk = tags.resolve(Mode::Walk, snapshot, false);
+        for (dir, pushing) in pushes.iter_mut().enumerate() {
+            if access.speed[dir] != 0 || access.unresolved[dir] || speed == 0 {
+                continue;
+            }
+            access.unresolved[dir] = walk.unresolved[dir];
+            if walk.speed[dir] != 0 {
+                access.speed[dir] = speed;
+                access.destination[dir] = walk.destination[dir];
+                *pushing = true;
+            }
+        }
+    }
+    (access, pushes)
+}
+
+/// Profile turn rules apply to any reversal. Live turn observations refer to
+/// a specific junction, which a rider turning back mid-segment never reaches.
+#[derive(Clone, Copy)]
+pub(super) enum Approach {
+    Start,
+    Junction(ArcId),
+    TurnBack(ArcId),
+}
+
+impl Approach {
+    fn incoming(self) -> Option<ArcId> {
+        match self {
+            Self::Start => None,
+            Self::Junction(a) | Self::TurnBack(a) => Some(a),
+        }
+    }
+
+    pub(super) fn junction(self) -> Option<ArcId> {
+        match self {
+            Self::Junction(a) => Some(a),
+            Self::Start | Self::TurnBack(_) => None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -287,10 +335,11 @@ impl Graph {
         let mut coverage = Coverage::default();
         let mut classes = Vec::with_capacity(self.data.classes.len());
         for (facts, _) in &self.data.classes {
-            let access = Tags(&access::pairs(facts)).resolve(mode, &snapshot, false);
+            let (access, pushes) = class_access(facts, profile, &snapshot);
             coverage.unresolved_classes += usize::from(access.unresolved.contains(&true));
             classes.push(Class {
                 access,
+                pushes,
                 mask: program.class(facts),
                 bias: bias(mode, facts),
             });
@@ -346,7 +395,6 @@ impl Graph {
                 RouteError::IncompleteCoverage
             );
         }
-        let push = profile.push.map(|p| self.push_table(p, &snapshot));
         let turns = if inactive.is_empty() {
             None
         } else {
@@ -370,34 +418,10 @@ impl Graph {
             coverage,
             live: None,
             prediction: None,
-            push,
-            top_speed: OnceLock::new(),
+            push: profile.push,
             accelerate: true,
             cancel: Cancel::default(),
         })
-    }
-
-    fn push_table(&self, p: crate::Push, snapshot: &crate::condition::Snapshot) -> PushTable {
-        PushTable {
-            classes: self
-                .data
-                .classes
-                .iter()
-                .map(|(facts, _)| {
-                    let walk = Tags(&access::pairs(facts)).resolve(Mode::Walk, snapshot, false);
-                    let speed = push_speed(facts, p.speed_kph);
-                    [0, 1].map(|d| {
-                        if walk.unresolved[d] || walk.speed[d] == 0 {
-                            0
-                        } else {
-                            speed
-                        }
-                    })
-                })
-                .collect(),
-            speed: p.speed_kph,
-            dismount_ms: u64::from(p.dismount_ms),
-        }
     }
 
     pub(super) fn default_policy(&self, mode: Mode) -> Policy<'_> {
@@ -472,106 +496,73 @@ impl Policy<'_> {
     }
 
     pub(super) fn eligible(&self, id: SegmentId) -> bool {
-        if let Some(live) = &self.live
-            && live.closed(id.arc(false), self.mode)
-            && live.closed(id.arc(true), self.mode)
+        let segment = &self.graph.segments()[id.0 as usize];
+        if self.program.has_bans {
+            return [false, true].into_iter().any(|rev| {
+                let arc = id.arc(rev);
+                self.prediction.as_ref().is_none_or(|p| !p.closed(arc, 0)) && self.usable(None, arc)
+            });
+        }
+        let speeds = if segment.class == 0 {
+            [false, true].map(|rev| self.unclassified(id.arc(rev)).0)
+        } else {
+            self.classes[segment.class as usize - 1].access.speed
+        };
+        // A closure and a one-way rule can each remove a different direction.
+        speeds.into_iter().enumerate().any(|(dir, speed)| {
+            let arc = id.arc(dir == 1);
+            speed != 0
+                && !self.closed(arc)
+                && self.prediction.as_ref().is_none_or(|p| !p.closed(arc, 0))
+        })
+    }
+
+    fn closed(&self, arc: ArcId) -> bool {
+        self.live.as_ref().is_some_and(|l| l.closed(arc, self.mode))
+    }
+
+    /// Departure-time queries always minimise time. A discounted snapshot weight can
+    /// round to zero even on long segments, so use Dijkstra for those profiles.
+    pub(super) fn time_bound_applies(&self) -> bool {
+        self.accelerate && (self.prediction.is_some() || !self.program.discounts_weight())
+    }
+
+    /// Legacy graphs and synthetic segments have speed rows but no class.
+    fn unclassified(&self, arc: ArcId) -> (u8, bool) {
+        let speeds = self.graph.segment(arc).speeds[usize::from(arc.reverse())];
+        let base = speeds[self.mode as usize];
+        if base == 0
+            && speeds[Mode::Walk as usize] != 0
+            && let Some(p) = self.push
         {
-            return false;
-        }
-        if self.pushable(id.arc(false)).is_some() || self.pushable(id.arc(true)).is_some() {
-            return true;
-        }
-        // Preferences, caps and delays cannot change whether a point is snappable.
-        if !self.program.has_bans {
-            let segment = &self.graph.segments()[id.0 as usize];
-            return if segment.class == 0 {
-                segment.speeds.iter().any(|d| d[self.mode as usize] != 0)
-            } else {
-                self.classes[segment.class as usize - 1].access.speed != [0, 0]
-            };
-        }
-        self.movement(None, id.arc(false)).is_ok() || self.movement(None, id.arc(true)).is_ok()
-    }
-
-    /// Bounds for an admissible A* potential: millimetres per millisecond at the fastest
-    /// possible speed, and the smallest weight per millisecond.
-    pub(super) fn search_bounds(&self) -> (f64, f64) {
-        let top = *self.top_speed.get_or_init(|| {
-            let classes = self
-                .classes
-                .iter()
-                .map(|c| c.access.speed[0].max(c.access.speed[1]));
-            let unclassified = self
-                .graph
-                .segments()
-                .iter()
-                .filter(|s| s.class == 0)
-                .map(|s| s.speeds[0][self.mode as usize].max(s.speeds[1][self.mode as usize]));
-            let push = self.push.as_ref().map(|p| p.speed);
-            classes
-                .chain(unclassified)
-                .chain(push)
-                .max()
-                .unwrap_or(1)
-                .max(1)
-        });
-        let (speed, weight) = self.program.bounds();
-        // km/h to mm per ms.
-        (f64::from(top) * speed / 3.6, weight)
-    }
-
-    /// Walking pace for pushing a bike along `arc`, if the profile allows it there.
-    fn pushable(&self, arc: ArcId) -> Option<u8> {
-        let push = self.push.as_ref()?;
-        let s = self.graph.segment(arc);
-        let dir = usize::from(arc.reverse());
-        let speed = if s.class == 0 {
-            if s.speeds[dir][Mode::Walk as usize] == 0 {
-                0
-            } else {
-                push.speed
-            }
+            (p.speed_kph, true)
         } else {
-            push.classes[s.class as usize - 1][dir]
-        };
-        (speed != 0).then_some(speed)
+            (base, false)
+        }
     }
 
-    /// The bike is pushed along `arc`: riding is not allowed there, walking is.
     pub(super) fn pushes(&self, arc: ArcId) -> bool {
-        if self.push.is_none() {
-            return false;
-        }
         let s = self.graph.segment(arc);
-        let dir = usize::from(arc.reverse());
-        let ride = if s.class == 0 {
-            s.speeds[dir][self.mode as usize]
+        if s.class == 0 {
+            self.unclassified(arc).1
         } else {
-            let class = &self.classes[s.class as usize - 1];
-            if class.access.unresolved[dir] {
-                0
-            } else {
-                class.access.speed[dir]
-            }
-        };
-        ride == 0 && self.pushable(arc).is_some()
+            self.classes[s.class as usize - 1].pushes[usize::from(arc.reverse())]
+        }
     }
 
     /// Whether this mode may take `arc` after `incoming`, ignoring turn restrictions.
     pub(crate) fn usable(&self, incoming: Option<ArcId>, arc: ArcId) -> bool {
-        self.movement(incoming, arc).is_ok()
+        self.movement(incoming.map_or(Approach::Start, Approach::Junction), arc)
+            .is_ok()
     }
 
-    fn movement(&self, incoming: Option<ArcId>, arc: ArcId) -> Result<Movement, Denied> {
+    fn movement(&self, approach: Approach, arc: ArcId) -> Result<Movement, Denied> {
+        let incoming = approach.incoming();
         let s = self.graph.segment(arc);
         let dir = usize::from(arc.reverse());
-        let (base, destination, mask, bias) = if s.class == 0 {
-            (
-                s.speeds[dir][self.mode as usize],
-                false,
-                self.unknown_mask,
-                profile::SCALE,
-            )
+        let (base, destination, pushing, mask, bias) = if s.class == 0 {
+            let (base, pushing) = self.unclassified(arc);
+            (base, false, pushing, self.unknown_mask, profile::SCALE)
         } else {
             let class = &self.classes[s.class as usize - 1];
             if class.access.unresolved[dir] {
@@ -580,42 +571,32 @@ impl Policy<'_> {
             (
                 class.access.speed[dir],
                 class.access.destination[dir],
+                class.pushes[dir],
                 class.mask,
                 class.bias,
             )
         };
-        if self.live.as_ref().is_some_and(|l| l.closed(arc, self.mode)) {
+        if self.closed(arc) {
             return Err(Denied::Closed);
         }
         if base == 0 {
-            let speed = self.pushable(arc).ok_or(Denied::Access)?;
-            // Dismounting costs once per pushed stretch.
-            let continued = incoming.is_some_and(|p| self.pushes(p));
-            return Ok(Movement {
-                metric: Metric {
-                    speed: u64::from(speed) * profile::SCALE,
-                    weight: profile::SCALE,
-                    delay: 0,
-                    penalty: if continued {
-                        0
-                    } else {
-                        self.push.as_ref().map_or(0, |p| p.dismount_ms)
-                    },
-                },
-                destination: false,
-                base: speed,
-                mask: 0,
-            });
+            return Err(Denied::Access);
         }
         let mask = mask | self.program.dynamic(self.graph, incoming, arc);
         let mut metric = self
             .program
             .apply(mask, base)
             .ok_or(Denied::Profile(mask))?;
-        metric.weight = profile::multiply(metric.weight, bias);
+        if pushing {
+            if !incoming.is_some_and(|p| self.pushes(p)) {
+                metric.penalty += self.push.map_or(0, |p| u64::from(p.dismount_ms));
+            }
+        } else {
+            metric.weight = profile::multiply(metric.weight, bias);
+        }
         if let Some(live) = &self.live {
             metric.speed = live.speed(self.graph, arc, self.mode, metric.speed).max(1);
-            if let Some(prev) = incoming
+            if let Some(prev) = approach.junction()
                 && let Some(turn) = live.turn(prev, arc, self.mode)
             {
                 metric.delay += turn.map_err(|()| Denied::Closed)?;
@@ -631,7 +612,7 @@ impl Policy<'_> {
 
     pub(super) fn transition(
         &self,
-        incoming: Option<ArcId>,
+        approach: Approach,
         history: u32,
         phase: Phase,
         arc: ArcId,
@@ -640,7 +621,7 @@ impl Policy<'_> {
             .turns()
             .step(history, arc, self.mode)
             .ok_or(Denied::Restriction)?;
-        let movement = self.movement(incoming, arc)?;
+        let movement = self.movement(approach, arc)?;
         let next_phase = phase
             .advance(movement.destination)
             .ok_or(Denied::Destination)?;
@@ -649,19 +630,19 @@ impl Policy<'_> {
 
     pub(super) fn explain(
         &self,
-        incoming: Option<ArcId>,
+        approach: Approach,
         history: u32,
         phase: Phase,
         arc: ArcId,
         start: u32,
     ) -> Explanation {
-        let movement = self.movement(incoming, arc).expect("routed movement");
+        let movement = self.movement(approach, arc).expect("routed movement");
         // Replay only junctions along the chosen path, without keeping an exploration log.
         let s = self.graph.segment(arc);
         let mut rejected = Vec::new();
         if start == if arc.reverse() { s.length_mm } else { 0 } {
             for &candidate in self.graph.outgoing(s.ends(arc.reverse()).0) {
-                if let Err(denial) = self.transition(incoming, history, phase, candidate) {
+                if let Err(denial) = self.transition(approach, history, phase, candidate) {
                     rejected.push(Rejection {
                         arc: candidate,
                         way: self.graph.segment(candidate).span.way,
@@ -677,7 +658,9 @@ impl Policy<'_> {
         let metric = movement.metric;
         Explanation {
             facts: self.graph.facts(arc.segment()).cloned().unwrap_or_default(),
-            turn: incoming.and_then(|prev| profile::turn(self.graph, prev, arc)),
+            turn: approach
+                .incoming()
+                .and_then(|prev| profile::turn(self.graph, prev, arc)),
             rules: self.program.ids(movement.mask),
             rejected,
             destination_only: movement.destination,

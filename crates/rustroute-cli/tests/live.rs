@@ -244,3 +244,129 @@ fn closures_speeds_turns_and_weather_follow_the_pinned_revision() {
     let (_, status) = run(&["live", "status", "--store", s]);
     assert_eq!(status["revisions"].as_array().unwrap().len(), 6);
 }
+
+#[test]
+fn snapping_skips_a_closed_one_way_and_pushing_obeys_turn_closures() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = graph(dir.path());
+    let store = dir.path().join("live");
+    let s = store.to_str().unwrap();
+    publish(
+        dir.path(),
+        s,
+        &json!([
+            {"id":"closed","type":"closure","modes":["car"],"way":10,"direction":"forward"},
+            {"id":"push","type":"turn_closure","modes":["bike"],"from_way":240,"via_node":241,"to_way":241}
+        ]),
+    );
+    let query = |mode: &str, from: &str, to: &str| {
+        let (ok, r) = run(&[
+            "route",
+            g.to_str().unwrap(),
+            "--live",
+            s,
+            "--live-at",
+            DURING,
+            "--from",
+            from,
+            "--to",
+            to,
+            "--mode",
+            mode,
+            "--connected",
+            "--radius-m",
+            "60",
+        ]);
+        assert!(ok, "{r}");
+        r["trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["span"]["way"].as_i64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(query("car", "0.0005,0", "0.003,0"), [12, 13, 14]);
+    assert_eq!(query("bike", "0.240,0", "0.243,0"), [240, 243, 242]);
+}
+
+#[test]
+fn a_via_point_keeps_the_exact_forecast_horizon() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = graph(dir.path());
+    let store = dir.path().join("live");
+    let s = store.to_str().unwrap();
+    publish(
+        dir.path(),
+        s,
+        &json!([
+            {"id":"soon","type":"closure","way":202,"direction":"forward","valid_from":"2026-12-19T08:00:20Z"}
+        ]),
+    );
+    let request = dir.path().join("timed.json");
+    // The first leg takes 13.343 s. Way 202 is reached after 40 s, inside the original minute.
+    fs::write(
+        &request,
+        json!({"schema":1,"mode":"car","locations":[[0.2,0],[0.201,0],[0.206,0]],
+        "context":{"timezone":"UTC"},"depart_at":ISSUED,"horizon_min":1})
+        .to_string(),
+    )
+    .unwrap();
+    let check = || {
+        let (ok, out) = run(&[
+            "route",
+            g.to_str().unwrap(),
+            "--live",
+            s,
+            "--request",
+            request.to_str().unwrap(),
+        ]);
+        assert!(!ok);
+        assert_eq!(out["error"]["code"], "no_path");
+    };
+    check();
+    // The observation expires before the via point. FIFO keeps a closure in
+    // effect once it starts, including on the other side of a leg boundary.
+    publish(
+        dir.path(),
+        s,
+        &json!([
+            {"id":"soon","delete":true},
+            {"id":"early","type":"turn_closure","from_way":200,"via_node":201,"to_way":202,
+             "valid_from":"2026-12-19T08:00:05Z","valid_until":"2026-12-19T08:00:10Z"}
+        ]),
+    );
+    check();
+}
+
+#[test]
+fn mid_segment_reversal_does_not_visit_the_closed_junction_ahead() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = graph(dir.path());
+    let store = dir.path().join("live");
+    let s = store.to_str().unwrap();
+    publish(
+        dir.path(),
+        s,
+        &json!([{"id":"turn","type":"turn_closure","from_way":70,"via_node":70,"to_way":70}]),
+    );
+    let path = dir.path().join("route.json");
+    let mut req = json!({"schema":1,"mode":"car","explain":true,"context":{"instant":ISSUED,"timezone":"UTC"},
+        "locations":[[0.0708,0],[0.0705,0],[0.0708,0]]});
+    for timed in [false, true] {
+        if timed {
+            req["depart_at"] = json!(ISSUED);
+        }
+        fs::write(&path, req.to_string()).unwrap();
+        let (ok, out) = run(&[
+            "route",
+            g.to_str().unwrap(),
+            "--live",
+            s,
+            "--request",
+            path.to_str().unwrap(),
+        ]);
+        assert!(ok, "{out}");
+        assert_eq!(out["trace"][1]["explanation"]["turn"], "uturn");
+        assert!(out["distance_mm"].as_u64().unwrap() < 67_000);
+    }
+}

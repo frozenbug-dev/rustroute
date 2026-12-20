@@ -474,3 +474,149 @@ fn capacity_errors_name_the_overflowing_table() {
         ]
     );
 }
+
+#[test]
+fn rounded_short_arcs_do_not_overestimate_the_remaining_weight() {
+    for (speed, factor, n, dx, dy, best) in
+        [(105, 1., 6, 17, 4, 38), (30, 0.001, 9, 1000, 1150, 11)]
+    {
+        let mut b = GraphBuilder::default();
+        let start = vertex(&mut b, 1, 0, 0);
+        let mut prev = start;
+        for i in 0..=n {
+            let y = if speed == 105 {
+                (dy - i).max(0)
+            } else {
+                (f64::from(dy * (n - i)) / f64::from(n)).round() as i32
+            };
+            let next = vertex(&mut b, i64::from(i + 2), i * dx, y);
+            link(&mut b, prev, next, i64::from(i + 2), speed);
+            prev = next;
+        }
+        link(&mut b, start, prev, 1, speed);
+        let g = b.build().unwrap();
+        let profile: Profile = serde_json::from_value(serde_json::json!({"schema":1,"base":"car",
+            "rules":[{"when":{"field":"highway","missing":true},"weight_factor":factor}]}))
+        .unwrap();
+        let stops = [start, prev].map(|v| g.vertices()[v.0 as usize].coord);
+        let p = g.policy(&profile, &TripContext::default()).unwrap();
+        let m = p.matrix(&stops, &[0], &[1], 0.).unwrap().cells[0][0]
+            .cost
+            .unwrap();
+        assert_eq!(m.weight, best);
+        let r = p.route_vertices(start, prev, false).unwrap();
+        assert_eq!(
+            (r.weight, r.duration_ms, r.distance_mm),
+            (m.weight, m.ms, m.mm)
+        );
+    }
+}
+
+#[test]
+fn distance_limit_keeps_shorter_approaches_after_the_paths_merge() {
+    // All coordinates are on one line apart from the cheaper detour over vertex 3.
+    // Both routes must traverse 4->5 before the remaining distance matters.
+    let mut b = GraphBuilder::default();
+    let v: Vec<_> = [
+        (-1000, 0),
+        (0, 0),
+        (5000, 2100),
+        (10000, 0),
+        (10100, 0),
+        (12000, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (x, y))| vertex(&mut b, i as i64 + 1, x, y))
+    .collect();
+    link(&mut b, v[0], v[1], 1, 30);
+    for (i, (a, z, speed)) in [(1, 2, 5), (2, 3, 5), (1, 3, 3), (3, 4, 5), (4, 5, 5)]
+        .into_iter()
+        .enumerate()
+    {
+        b.segment(
+            v[a],
+            v[z],
+            Span {
+                way: i as i64 + 2,
+                first: 0,
+                last: 1,
+            },
+            &[],
+            [[0, 0, speed], [0; 3]],
+        )
+        .unwrap();
+    }
+    let g = b.build().unwrap();
+    let pos = |i: usize| g.vertices()[v[i].0 as usize].coord;
+    let first = g.default_policy(Mode::Car);
+    let walk = g.default_policy(Mode::Walk);
+    let plan = |limit| {
+        trip::combined(
+            &first,
+            &walk,
+            pos(0),
+            pos(5),
+            &[trip::TransferPoint {
+                id: "p".into(),
+                location: pos(1),
+                dwell_ms: 0,
+                cost_weight: 0,
+                available: true,
+            }],
+            1.,
+            limit,
+        )
+    };
+    let unrestricted = plan(None).unwrap();
+    assert!(unrestricted.legs[1].distance_mm > 140_000);
+    let bounded = plan(Some(140_000)).unwrap();
+    let leg = &bounded.legs[1];
+    assert_eq!(
+        leg.trace.iter().map(|s| s.span.way).collect::<Vec<_>>(),
+        [4, 5, 6]
+    );
+    assert!(leg.distance_mm < 140_000);
+    assert_eq!(bounded.candidates[0].second.unwrap().mm, leg.distance_mm);
+    assert!(plan(Some(leg.distance_mm)).is_ok());
+    assert!(plan(Some(leg.distance_mm - 1)).is_err());
+}
+
+#[test]
+fn pushing_preserves_destination_access_and_imported_ramp_tags() {
+    let mut b = GraphBuilder::default();
+    let v: Vec<_> = (0..=4)
+        .map(|i| vertex(&mut b, i64::from(i), i * 1000, 0))
+        .collect();
+    for (i, tags) in [
+        vec![("highway", "residential")],
+        vec![("highway", "footway"), ("access", "destination")],
+        vec![("highway", "residential")],
+        vec![("highway", "steps"), ("ramp:bicycle", "yes")],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let class = b.add_class(access::Tags(&tags).facts()).unwrap();
+        b.classified_segment(
+            v[i],
+            v[i + 1],
+            Span {
+                way: i as i64 + 1,
+                first: 0,
+                last: 1,
+            },
+            &[],
+            class,
+        )
+        .unwrap();
+    }
+    let g = b.build().unwrap();
+    let p = g.default_policy(Mode::Bike);
+    assert!(p.route_vertices(v[0], v[3], false).is_err());
+    let end = p.route_vertices(v[0], v[2], true).unwrap();
+    assert!(end.trace[1].push);
+    assert!(end.trace[1].explanation.as_ref().unwrap().destination_only);
+    let steps = p.route_vertices(v[3], v[4], true).unwrap();
+    assert_eq!(steps.trace[0].explanation.as_ref().unwrap().base_kph, 3);
+}

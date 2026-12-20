@@ -223,15 +223,8 @@ fn fixed(value: Option<f64>, max: f64) -> Result<u64> {
 }
 
 impl Program {
-    /// The largest speed factor and the smallest weight factor any combination of rules can
-    /// produce, for admissible search bounds.
-    pub(super) fn bounds(&self) -> (f64, f64) {
-        let (mut speed, mut weight) = (1., 1.);
-        for a in self.actions.iter().filter(|a| !a.forbid) {
-            speed *= (a.speed as f64 / SCALE as f64).max(1.);
-            weight *= (a.weight as f64 / SCALE as f64).min(1.);
-        }
-        (speed, weight)
+    pub(super) fn discounts_weight(&self) -> bool {
+        self.actions.iter().any(|a| a.weight < SCALE)
     }
 }
 

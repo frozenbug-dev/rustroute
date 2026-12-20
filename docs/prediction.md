@@ -67,10 +67,10 @@ The search is Dijkstra (or A*) on arrival time. That is exact when every arc's a
 - **Turn delays** from live data never let a later arrival leave earlier. A vehicle arriving just before a queue clears leaves no later than one arriving after.
 - **Live observations** apply inside the horizon. A speed observed now says little about the road in three hours, so after the horizon only typical speeds and the profile apply. Closures seen inside the horizon stay closed.
 - **OSM time conditions** (see [conditional coverage](policies.md#trip-context)) are evaluated once, at departure. The response says so with `"conditions_at": "departure"`. Evaluating them at each traversal is open.
-- **Via points** split the route into legs, and each leg departs when the previous one arrives. Its OSM time conditions are evaluated at its own departure, and live observations still stop at the request's horizon, counted from the first departure.
+- **Via points** share one departure, live revision and forecast horizon. The clock advances by the exact elapsed milliseconds across all legs. OSM conditions stay fixed at the original departure. Passing a via point partway along a road keeps the original entry time and charges entry delays once.
 - **Preferences** do not steer departure-time routes: the objective is arrival time. Profile speed factors, caps and delays still shape travel time. Weight factors and penalties do not, because minimising them together with arrival needs several labels per state.
 
-All inputs only lower speeds, so the A* bound (straight-line distance at the top profile speed) stays admissible. Departure-time routes keep A*.
+Live observations and typical patterns can only lower speeds. A* uses a lower bound for each remaining leg that accounts for rounding on short segments.
 
 ## Tests
 

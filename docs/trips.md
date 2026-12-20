@@ -13,8 +13,8 @@ The built-in bike pushes by default (4 km/h, 15 s per dismount), so a short gap 
 Where riding is not allowed but walking is, the bike is pushed at `speed_kph`. Each pushed stretch costs `dismount_ms` once, when the rider dismounts. Pushing follows pedestrian access, with these exceptions:
 
 - A road that explicitly bans bicycles (`bicycle=no` on anything that is not a footway, path, pedestrian street, sidewalk, corridor or living street) stays closed.
-- Steps without a bicycle ramp drop to 1 km/h, because the bike is carried.
-- Turn restrictions for bicycles still apply.
+- Steps with `ramp:bicycle=yes`, `ramp=yes` or `ramp:stroller=yes` allow up to 3 km/h. Other steps drop to 1 km/h because the bike is carried. Rebuild older graphs from the PBF to pick up ramp tags.
+- Bicycle turn restrictions, profile rules and live observations still apply. A walkway with destination-only access can serve an endpoint and cannot provide a shortcut between public roads.
 
 Pushed traversals carry `"push": true` in the trace. The directions add `dismount` and `remount` steps:
 
@@ -40,10 +40,10 @@ target/release/rustroute trip data/out/romania.rr --request examples/trip/old-to
 
 - `modes`: the vehicle (car or bike), then the mode after the transfer, usually walk.
 - `transfers`: candidate points with `park_s` (time to park and leave; adds to duration and weight), `fee` (converted to weight with `value_of_time_per_hour`) and `available` (from an availability snapshot).
-- `max_second_leg_m`: limits the walk.
+- `max_second_leg_m` sets a nonnegative distance limit on the second leg. If the cheapest route is too long, the router looks for the cheapest one that fits. A transfer is `too_far` only if no route fits.
 - `profiles`, `context`, `steps` and `lanes` work as for routes, and `--live` applies to both legs.
 
-The trip is a layered graph with a single irreversible transition. The two layers meet only at the transfer points, so the optimum is the minimum over points of `first(origin → point) + transfer + second(point → destination)`. Both terms come from one many-target search per leg, the same search that answers routes. The chosen legs are then routed and must match the priced cells exactly, or the request fails. Every candidate is reported with its status (`ok`, `unavailable`, `no_snap`, `unreachable` or `too_far`) and its costs, so a frontend can show the alternatives.
+The router minimises `first(origin → point) + transfer + second(point → destination)` over the available transfer points. It prices both legs with matrices. Where the second leg exceeds the distance limit, a separate search keeps shorter alternatives even when they cost more. The returned legs must match the priced costs exactly. Every candidate has a status (`ok`, `unavailable`, `no_snap`, `unreachable` or `too_far`) and the available costs.
 
 The response names the transfer, totals both legs and records custody: `"vehicle": {"mode": "car", "left_at": "unirii"}`. The vehicle stays where it was left; a later trip must start from there to use it.
 

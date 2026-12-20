@@ -29,7 +29,7 @@ The response is row-major over `sources` × `destinations`. `weight`, `duration_
 
 A request that fails as a whole (bad schema, unreadable graph) exits nonzero with a [schema 1 error](../schemas/route-error-v1.json). It never returns a matrix full of nulls.
 
-`stop_behavior` must be `reset_at_service`. Each leg starts without turn history, as at a depot or service stop where the vehicle can leave in any legal direction. Chaining two legs at a through waypoint can hide an illegal turn at the joint, so replay the chosen sequence with `rustroute route` if that matters. The [OR-Tools example](#or-tools-example) does that.
+`stop_behavior` must be `reset_at_service`. Each matrix leg starts without turn history, as at a depot or service stop where the vehicle can leave in any legal direction. For a continuous route through intermediate points, pass the ordered sequence to `rustroute route` using `--via` or `locations` so turn restrictions apply across the entire route.
 
 Each stop is snapped once to the nearest eligible road, as in a route without `--connected`, so a stop next to a private compound can land on an isolated island and show up as `unreachable` from everywhere. One many-target search runs per source, in parallel, and stops as soon as every destination is settled. An unreachable destination makes that source explore its whole component, so each worker thread keeps about 24 bytes per arc of reusable scratch: roughly 100 MB for Romania. Set `RAYON_NUM_THREADS` to bound it. Requests are limited to 4,000,000 cells. Split larger jobs into row blocks.
 

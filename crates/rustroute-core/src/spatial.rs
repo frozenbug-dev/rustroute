@@ -143,12 +143,28 @@ impl Policy<'_> {
         ids
     }
 
-    pub(super) fn connected_snaps(
+    /// One physical snap per point. All legs must share a component, including
+    /// where two unrelated roads have nodes with identical coordinates.
+    pub(super) fn route_snaps(
         &self,
-        from: Coord,
-        to: Coord,
+        points: &[Coord],
         radius_m: f64,
-    ) -> Result<[Snap; 2]> {
+        connected: bool,
+    ) -> Result<Vec<Snap>> {
+        let missing = |i| {
+            if i == 0 {
+                RouteError::NoOriginSnap
+            } else {
+                RouteError::NoDestinationSnap
+            }
+        };
+        if !connected {
+            return points
+                .iter()
+                .enumerate()
+                .map(|(i, &point)| self.snap(point, radius_m).context(missing(i)))
+                .collect();
+        }
         let cache = self
             .private_components
             .as_ref()
@@ -172,18 +188,39 @@ impl Policy<'_> {
             }
             candidates
         };
-        let a = by_component(from);
-        ensure!(!a.is_empty(), RouteError::NoOriginSnap);
-        let b = by_component(to);
-        ensure!(!b.is_empty(), RouteError::NoDestinationSnap);
-        a.into_iter()
-            .filter_map(|(id, start)| Some([start?, b.get(&id).copied().flatten()?]))
-            .min_by_key(|[x, y]| {
-                (
-                    ((x.distance_m + y.distance_m) * 1000.).round() as u64,
-                    x.segment,
-                    y.segment,
-                )
+        let mut common = BTreeMap::<u32, Vec<Snap>>::new();
+        for (i, &point) in points.iter().enumerate() {
+            let candidates = by_component(point);
+            ensure!(!candidates.is_empty(), missing(i));
+            if i == 0 {
+                for (id, snap) in candidates {
+                    if let Some(snap) = snap {
+                        common.insert(id, vec![snap]);
+                    }
+                }
+            } else {
+                common.retain(|id, snaps| {
+                    if let Some(&Some(snap)) = candidates.get(id) {
+                        snaps.push(snap);
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+        }
+        let distance = |snaps: &[Snap]| {
+            snaps
+                .iter()
+                .map(|s| (s.distance_m * 1000.).round() as u64)
+                .sum::<u64>()
+        };
+        common
+            .into_values()
+            .min_by(|a, b| {
+                distance(a)
+                    .cmp(&distance(b))
+                    .then_with(|| a.iter().map(|s| s.segment).cmp(b.iter().map(|s| s.segment)))
             })
             .context(RouteError::NoPath)
     }

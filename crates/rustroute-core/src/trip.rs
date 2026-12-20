@@ -10,7 +10,15 @@
 use anyhow::{Result, ensure};
 use serde::Serialize;
 
-use crate::{Coord, Cost, Policy, Route, RouteError};
+use crate::{CellStatus, Coord, Cost, Policy, Route, RouteError};
+
+fn cost(r: &Route) -> Cost {
+    Cost {
+        weight: r.weight,
+        ms: r.duration_ms,
+        mm: r.distance_mm,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct TransferPoint {
@@ -93,13 +101,27 @@ pub fn combined(
             total: None,
         })
         .collect();
+    let mut best = None;
+    let mut best_bounded = None;
     for (k, &i) in open.iter().enumerate() {
         let (a, b) = (&firsts.cells[0][k], &seconds.cells[k][0]);
+        let mut bounded = None;
         let c = &mut candidates[i];
         c.first = a.cost;
         c.second = b.cost;
         c.status = match (a.cost, b.cost) {
-            (Some(x), Some(y)) => {
+            (Some(x), Some(mut y)) => {
+                if let Some(limit) = max_second_mm.filter(|&limit| y.mm > limit) {
+                    bounded = second.bounded_route(
+                        seconds.snaps[i].expect("priced transfer"),
+                        seconds.snaps[n].expect("priced destination"),
+                        limit,
+                    )?;
+                    if let Some(r) = &bounded {
+                        y = cost(r);
+                        c.second = Some(y);
+                    }
+                }
                 let p = &points[i];
                 c.total = Some(Cost {
                     weight: x.weight + y.weight + p.dwell_ms + p.cost_weight,
@@ -112,30 +134,33 @@ pub fn combined(
                     CandidateStatus::Ok
                 }
             }
-            _ if firsts.snaps[k + 1].is_none() || seconds.snaps[i].is_none() => {
+            _ if a.status == CellStatus::NoSnap || b.status == CellStatus::NoSnap => {
                 CandidateStatus::NoSnap
             }
             _ => CandidateStatus::Unreachable,
         };
+        if c.status == CandidateStatus::Ok {
+            let key = (c.total.expect("priced candidate"), points[i].id.as_str(), i);
+            if best.is_none_or(|old| key < old) {
+                best = Some(key);
+                best_bounded = bounded;
+            }
+        }
     }
-    let chosen = (0..n)
-        .filter(|&i| candidates[i].status == CandidateStatus::Ok)
-        .min_by_key(|&i| {
-            let t = candidates[i].total.expect("ok candidates have totals");
-            (t.weight, t.ms, t.mm, candidates[i].id.clone())
-        })
-        .ok_or(RouteError::NoPath)?;
+    let (_, _, chosen) = best.ok_or(RouteError::NoPath)?;
     let point = points[chosen].location;
     let legs = [
         first.route(from, point, radius_m, false, false)?,
-        second.route(point, to, radius_m, false, false)?,
+        match best_bounded {
+            Some(route) => route,
+            None => second.route(point, to, radius_m, false, false)?,
+        },
     ];
-    // One search implementation: the legs must be exactly what the matrices priced.
+    // The returned legs must agree with the prices used to choose the transfer.
     let c = &candidates[chosen];
     ensure!(
-        c.first.map(|x| x.weight) == Some(legs[0].weight)
-            && c.second.map(|x| x.weight) == Some(legs[1].weight),
-        "trip legs disagree with the transfer matrix"
+        c.first == Some(cost(&legs[0])) && c.second == Some(cost(&legs[1])),
+        "trip legs disagree with the transfer costs"
     );
     Ok(Trip {
         chosen,

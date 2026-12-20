@@ -286,3 +286,56 @@ fn only_rules_constrain_early_exits_and_u_turns_preserve_continuation() {
     }
     assert!(g.route(point(80.), point(82.), Mode::Walk, 1.).is_err());
 }
+
+#[test]
+fn through_points_keep_the_approach_barriers_and_one_shared_snap() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("graph.rr");
+    import(dir.path(), 4096).save(&path).unwrap();
+    let via = |from: &str, mid: &str, to: &str| {
+        let out = cli()
+            .arg("route")
+            .arg(&path)
+            .args([
+                "--mode",
+                "car",
+                "--connected",
+                "--radius-m",
+                "1",
+                "--from",
+                from,
+                "--via",
+                mid,
+                "--to",
+                to,
+                "--explain",
+                "--steps",
+            ])
+            .output()
+            .unwrap();
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    // The cheapest approach to node 4 cannot turn onto 14. Keep the more expensive one.
+    let r = via("0,0", "0.002,0", "0.003,0");
+    let trace = r["trace"].as_array().unwrap();
+    assert_eq!(
+        trace
+            .iter()
+            .map(|t| t["span"]["way"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        [12, 13, 14]
+    );
+    assert!(trace[2]["explanation"]["turn"].is_string());
+    for (a, v, b) in [
+        ("0.032,0", "0.031,0", "0.030,0"),  // bollard
+        ("0.080,0", "0.081,0", "0.082,0"),  // distinct vertices at the same coordinate
+        ("0.090,0", "0.092,0", "0.094,0"),  // destination-only network
+        ("0.020,0", "0.0225,0", "0.024,0"), // inside a restricted via way
+    ] {
+        assert_eq!(
+            via(a, v, b)["error"]["code"],
+            "no_path",
+            "{a} via {v} to {b}"
+        );
+    }
+}

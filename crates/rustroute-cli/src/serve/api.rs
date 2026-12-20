@@ -445,8 +445,9 @@ async fn trip_handler(
     let started = Instant::now();
     let request: trip::Request = read_json(&state, &headers, body).await?;
     let timeout = state.timeout;
-    search(&state, started, timeout, move |state, _, prebuilt| {
-        trip::answer(state.graph, request, prebuilt.live.as_ref()).map(|(response, _)| response)
+    search(&state, started, timeout, move |state, cancel, prebuilt| {
+        trip::answer(state.graph, request, prebuilt.live.as_ref(), cancel)
+            .map(|(response, _)| response)
     })
     .await
 }

@@ -352,6 +352,14 @@ impl Policy<'_> {
     pub fn lane_path(&self, route: &Route) -> LanePath {
         let graph = self.graph;
         let n = route.trace.len();
+        if n == 0 {
+            return LanePath {
+                traversals: Vec::new(),
+                geometry: route.geometry.clone(),
+                changes: 0,
+                conflicts: 0,
+            };
+        }
         let mut options: Vec<Options> = route
             .trace
             .iter()

@@ -54,7 +54,7 @@ fn park_and_walk_takes_the_best_transfer_not_the_nearest() {
         "transfers": [
             {"id": "p1", "location": [0.2410, 0], "park_s": 60},
             {"id": "p2", "location": [0.2422, 0], "park_s": 60},
-            {"id": "p3", "location": [0.2405, 0], "available": false},
+            {"id": "p3", "location": [1, 1], "available": false},
             {"id": "p4", "location": [0.0095, 0]}
         ]
     });
@@ -72,6 +72,8 @@ fn park_and_walk_takes_the_best_transfer_not_the_nearest() {
         .iter()
         .map(|c| c["status"].as_str().unwrap())
         .collect();
+    // The unavailable, unsnappable p3 is absent from the matrix columns.
+    // Its missing snap must not be attributed to the disconnected p4.
     assert_eq!(statuses, ["ok", "ok", "unavailable", "unreachable"]);
     assert_eq!(
         out["legs"][1]["steps"][0]["instruction"],
@@ -132,6 +134,15 @@ fn park_and_walk_takes_the_best_transfer_not_the_nearest() {
     let out = plan(&request);
     assert_eq!(out["transfer"]["id"], "p2");
     assert_eq!(out["candidates"][0]["status"], "too_far");
+
+    request["max_second_leg_m"] = json!(-1);
+    fs::write(&path, request.to_string()).unwrap();
+    let invalid = Command::new(env!("CARGO_BIN_EXE_rustroute"))
+        .args(["trip", g, "--request", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stdout).contains("max_second_leg_m"));
 }
 
 #[test]

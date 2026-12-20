@@ -63,7 +63,9 @@ Use up to 16 zones, each with 3–256 WGS84 positions. The last point connects t
 
 All matching rules contribute. A prohibition wins, and no rule can grant access. Snapping and component selection filter out ineligible roads. The search also checks arrival history, barriers and legal turns. A trip can begin or end inside a destination-only network. It may use contiguous restricted segments before its first public segment and after its last public segment. Delivery access requires `purpose: "delivery"`. Private access remains closed unless a more specific OSM mode tag grants it.
 
-Factors multiply in rule order using six decimal places, rounded half up. Validation assumes any subset might match. The minimum combined speed and weight factors are 0.001, and the maximum combined weight factor is 1,000. Delays and penalties are nonnegative 32-bit integer milliseconds, summed once per matching directed segment traversal, including partial traversals. A way can be split at several junctions.
+Factors multiply in rule order using six decimal places, rounded half up. Validation assumes any subset might match. The minimum combined speed and weight factors are 0.001, and the maximum combined weight factor is 1,000. Delays and penalties are nonnegative 32-bit integer milliseconds, summed once per matching directed segment traversal, including partial traversals. A way can be split at several junctions. Passing a via point inside a segment does not repeat the entry costs.
+
+A* accounts for the rounding of individual segment costs. Snapshot profiles with any `weight_factor` below 1 use Dijkstra because a discount can round a traversal’s weight down to zero. Departure-time routes minimise elapsed time and can still use A*.
 
 For a uniform segment, compute travel time from distance and effective speed. Compute travel weight from that time before rounding. Take differences of rounded cumulative values at the two stations for each component, then add delays to both and penalties to weight. At 36 km/h, 100 m takes 10,000 ms. A factor of 1.4 gives 14,000 weight units. A further 2,000 ms physical wait produces 12,000 ms duration and 16,000 weight.
 

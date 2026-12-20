@@ -2,6 +2,9 @@
 use crate::{ALL, Mode, Purpose, Speeds, condition::Snapshot};
 use std::collections::BTreeMap;
 
+/// Speeds in km/h when an explicit grant opens a normally closed road class.
+pub(crate) const GRANTED_KPH: [u8; 3] = [10, 10, 5];
+
 pub type Facts = BTreeMap<String, String>;
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -76,6 +79,7 @@ impl<'a> Tags<'a> {
                             | "est_width"
                             | "lane_markings"
                             | "footway"
+                            | "ramp"
                             | "covered"
                     )
                     || modes(root) != 0
@@ -360,7 +364,7 @@ impl<'a> Tags<'a> {
             let mut speed = if defaults[m] > 0 {
                 defaults[m]
             } else {
-                [10, 10, 5][m]
+                GRANTED_KPH[m]
             };
             if mode == Mode::Car {
                 let cap = self

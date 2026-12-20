@@ -3,7 +3,7 @@
 //! The route is fixed first; guidance never changes it. Legality at each junction comes from
 //! replaying the exact search states (turn history and access phase), so a lane arrow that
 //! contradicts a turn restriction is reported as a conflict, never followed.
-use crate::{ArcId, Coord, Graph, Policy, Route, VertexId, access::Facts, policy::Phase};
+use crate::{ArcId, Coord, Graph, Policy, Route, VertexId, access::Facts, policy::Approach};
 use serde::Serialize;
 
 /// Distance used to sample approach and departure bearings, ignoring tiny shape kinks.
@@ -329,16 +329,15 @@ impl Policy<'_> {
     fn junctions(&self, route: &Route) -> Vec<Junction> {
         let graph = self.graph;
         // Replay the search states so legality matches the router exactly.
-        let (mut history, mut phase) = (0, Phase::Origin);
+        let (mut previous, mut history, mut phase) = route.initial.approach();
         let mut states = Vec::with_capacity(route.trace.len());
-        let mut previous = None;
         for t in &route.trace {
             states.push((previous, history, phase));
             if let Ok((_, h, p)) = self.transition(previous, history, phase, t.arc) {
                 history = h;
                 phase = p;
             }
-            previous = Some(t.arc);
+            previous = Approach::Junction(t.arc);
         }
         let mut out = Vec::new();
         for k in 0..route.trace.len().saturating_sub(1) {
@@ -351,7 +350,9 @@ impl Policy<'_> {
                 .iter()
                 .map(|&arc| Road {
                     bearing: graph.departure(arc),
-                    legal: self.transition(Some(in_arc), history, phase, arc).is_ok(),
+                    legal: self
+                        .transition(Approach::Junction(in_arc), history, phase, arc)
+                        .is_ok(),
                     arc: Some(arc),
                 })
                 .collect();

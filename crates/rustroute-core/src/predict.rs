@@ -334,6 +334,10 @@ impl Prediction {
         leave.min(self.horizon_ms.max(t)) - t
     }
 
+    pub(super) fn closed(&self, arc: ArcId, t_ms: u64) -> bool {
+        self.closed_from.get(&arc).is_some_and(|&c| t_ms >= c)
+    }
+
     /// Milliseconds to cover stations `start` to `end` of `arc` when entered `t0` ms after
     /// departure, or
     /// `None` if the arc or turn is closed by then.
@@ -346,7 +350,7 @@ impl Prediction {
         (start, end): (u32, u32),
         t0: u64,
     ) -> Option<u64> {
-        if self.closed_from.get(&arc).is_some_and(|&c| t0 >= c) {
+        if self.closed(arc, t0) {
             return None;
         }
         if let Some(prev) = incoming
@@ -490,7 +494,9 @@ pub fn departure(at: &str, horizon_min: Option<u32>) -> Result<(Timestamp, u64)>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Coord, GraphBuilder, Phase, Span, TripContext, VertexId, profile::Profile};
+    use crate::{
+        Coord, GraphBuilder, Phase, Span, TripContext, VertexId, policy::Approach, profile::Profile,
+    };
 
     const ZONE: &str = "Europe/Bucharest";
 
@@ -639,7 +645,9 @@ mod tests {
                         }
                         t = leave;
                     }
-                    let (metric, _, _) = policy.transition(prev, 0, Phase::Origin, arc).unwrap();
+                    let approach = prev.map_or(Approach::Start, Approach::Junction);
+                    let (metric, _, _) =
+                        policy.transition(approach, 0, Phase::Origin, arc).unwrap();
                     let kmh = metric.speed as f64 / SCALE as f64;
                     let mut left = f64::from(graph.segment(arc).length_mm);
                     while left > 0. {

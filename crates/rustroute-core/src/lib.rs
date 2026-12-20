@@ -359,6 +359,7 @@ impl GraphBuilder {
         offsets.remove(0);
         offsets.push(arcs.len() as u32);
         Ok(Graph {
+            bounds: search::Bounds::build(&self.segments),
             data: self,
             offsets,
             arcs,
@@ -372,6 +373,7 @@ impl GraphBuilder {
 
 #[derive(Debug)]
 pub struct Graph {
+    bounds: [search::Bounds; 3],
     data: GraphBuilder,
     offsets: Vec<u32>,
     arcs: Vec<ArcId>,

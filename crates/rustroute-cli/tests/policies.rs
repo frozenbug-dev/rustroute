@@ -295,3 +295,69 @@ fn flags_and_inline_profiles_share_semantics_and_protect_inputs() {
     );
     assert_eq!(fs::read(path).unwrap(), original);
 }
+
+#[test]
+fn push_obeys_profile_bans_for_search_and_snaps() {
+    let f = Fixture::new();
+    let mut req = trip(240., 243.);
+    req["mode"] = json!("bike");
+    req["profile"] = json!({"schema":1,"base":"bike","push":{},"rules":[
+        {"when":{"field":"highway","eq":"footway"},"forbid":true}
+    ]});
+    assert_eq!(ways(&f.query(&req)), [240, 243, 242]);
+    req["locations"][1] = json!([0.2415, 0]);
+    assert_eq!(f.query(&req)["error"]["code"], "no_destination_snap");
+}
+
+#[test]
+fn inserting_a_waypoint_does_not_change_departure_access() {
+    let f = Fixture::new();
+    let mut req = trip(110., 111.);
+    // Way 110 closes at 17:00, while the car is already on it.
+    req["depart_at"] = json!("2026-12-16T16:59:55Z");
+    req["context"] = json!({"timezone":"UTC"});
+    let direct = f.query(&req);
+    assert_eq!(ways(&direct), [110]);
+    req["locations"] = json!([[0.11, 0], [0.1105, 0], [0.111, 0]]);
+    let via = f.query(&req);
+    assert_eq!(ways(&via), [110, 110]);
+    assert_eq!(via["arrive_at"], direct["arrive_at"]);
+}
+
+#[test]
+fn interior_waypoints_divide_one_traversal_without_repeating_entry_costs() {
+    let f = Fixture::new();
+    let mut req = trip(240., 243.);
+    req["mode"] = json!("bike");
+    req["steps"] = json!(true);
+    req["lanes"] = json!(true);
+    req["explain"] = json!(true);
+    req["profile"] = json!({"schema":1,"base":"bike","push":{},"rules":[
+        {"when":{"field":"way","eq":241},"delay_ms":910,"penalty_ms":23,"speed_cap_kph":3}
+    ]});
+    let direct = f.query(&req);
+    assert_eq!(ways(&direct), [240, 241, 242]);
+    let e = &direct["trace"][1]["explanation"];
+    assert_eq!(e["delay_ms"], 910);
+    assert_eq!(e["penalty_ms"], 15_023);
+    assert_eq!(e["speed_kph"], 3.0);
+    req["locations"] = json!([[0.24, 0], [0.2412, 0], [0.2412, 0], [0.2417, 0], [0.243, 0]]);
+    let split = f.query(&req);
+    assert_eq!(ways(&split), [240, 241, 241, 241, 242]);
+    for field in ["weight", "duration_ms", "distance_mm"] {
+        assert_eq!(direct[field], split[field], "{field}");
+    }
+    assert_eq!(split["legs"][1]["duration_ms"], 0);
+    for i in [2, 3] {
+        assert_eq!(split["trace"][i]["explanation"]["penalty_ms"], 0);
+        assert_eq!(split["trace"][i]["explanation"]["delay_ms"], 0);
+    }
+    // Returning at an interior point must still respect a forbidden U-turn.
+    let mut back = trip(70.1, 70.1);
+    back["locations"] = json!([[0.0701, 0], [0.0705, 0], [0.0701, 0]]);
+    assert_eq!(ways(&f.query(&back)), [70, 70]);
+    back["profile"] = json!({"schema":1,"base":"car","rules":[
+        {"when":{"field":"turn","eq":"uturn"},"forbid":true}
+    ]});
+    assert_eq!(f.query(&back)["error"]["code"], "no_path");
+}
