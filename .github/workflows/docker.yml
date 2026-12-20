@@ -75,6 +75,18 @@ jobs:
           mkdir -p smoke
           curl -fsSL -o smoke/monaco.osm.pbf https://download.geofabrik.de/europe/monaco-latest.osm.pbf
           docker run --rm -v "$PWD/smoke:/data" rustroute:test inspect monaco.osm.pbf
+          # The server answers from inside the container.
+          sudo chmod 777 smoke
+          docker run --rm -v "$PWD/smoke:/data" rustroute:test build monaco.osm.pbf -o monaco.rr
+          docker run -d --name serve -p 127.0.0.1:8091:8091 -v "$PWD/smoke:/data" rustroute:test \
+            serve monaco.rr --listen 0.0.0.0:8091
+          for i in $(seq 1 30); do curl -fsS localhost:8091/health && break; sleep 1; done
+          curl -fsS localhost:8091/route \
+            -d '{"schema":1,"mode":"walk","locations":[[7.4212,43.7379],[7.4281,43.7412]],"connected":true}' \
+            | grep -q '"distance_mm"'
+          curl -fsS localhost:8091/openapi.json | grep -q '"openapi":"3.1.0"'
+          docker logs serve
+          docker rm -f serve
 
       - name: Log in to Quay
         if: github.event_name != 'pull_request'

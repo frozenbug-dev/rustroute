@@ -11,6 +11,11 @@
 # Run it with the working directory mounted at /data:
 #
 #   docker run --rm -v "$PWD:/data" --user "$(id -u):$(id -g)" rustroute inspect in/monaco.osm.pbf
+#
+# Serve a graph over HTTP (listen on all interfaces inside the container):
+#
+#   docker run --rm -p 8091:8091 -v "$PWD:/data" -e RUSTROUTE_API_KEY rustroute \
+#     serve out/romania.rr --listen 0.0.0.0:8091
 
 FROM --platform=$BUILDPLATFORM rust:1.100-alpine3.24 AS build
 RUN apk add --no-cache zig cargo-zigbuild \
@@ -32,4 +37,5 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM scratch
 COPY --from=build /rustroute /rustroute
 WORKDIR /data
+EXPOSE 8091
 ENTRYPOINT ["/rustroute"]
