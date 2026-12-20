@@ -16,6 +16,13 @@ import type { LiveLayer, LngLat, Route } from '../lib/types'
 // point it at the worker file as an asset instead.
 setWorkerUrl(workerUrl)
 
+/**
+ * Right-drag (or Ctrl-drag) turns the map by the pointer's horizontal movement, the same way
+ * anywhere on the map. MapLibre's default, 'circular', spins it like a wheel round the center,
+ * so the same drag turns it one way above the center and the other way below.
+ */
+const DRAG_ROTATE = { around: 'center', movement: 'linear' } as const
+
 export const MODE_COLOR = { car: '#4F46E5', bike: '#0F766E', walk: '#C2410C' } as const
 /** The top of a raised button's gradient and its edge, per mode (styles.css: --mode-light, --mode-edge). */
 export const MODE_LIGHT = { car: '#6366F1', bike: '#14857B', walk: '#D4520F' } as const
@@ -131,6 +138,7 @@ export function RouteMap(p: Props) {
         onMouseMove={onMove}
         onMouseLeave={() => setHover(null)}
         onLoad={p.onLoad}
+        dragRotate={DRAG_ROTATE}
       >
         <ScaleControl position="bottom-right" />
 
