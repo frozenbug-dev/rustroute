@@ -1,9 +1,24 @@
 //! Through points constrain the search, then divide its winning path into display legs.
 use super::{
     Cancel, Coord, Policy, Position, Potential, Route, RouteError, Search, Snap, State, Step,
+    Targets,
 };
 use anyhow::{Context, Result, ensure};
 use std::collections::HashMap;
+
+impl<L> Search<L> {
+    /// The estimate includes a fixed lower bound for all legs after this via.
+    /// Subtract it before comparing to the known cost of reaching the via.
+    /// Only discard a strict loss against *every* usable direction. Ties can
+    /// still improve duration, distance or the deterministic approach choice.
+    pub(super) fn past_waypoint(&self, via: usize, estimate: u64) -> bool {
+        let Some(&Some([a, b])) = self.via_costs.get(via) else {
+            return false;
+        };
+        let tail = self.potential.as_ref().map_or(0, |p| p.tail(via));
+        estimate.saturating_sub(tail) > a.max(b)
+    }
+}
 
 impl Policy<'_> {
     /// Route through every point in order, retaining the approach, turn obligations,
@@ -33,10 +48,19 @@ impl Policy<'_> {
             .map(|s| s.position(self.graph))
             .collect();
         let mut search = Search::new(HashMap::new(), Potential::through(self, to, &vias));
+        search.via_costs = vias
+            .iter()
+            .map(|&v| match v {
+                Position::Node(_) => None,
+                Position::Interior(id, _) => self
+                    .via_directions(id)
+                    .map(|open| open.map(|allowed| if allowed { u64::MAX } else { 0 })),
+            })
+            .collect();
         search.vias = vias;
-        let (settled, found) = self.explore(&mut search, from, &[to], cancel)?;
+        let (settled, found) = self.explore(&mut search, from, &Targets::One(to), cancel)?;
         ensure!(found != 0, RouteError::NoPath);
-        self.split_legs(search.path(), &snaps, settled, explain)
+        self.split_legs(search.path(self), &snaps, settled, explain)
     }
 
     fn split_legs(

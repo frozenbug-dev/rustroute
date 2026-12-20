@@ -233,7 +233,7 @@ fn prefer(best: &mut Option<Snap>, snap: Snap) {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Position {
     Node(VertexId),
     Interior(SegmentId, u32),

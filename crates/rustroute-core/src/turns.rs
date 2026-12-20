@@ -1,7 +1,7 @@
 //! Trie of restricted arc sequences. Suffix links preserve overlapping turn histories.
-use super::{ALL, ArcId, Graph, Mode};
+use super::{ALL, ArcId, Graph, Mode, SegmentId};
 use anyhow::{Context, Result, ensure};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -42,6 +42,8 @@ struct Prefix {
 pub(super) struct Turns {
     nodes: Vec<Prefix>,
     next: HashMap<(u32, ArcId), u32>,
+    // A via way can carry a restriction prefix from an earlier segment.
+    via: HashSet<SegmentId>,
 }
 
 impl Turns {
@@ -52,6 +54,7 @@ impl Turns {
         let mut t = Self {
             nodes: vec![Prefix::default()],
             next: HashMap::new(),
+            via: HashSet::new(),
         };
         let mut children = vec![Vec::new()];
         for rule in rules {
@@ -59,6 +62,11 @@ impl Turns {
                 rule.arcs.len() >= 2 && (1..=ALL).contains(&rule.modes),
                 "invalid restriction {}",
                 rule.relation
+            );
+            t.via.extend(
+                rule.arcs[1..rule.arcs.len() - 1]
+                    .iter()
+                    .map(|a| a.segment()),
             );
             let mut last = None;
             let mut state = 0;
@@ -115,6 +123,10 @@ impl Turns {
             }
         }
         Ok(t)
+    }
+
+    pub(super) fn via(&self, id: SegmentId) -> bool {
+        self.via.contains(&id)
     }
 
     /// Check every live obligation. Remember just the longest matching prefix.

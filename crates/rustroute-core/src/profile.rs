@@ -210,7 +210,7 @@ pub(super) struct Program {
     tests: Vec<ClassTest>,
     ways: BTreeMap<i64, u64>,
     zones: Vec<(Polygon<f64>, u64)>,
-    turns: [u64; 4],
+    pub(super) turns: [u64; 4],
 }
 
 fn fixed(value: Option<f64>, max: f64) -> Result<u64> {
@@ -223,6 +223,10 @@ fn fixed(value: Option<f64>, max: f64) -> Result<u64> {
 }
 
 impl Program {
+    pub(super) fn has_class_tests(&self) -> bool {
+        !self.tests.is_empty()
+    }
+
     pub(super) fn discounts_weight(&self) -> bool {
         self.actions.iter().any(|a| a.weight < SCALE)
     }
@@ -526,14 +530,33 @@ pub(super) struct Metric {
 impl Metric {
     /// Round cumulative travel and objective independently before differencing.
     pub(super) fn cost(self, start: u32, end: u32) -> (u64, u64) {
+        let d = self.speed * 10;
         let at = |mm: u32, factor: u64| {
-            let d = u128::from(self.speed) * 10;
-            ((u128::from(mm) * 36 * u128::from(factor) + d / 2) / d) as u64
+            // Normal speed and preference factors fit in u64 even on the
+            // longest segment. Very large custom weights need the wider path.
+            if let Some(n) = (u64::from(mm) * 36)
+                .checked_mul(factor)
+                .and_then(|n| n.checked_add(d / 2))
+            {
+                n / d
+            } else {
+                ((u128::from(mm) * 36 * u128::from(factor) + u128::from(d / 2)) / u128::from(d))
+                    as u64
+            }
         };
-        let delta = |f| at(start, f).abs_diff(at(end, f));
-        (
-            delta(SCALE) + self.delay,
-            delta(self.weight) + self.delay + self.penalty,
-        )
+        let delta = |f| {
+            if start == 0 || end == 0 {
+                at(start.max(end), f)
+            } else {
+                at(start, f).abs_diff(at(end, f))
+            }
+        };
+        let ms = delta(SCALE);
+        let weight = if self.weight == SCALE {
+            ms
+        } else {
+            delta(self.weight)
+        };
+        (ms + self.delay, weight + self.delay + self.penalty)
     }
 }

@@ -503,13 +503,37 @@ fn covered(graph: &Graph, segment: SegmentId) -> bool {
 }
 
 impl Graph {
+    /// The importer groups segments by ascending way ID. A binary search
+    /// keeps matching a feed proportional to the affected ways.
+    fn way_segments(&self, way: i64) -> impl Iterator<Item = (usize, &crate::Segment)> {
+        let segments = self.segments();
+        let range = if self.sorted_ways {
+            let start = segments.partition_point(|s| s.span.way < way);
+            let len = segments[start..].partition_point(|s| s.span.way == way);
+            start..start + len
+        } else {
+            0..segments.len()
+        };
+        range.filter_map(move |i| (segments[i].span.way == way).then_some((i, &segments[i])))
+    }
+
+    fn junction(&self, node: i64) -> Option<VertexId> {
+        let (sorted, extra) = self.vertices().split_at(self.sorted_nodes);
+        let i = sorted.partition_point(|v| v.node < node);
+        if sorted.get(i).is_some_and(|v| v.node == node) {
+            Some(VertexId(i as u32))
+        } else {
+            extra
+                .iter()
+                .position(|v| v.node == node)
+                .map(|j| VertexId((self.sorted_nodes + j) as u32))
+        }
+    }
+
     /// Junction vertices of a way in reference order, with the arcs between them.
     fn way_chain(&self, way: i64) -> Vec<(u32, VertexId, VertexId, SegmentId)> {
         let mut chain: Vec<_> = self
-            .segments()
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.span.way == way)
+            .way_segments(way)
             .map(|(i, s)| (s.span.first, s.from, s.to, SegmentId(i as u32)))
             .collect();
         chain.sort_unstable_by_key(|c| c.0);
@@ -578,11 +602,8 @@ impl Graph {
         let via = o.via_node.unwrap_or_default();
         let (from_way, to_way) = (o.from_way.unwrap_or_default(), o.to_way.unwrap_or_default());
         let vertex = self
-            .vertices()
-            .iter()
-            .position(|v| v.node == via)
+            .junction(via)
             .ok_or_else(|| format!("node {via} is not a graph junction"))?;
-        let vertex = VertexId(vertex as u32);
         let outgoing = self.outgoing(vertex);
         let to: Vec<ArcId> = outgoing
             .iter()
@@ -590,10 +611,7 @@ impl Graph {
             .filter(|&a| self.segments()[a.segment().0 as usize].span.way == to_way)
             .collect();
         let from: Vec<ArcId> = self
-            .segments()
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.span.way == from_way)
+            .way_segments(from_way)
             .flat_map(|(i, s)| {
                 let id = SegmentId(i as u32);
                 [(id.arc(false), s.to), (id.arc(true), s.from)]

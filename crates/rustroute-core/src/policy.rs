@@ -9,6 +9,7 @@ use crate::{
 use anyhow::{Result, ensure};
 use serde::Serialize;
 use std::{
+    borrow::Cow,
     collections::HashMap,
     sync::{Arc, OnceLock},
 };
@@ -126,8 +127,8 @@ pub struct Explanation {
     pub wet: bool,
 }
 
-#[derive(Debug)]
-struct Class {
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Class {
     access: Access,
     pushes: [bool; 2],
     mask: u64,
@@ -204,7 +205,7 @@ pub struct Policy<'g> {
     pub(super) mode: Mode,
     // A non-default access policy must never populate the shared mode cache.
     pub(super) private_components: Option<OnceLock<Vec<u32>>>,
-    classes: Vec<Class>,
+    classes: Cow<'g, [Class]>,
     unknown_mask: u64,
     program: Program,
     nodes: HashMap<i64, bool>,
@@ -321,42 +322,90 @@ struct Movement {
     mask: u64,
 }
 
+impl Class {
+    fn resolve(facts: &Facts, profile: &Profile, snapshot: &crate::condition::Snapshot) -> Self {
+        let (access, pushes) = class_access(facts, profile, snapshot);
+        Self {
+            access,
+            pushes,
+            mask: 0,
+            bias: bias(profile.base, facts),
+        }
+    }
+}
+
 impl Graph {
+    /// Resolve default access once per mode. A different trip context only
+    /// affects schedules and delivery access. Profile predicates stay private.
+    fn policy_classes(
+        &self,
+        profile: &Profile,
+        snapshot: &crate::condition::Snapshot,
+        default_context: bool,
+        program: &Program,
+    ) -> Cow<'_, [Class]> {
+        let default = Profile::new(profile.base);
+        let facts = |i: usize| &self.data.classes[self.groups[i].representative].0;
+        let base = (profile.push == default.push).then(|| {
+            self.defaults[profile.base as usize].get_or_init(|| {
+                let snapshot = crate::condition::Snapshot::default();
+                (0..self.groups.len())
+                    .map(|i| Class::resolve(facts(i), &default, &snapshot))
+                    .collect()
+            })
+        });
+        if let Some(classes) = base
+            && default_context
+            && !program.has_class_tests()
+        {
+            return Cow::Borrowed(classes);
+        }
+        let classes = self
+            .groups
+            .iter()
+            .enumerate()
+            .map(|(i, group)| {
+                let mut class = if let Some(classes) = base
+                    && (default_context || !group.contextual)
+                {
+                    classes[i]
+                } else {
+                    Class::resolve(facts(i), profile, snapshot)
+                };
+                class.mask = program.class(facts(i));
+                class
+            })
+            .collect();
+        Cow::Owned(classes)
+    }
+
     /// Resolve class predicates and schedules once. A policy can be reused for several trips.
     pub fn policy(&self, profile: &Profile, context: &TripContext) -> Result<Policy<'_>> {
         let program = profile.program()?;
         let snapshot = context.snapshot()?;
         let mode = profile.base;
-        let built_in = profile.built_in()
-            && context.instant.is_none()
+        let default_context = context.instant.is_none()
             && context.wet.is_none()
             && context.purpose == crate::Purpose::General;
-        ensure!(!self.data.legacy || built_in, RouteError::RebuildRequired);
+        ensure!(
+            !self.data.legacy || (default_context && profile.built_in()),
+            RouteError::RebuildRequired
+        );
+        // Cost-only rules and a change of pushing pace cannot remove a road.
+        let shared_access =
+            default_context && !program.has_bans && (mode != Mode::Bike || profile.push.is_some());
         let mut coverage = Coverage::default();
-        let mut classes = Vec::with_capacity(self.data.classes.len());
-        for (facts, _) in &self.data.classes {
-            let (access, pushes) = class_access(facts, profile, &snapshot);
-            coverage.unresolved_classes += usize::from(access.unresolved.contains(&true));
-            classes.push(Class {
-                access,
-                pushes,
-                mask: program.class(facts),
-                bias: bias(mode, facts),
-            });
+        let classes = self.policy_classes(profile, &snapshot, default_context, &program);
+        let mut first = None;
+        for (group, class) in self.groups.iter().zip(classes.iter()) {
+            if class.access.unresolved.contains(&true) {
+                coverage.unresolved_classes += group.count;
+                if let Some(i) = group.first_segment {
+                    first = Some(first.map_or(i, |old: usize| old.min(i)));
+                }
+            }
         }
-        if coverage.unresolved_classes > 0 {
-            coverage.example_way = self
-                .segments()
-                .iter()
-                .find(|s| {
-                    s.class > 0
-                        && classes[s.class as usize - 1]
-                            .access
-                            .unresolved
-                            .contains(&true)
-                })
-                .map(|s| s.span.way);
-        }
+        coverage.example_way = first.map(|i| self.segments()[i].span.way);
         let mut nodes = HashMap::new();
         for (&node, facts) in &self.data.nodes {
             let access = Tags(&access::pairs(facts)).resolve(mode, &snapshot, true);
@@ -414,7 +463,7 @@ impl Graph {
             program,
             nodes,
             turns,
-            private_components: (!built_in).then(OnceLock::new),
+            private_components: (!shared_access).then(OnceLock::new),
             coverage,
             live: None,
             prediction: None,
@@ -442,8 +491,10 @@ impl Policy<'_> {
             self.prediction.is_none(),
             "live data of a prediction comes from its timeline"
         );
-        // Closures change connectivity, so never share the mode's component cache.
-        self.private_components = Some(OnceLock::new());
+        // A replacement snapshot must also invalidate any previous private cache.
+        if self.private_components.is_some() || live.closed_arcs(self.mode).next().is_some() {
+            self.private_components = Some(OnceLock::new());
+        }
         self.live = Some(live);
         self
     }
@@ -486,6 +537,17 @@ impl Policy<'_> {
         self.live.as_deref()
     }
 
+    /// With no active restriction prefix, only a turn rule or live turn effect
+    /// distinguishes two incoming roads. Keep full arc labels for predictions.
+    pub(super) fn merge_arrivals(&self) -> bool {
+        self.program.turns == [0; 4]
+            && self.prediction.is_none()
+            && self
+                .live
+                .as_ref()
+                .is_none_or(|live| !live.has_turn_effects())
+    }
+
     pub(super) fn pass(&self, id: VertexId) -> bool {
         let v = self.graph.vertices()[id.0 as usize];
         v.pass & self.mode.bit() != 0 || self.nodes.get(&v.node).copied().unwrap_or(false)
@@ -493,6 +555,24 @@ impl Policy<'_> {
 
     fn turns(&self) -> &Turns {
         self.turns.as_ref().unwrap_or(&self.graph.turns)
+    }
+
+    /// After crossing a public waypoint in a given direction, future costs
+    /// are independent of its approach unless a longer restriction can span it.
+    pub(super) fn via_directions(&self, id: SegmentId) -> Option<[bool; 2]> {
+        if !self.merge_arrivals() || self.turns().via(id) {
+            return None;
+        }
+        let mut open = [false; 2];
+        for (d, flag) in open.iter_mut().enumerate() {
+            if let Ok(m) = self.movement(Approach::Start, id.arc(d == 1)) {
+                if m.destination {
+                    return None;
+                }
+                *flag = true;
+            }
+        }
+        Some(open)
     }
 
     pub(super) fn eligible(&self, id: SegmentId) -> bool {
@@ -503,10 +583,10 @@ impl Policy<'_> {
                 self.prediction.as_ref().is_none_or(|p| !p.closed(arc, 0)) && self.usable(None, arc)
             });
         }
-        let speeds = if segment.class == 0 {
+        let speeds = if segment.group == 0 {
             [false, true].map(|rev| self.unclassified(id.arc(rev)).0)
         } else {
-            self.classes[segment.class as usize - 1].access.speed
+            self.classes[segment.group as usize - 1].access.speed
         };
         // A closure and a one-way rule can each remove a different direction.
         speeds.into_iter().enumerate().any(|(dir, speed)| {
@@ -543,10 +623,10 @@ impl Policy<'_> {
 
     pub(super) fn pushes(&self, arc: ArcId) -> bool {
         let s = self.graph.segment(arc);
-        if s.class == 0 {
+        if s.group == 0 {
             self.unclassified(arc).1
         } else {
-            self.classes[s.class as usize - 1].pushes[usize::from(arc.reverse())]
+            self.classes[s.group as usize - 1].pushes[usize::from(arc.reverse())]
         }
     }
 
@@ -560,11 +640,11 @@ impl Policy<'_> {
         let incoming = approach.incoming();
         let s = self.graph.segment(arc);
         let dir = usize::from(arc.reverse());
-        let (base, destination, pushing, mask, bias) = if s.class == 0 {
+        let (base, destination, pushing, mask, bias) = if s.group == 0 {
             let (base, pushing) = self.unclassified(arc);
             (base, false, pushing, self.unknown_mask, profile::SCALE)
         } else {
-            let class = &self.classes[s.class as usize - 1];
+            let class = &self.classes[s.group as usize - 1];
             if class.access.unresolved[dir] {
                 return Err(Denied::Unresolved);
             }
@@ -591,7 +671,9 @@ impl Policy<'_> {
             if !incoming.is_some_and(|p| self.pushes(p)) {
                 metric.penalty += self.push.map_or(0, |p| u64::from(p.dismount_ms));
             }
-        } else {
+        } else if metric.weight == profile::SCALE {
+            metric.weight = bias;
+        } else if bias != profile::SCALE {
             metric.weight = profile::multiply(metric.weight, bias);
         }
         if let Some(live) = &self.live {
@@ -617,10 +699,17 @@ impl Policy<'_> {
         phase: Phase,
         arc: ArcId,
     ) -> Result<(Metric, u32, Phase), Denied> {
-        let next = self
-            .turns()
-            .step(history, arc, self.mode)
-            .ok_or(Denied::Restriction)?;
+        // The vast majority of roads cannot start a restriction. An active
+        // prefix must always be checked, even on an otherwise ordinary road.
+        let next = if history == 0
+            && !self.graph.segment(arc).restriction_start[usize::from(arc.reverse())]
+        {
+            0
+        } else {
+            self.turns()
+                .step(history, arc, self.mode)
+                .ok_or(Denied::Restriction)?
+        };
         let movement = self.movement(approach, arc)?;
         let next_phase = phase
             .advance(movement.destination)

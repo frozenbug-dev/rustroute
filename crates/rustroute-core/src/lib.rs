@@ -7,6 +7,7 @@ pub mod lanes;
 pub mod live;
 mod matrix;
 mod policy;
+mod policy_groups;
 pub mod predict;
 mod profile;
 mod search;
@@ -137,6 +138,11 @@ pub struct Segment {
     pub length_mm: u32,
     pub speeds: Speeds,
     class: u32,
+    // Derived on open, in the padding of the 48-byte segment. Zero for
+    // unclassified speed rows. The original class still drives guidance.
+    group: u32,
+    // These two bytes, like the group, fit the existing segment padding.
+    restriction_start: [bool; 2],
     offset: u32,
 }
 
@@ -321,14 +327,20 @@ impl GraphBuilder {
             length_mm,
             speeds,
             class: 0,
+            group: 0,
+            restriction_start: [false; 2],
             offset,
         });
         Ok(id)
     }
 
-    pub fn build(self) -> Result<Graph> {
+    pub fn build(mut self) -> Result<Graph> {
         let mut offsets = vec![0u32; self.vertices.len() + 1];
+        let mut last_way = i64::MIN;
+        let mut sorted_ways = true;
         for s in &self.segments {
+            sorted_ways &= s.span.way >= last_way;
+            last_way = s.span.way;
             for rev in [false, true] {
                 if s.enabled(rev) {
                     let tail = s.ends(rev).0;
@@ -358,7 +370,18 @@ impl GraphBuilder {
         }
         offsets.remove(0);
         offsets.push(arcs.len() as u32);
+        // OSM joins emit junctions by node ID before appending any extra
+        // endpoints. Manually built graphs may use any order.
+        let sorted_nodes = self
+            .vertices
+            .windows(2)
+            .position(|p| p[0].node > p[1].node)
+            .map_or(self.vertices.len(), |i| i + 1);
         Ok(Graph {
+            sorted_nodes,
+            sorted_ways,
+            defaults: Default::default(),
+            groups: policy_groups::group(&self.classes, &mut self.segments),
             bounds: search::Bounds::build(&self.segments),
             data: self,
             offsets,
@@ -373,6 +396,10 @@ impl GraphBuilder {
 
 #[derive(Debug)]
 pub struct Graph {
+    sorted_nodes: usize,
+    sorted_ways: bool,
+    groups: Vec<policy_groups::Group>,
+    defaults: [std::sync::OnceLock<Vec<policy::Class>>; 3],
     bounds: [search::Bounds; 3],
     data: GraphBuilder,
     offsets: Vec<u32>,
@@ -482,6 +509,13 @@ impl Graph {
             RouteError::RebuildRequired
         );
         self.turns = turns::Turns::compile(self, &rules)?;
+        for (list, active) in [(&self.rules, false), (&rules, true)] {
+            for rule in list {
+                let arc = rule.arcs[0];
+                self.data.segments[arc.segment().0 as usize].restriction_start
+                    [usize::from(arc.reverse())] = active;
+            }
+        }
         self.rules = rules;
         Ok(())
     }

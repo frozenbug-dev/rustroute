@@ -119,6 +119,10 @@ impl Potential {
         })
     }
 
+    pub(super) fn tail(&self, via: usize) -> u64 {
+        self.vias[via].remaining
+    }
+
     pub(super) fn at(&self, graph: &Graph, state: State) -> u64 {
         let State::Arrival(arc, _, _, via) = state else {
             return 0;

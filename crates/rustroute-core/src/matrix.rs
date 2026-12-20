@@ -2,12 +2,12 @@
 use crate::{
     ArcId, Cancel, Coord, Policy, Snap, VertexId,
     policy::{Approach, Phase},
-    search::{Cost, Lean},
-    spatial::Position,
+    search::{Cost, Lean, Targets},
 };
 use anyhow::Result;
 use rayon::prelude::*;
 use serde::Serialize;
+use std::collections::HashMap;
 
 /// Why a matrix cell has no value. A failed snap is not a proof that no path exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -61,42 +61,72 @@ impl Policy<'_> {
         cancel: &Cancel,
     ) -> Result<Matrix> {
         let snaps: Vec<Option<Snap>> = stops.par_iter().map(|&c| self.snap(c, radius_m)).collect();
-        let targets: Vec<(usize, Position)> = destinations
+        let position = |i: usize| snaps[i].map(|s| s.position(self.graph));
+        let mut indices = HashMap::new();
+        let columns: Vec<_> = destinations
+            .iter()
+            .map(|&i| {
+                let pos = position(i)?;
+                let next = indices.len() as u32;
+                Some(*indices.entry(pos).or_insert(next))
+            })
+            .collect();
+        let targets = Targets::new(indices);
+
+        // Different stop IDs can snap to exactly the same node or station.
+        // Price the first row and copy it only for duplicate sources.
+        let mut first = HashMap::new();
+        let rows: Vec<_> = sources
             .iter()
             .enumerate()
-            .filter_map(|(j, &d)| Some((j, snaps[d]?.position(self.graph))))
+            .map(|(i, &s)| {
+                let pos = position(s)?;
+                Some((pos, *first.entry(pos).or_insert(i)))
+            })
             .collect();
-        let positions: Vec<Position> = targets.iter().map(|t| t.1).collect();
-        let arcs = self.graph.segments().len() * 2;
-        let cells = sources
+        let no_snap = Cell {
+            status: CellStatus::NoSnap,
+            cost: None,
+        };
+        let mut cells = rows
             .par_iter()
+            .enumerate()
             .map_init(
-                || Lean::new(arcs),
-                |scratch, &s| -> Result<Vec<Cell>> {
-                    let no_snap = Cell {
-                        status: CellStatus::NoSnap,
-                        cost: None,
+                || Lean::new(self),
+                |scratch, (i, &source)| -> Result<Vec<Cell>> {
+                    let Some((pos, first)) = source else {
+                        return Ok(vec![no_snap; destinations.len()]);
                     };
-                    let mut row = vec![no_snap; destinations.len()];
-                    let Some(snap) = snaps[s] else {
-                        return Ok(row);
-                    };
-                    let costs =
-                        self.costs(scratch, snap.position(self.graph), &positions, cancel)?;
-                    for (&(j, _), cost) in targets.iter().zip(costs) {
-                        row[j] = Cell {
-                            status: if cost.is_some() {
-                                CellStatus::Ok
-                            } else {
-                                CellStatus::Unreachable
-                            },
-                            cost,
-                        };
+                    if i != first {
+                        return Ok(Vec::new());
                     }
-                    Ok(row)
+                    let costs = self.costs(scratch, pos, &targets, cancel)?;
+                    Ok(columns
+                        .iter()
+                        .map(|&index| {
+                            let Some(j) = index else { return no_snap };
+                            let cost = costs[j as usize];
+                            Cell {
+                                status: if cost.is_some() {
+                                    CellStatus::Ok
+                                } else {
+                                    CellStatus::Unreachable
+                                },
+                                cost,
+                            }
+                        })
+                        .collect())
                 },
             )
-            .collect::<Result<_>>()?;
+            .collect::<Result<Vec<_>>>()?;
+        for (i, row) in rows.into_iter().enumerate() {
+            if let Some((_, first)) = row
+                && first != i
+            {
+                let (priced, rest) = cells.split_at_mut(i);
+                rest[0].clone_from(&priced[first]);
+            }
+        }
         Ok(Matrix {
             snaps,
             sources: sources.to_vec(),

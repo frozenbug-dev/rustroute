@@ -270,7 +270,7 @@ impl Prediction {
         if let Some(&p) = self.arc_profile.get(&arc) {
             return Some(usize::from(p));
         }
-        let class = graph.segment(arc).class;
+        let class = graph.segment(arc).group;
         self.class_profile
             .get((class as usize).checked_sub(1)?)
             .copied()
@@ -431,16 +431,22 @@ fn layout(
         bands.push(disjoint(&raw));
     }
     report.typical_profiles = names.len();
-    let class_profile: Vec<Option<u16>> = (0..graph.data.classes.len())
-        .map(|c| {
-            let facts = &graph.data.classes[c].0;
+    let class_profile: Vec<Option<u16>> = graph
+        .groups
+        .iter()
+        .map(|group| {
+            let facts = &graph.data.classes[group.representative].0;
             facts
                 .get("highway")
                 .and_then(|h| t.highways.get(h.as_str()))
                 .and_then(|p| index(p))
         })
         .collect();
-    report.typical_classes = class_profile.iter().filter(|p| p.is_some()).count();
+    report.typical_classes = class_profile
+        .iter()
+        .zip(&graph.groups)
+        .filter_map(|(profile, group)| profile.map(|_| group.count))
+        .sum();
     let mut arc_profile = HashMap::new();
     for w in &t.ways {
         let arcs = graph

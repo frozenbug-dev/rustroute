@@ -1,6 +1,12 @@
 //! Snapshot least-weight paths. A state includes the approach and any longer restriction history.
+mod labels;
 mod legs;
 mod potential;
+mod targets;
+
+pub(super) use labels::Lean;
+use labels::{Backtrack, Bounded, Key, Labels};
+pub(super) use targets::Targets;
 
 pub(super) use potential::Bounds;
 use potential::Potential;
@@ -96,151 +102,25 @@ pub(super) struct Step {
     weight: u64,
 }
 
-#[derive(Debug)]
-pub(super) struct Label {
-    cost: Cost,
-    previous: State,
-    step: Option<Step>,
+/// Only weight has a potential. Use the actual duration and distance
+/// for ties, then the weight so far and the deterministic state order.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+struct Entry {
+    estimate: u64,
+    ms: u64,
+    mm: u64,
+    weight: u64,
+    state: State,
 }
 
-/// Where a search keeps its best known cost per state. Routes keep back pointers;
-/// matrices keep costs only, in a dense per-arc table for the common history-free case.
-pub(super) trait Labels {
-    /// Cheapest label that has used at most this much of a distance budget.
-    fn cost(&self, state: State, mm: u64) -> Option<Cost>;
-    fn record(&mut self, to: State, cost: Cost, from: State, step: Option<Step>);
-}
-
-impl Labels for HashMap<State, Label> {
-    fn cost(&self, state: State, _: u64) -> Option<Cost> {
-        self.get(&state).map(|l| l.cost)
-    }
-    fn record(&mut self, to: State, cost: Cost, previous: State, step: Option<Step>) {
-        self.insert(
-            to,
-            Label {
-                cost,
-                previous,
-                step,
-            },
-        );
-    }
-}
-
-trait Backtrack: Labels {
-    fn label(&self, state: State, mm: u64) -> &Label;
-}
-
-impl Backtrack for HashMap<State, Label> {
-    fn label(&self, state: State, _: u64) -> &Label {
-        &self[&state]
-    }
-}
-
-/// A shorter, more expensive arrival may be the only one with enough distance
-/// left to reach the goal. Keep the nondominated arrivals only for bounded trips.
-#[derive(Default)]
-struct Bounded(HashMap<State, Vec<Label>>);
-
-impl Labels for Bounded {
-    fn cost(&self, state: State, mm: u64) -> Option<Cost> {
-        self.0
-            .get(&state)?
-            .iter()
-            .map(|l| l.cost)
-            .filter(|c| c.mm <= mm)
-            .min()
-    }
-
-    fn record(&mut self, to: State, cost: Cost, previous: State, step: Option<Step>) {
-        let labels = self.0.entry(to).or_default();
-        labels.retain(|l| l.cost < cost || l.cost.mm < cost.mm);
-        labels.push(Label {
-            cost,
-            previous,
-            step,
-        });
-    }
-}
-
-impl Backtrack for Bounded {
-    fn label(&self, state: State, mm: u64) -> &Label {
-        self.0[&state]
-            .iter()
-            .find(|l| l.cost.mm == mm)
-            .expect("retained predecessor")
-    }
-}
-
-/// Reusable cost-only labels for many-target searches.
-#[derive(Debug)]
-pub(super) struct Lean {
-    dense: Vec<Cost>,
-    touched: Vec<u32>,
-    sparse: HashMap<State, Cost>,
-    goals: Vec<Option<Cost>>,
-}
-
-const UNSET: Cost = Cost {
-    weight: u64::MAX,
-    ms: u64::MAX,
-    mm: u64::MAX,
-};
-
-impl Lean {
-    pub(super) fn new(arcs: usize) -> Self {
-        Self {
-            dense: vec![UNSET; arcs],
-            touched: Vec::new(),
-            sparse: HashMap::new(),
-            goals: Vec::new(),
-        }
-    }
-    fn reset(&mut self, targets: usize) {
-        for &i in &self.touched {
-            self.dense[i as usize] = UNSET;
-        }
-        self.touched.clear();
-        self.sparse.clear();
-        self.goals.clear();
-        self.goals.resize(targets, None);
-    }
-}
-
-impl Labels for Lean {
-    fn cost(&self, state: State, _: u64) -> Option<Cost> {
-        match state {
-            State::Arrival(arc, 0, Phase::Public, 0) => {
-                Some(self.dense[arc.0 as usize]).filter(|c| *c != UNSET)
-            }
-            State::Goal(i) => self.goals[i as usize],
-            _ => self.sparse.get(&state).copied(),
-        }
-    }
-    fn record(&mut self, to: State, cost: Cost, _: State, _: Option<Step>) {
-        match to {
-            State::Arrival(arc, 0, Phase::Public, 0) => {
-                let slot = &mut self.dense[arc.0 as usize];
-                if *slot == UNSET {
-                    self.touched.push(arc.0);
-                }
-                *slot = cost;
-            }
-            State::Goal(i) => self.goals[i as usize] = Some(cost),
-            _ => {
-                self.sparse.insert(to, cost);
-            }
-        }
-    }
-}
-
-/// Queue entries order by estimated total, then by the cost so far.
 struct Search<L> {
-    queue: BinaryHeap<Reverse<(Cost, Cost, State)>>,
+    queue: BinaryHeap<Reverse<Entry>>,
     labels: L,
     potential: Option<Potential>,
     limit_mm: u64,
     vias: Vec<Position>,
+    // Best weight to each interior waypoint, separately for both directions.
+    via_costs: Vec<Option<[u64; 2]>>,
 }
 
 impl<L: Labels> Search<L> {
@@ -251,12 +131,13 @@ impl<L: Labels> Search<L> {
             potential,
             limit_mm: u64::MAX,
             vias: Vec::new(),
+            via_costs: Vec::new(),
         }
     }
 
     fn relax(
         &mut self,
-        graph: &Graph,
+        policy: &Policy<'_>,
         from: State,
         to: State,
         base: Cost,
@@ -277,13 +158,18 @@ impl<L: Labels> Search<L> {
         } else {
             base
         };
-        if cost.mm <= self.limit_mm && self.labels.cost(to, cost.mm).is_none_or(|old| cost < old) {
-            self.labels.record(to, cost, from, step);
-            let mut estimate = cost;
-            if let Some(p) = &self.potential {
-                estimate.weight = estimate.weight.saturating_add(p.at(graph, to));
-            }
-            self.queue.push(Reverse((estimate, cost, to)));
+        if cost.mm <= self.limit_mm && self.labels.offer(policy.key(to), cost, from, step) {
+            let h = self
+                .potential
+                .as_ref()
+                .map_or(0, |p| p.at(policy.graph, to));
+            self.queue.push(Reverse(Entry {
+                estimate: cost.weight.saturating_add(h),
+                ms: cost.ms,
+                mm: cost.mm,
+                weight: cost.weight,
+                state: to,
+            }));
         }
         Ok(())
     }
@@ -292,23 +178,30 @@ impl<L: Labels> Search<L> {
 impl<L: Backtrack> Search<L> {
     /// Backtracking visits the last traversal first. In a bounded search the
     /// distance identifies which nondominated label was used at each state.
-    fn path(&self) -> Vec<(State, Step)> {
-        let mut state = State::Goal(0);
-        let mut mm = self
-            .labels
-            .cost(state, self.limit_mm)
-            .expect("settled goal")
-            .mm;
+    fn path(&self, policy: &Policy<'_>) -> Vec<(State, Step)> {
+        let mut label = self.labels.label(Key::Exact(State::Goal(0)), self.limit_mm);
         let mut steps = Vec::new();
-        while state != State::Start {
-            let label = self.labels.label(state, mm);
-            if let Some(step) = label.step {
-                mm -= u64::from(step.end.abs_diff(step.start));
-                steps.push((label.previous, step));
+        loop {
+            let before = label.previous;
+            let mm = label.cost.mm - label.span.map_or(0, |(_, a, b)| u64::from(a.abs_diff(b)));
+            let prev = self.labels.label(policy.key(before), mm);
+            if let Some((arc, start, end)) = label.span {
+                steps.push((
+                    before,
+                    Step {
+                        arc,
+                        start,
+                        end,
+                        ms: label.cost.ms - prev.cost.ms,
+                        weight: label.cost.weight - prev.cost.weight,
+                    },
+                ));
             }
-            state = label.previous;
+            if before == State::Start {
+                return steps;
+            }
+            label = prev;
         }
-        steps
     }
 
     fn result(
@@ -319,7 +212,7 @@ impl<L: Backtrack> Search<L> {
         explain: bool,
     ) -> Route {
         let trace = self
-            .path()
+            .path(policy)
             .into_iter()
             .rev()
             .map(|(before, step)| policy.traversal(before, step, explain))
@@ -484,7 +377,7 @@ impl Policy<'_> {
     ) -> Result<Route> {
         let potential = Potential::new(self, to);
         let mut search = Search::new(HashMap::new(), potential);
-        let (settled, found) = self.explore(&mut search, from, &[to], cancel)?;
+        let (settled, found) = self.explore(&mut search, from, &Targets::One(to), cancel)?;
         if found == 0 {
             bail!(RouteError::NoPath)
         }
@@ -496,8 +389,12 @@ impl Policy<'_> {
         let to = b.position(self.graph);
         let mut search = Search::new(Bounded::default(), Potential::new(self, to));
         search.limit_mm = limit_mm;
-        let (settled, found) =
-            self.explore(&mut search, a.position(self.graph), &[to], &self.cancel)?;
+        let (settled, found) = self.explore(
+            &mut search,
+            a.position(self.graph),
+            &Targets::One(to),
+            &self.cancel,
+        )?;
         if found == 0 {
             return Ok(None);
         }
@@ -507,19 +404,22 @@ impl Policy<'_> {
     }
 
     /// Least-weight totals from one position to each target, or `None` if unreachable.
-    pub(super) fn costs(
+    pub(super) fn costs<'s>(
         &self,
-        scratch: &mut Lean,
+        scratch: &'s mut Lean,
         from: Position,
-        targets: &[Position],
+        targets: &Targets,
         cancel: &Cancel,
-    ) -> Result<Vec<Option<Cost>>> {
+    ) -> Result<&'s [Option<Cost>]> {
+        if targets.len() == 0 {
+            return Ok(&[]);
+        }
         scratch.reset(targets.len());
-        let mut search = Search::new(std::mem::replace(scratch, Lean::new(0)), None);
+        let mut search = Search::new(std::mem::take(scratch), None);
         let result = self.explore(&mut search, from, targets, cancel);
         *scratch = search.labels;
         result?;
-        Ok(scratch.goals.clone())
+        Ok(&scratch.goals)
     }
 
     /// Duration and weight of one traversal entered `t0` ms after departure. A time-dependent
@@ -553,15 +453,23 @@ impl Policy<'_> {
         &self,
         search: &mut Search<L>,
         from: Position,
-        targets: &[Position],
+        targets: &Targets,
         cancel: &Cancel,
     ) -> Result<(usize, usize)> {
         let graph = self.graph;
-        search.relax(graph, State::Start, State::Start, Cost::default(), None)?;
+        search.relax(self, State::Start, State::Start, Cost::default(), None)?;
         let mut settled = 0;
         let mut found = 0;
-        while let Some(Reverse((_, cost, state))) = search.queue.pop() {
-            if search.labels.cost(state, cost.mm) != Some(cost) {
+        while let Some(Reverse(Entry {
+            estimate,
+            ms,
+            mm,
+            weight,
+            state,
+        })) = search.queue.pop()
+        {
+            let cost = Cost { weight, ms, mm };
+            if !search.labels.settle(self.key(state), state, cost) {
                 continue;
             }
             if let State::Goal(_) = state {
@@ -569,6 +477,11 @@ impl Policy<'_> {
                 if found == targets.len() {
                     break;
                 }
+                continue;
+            }
+            if let State::Arrival(_, _, _, via) = state
+                && search.past_waypoint(usize::from(via), estimate)
+            {
                 continue;
             }
             settled += 1;
@@ -587,12 +500,10 @@ impl Policy<'_> {
             while search.vias.get(usize::from(via)) == Some(&position) {
                 via += 1;
             }
-            if usize::from(via) == search.vias.len() {
-                for (i, &to) in targets.iter().enumerate() {
-                    if position == to {
-                        search.relax(graph, state, State::Goal(i as u32), cost, None)?;
-                    }
-                }
+            if usize::from(via) == search.vias.len()
+                && let Some(i) = targets.at(position)
+            {
+                search.relax(self, state, State::Goal(i), cost, None)?;
             }
             let candidates;
             let arcs = match position {
@@ -626,7 +537,7 @@ impl Policy<'_> {
     fn expand<L: Labels>(
         &self,
         search: &mut Search<L>,
-        targets: &[Position],
+        targets: &Targets,
         visit: Visit,
         arc: ArcId,
     ) -> Result<()> {
@@ -674,8 +585,12 @@ impl Policy<'_> {
             via += 1;
             station = end;
             if let Some(step) = travel(end) {
+                if let Some(best) = &mut search.via_costs[usize::from(via) - 1] {
+                    let slot = &mut best[usize::from(reverse)];
+                    *slot = (*slot).min(cost.weight.saturating_add(step.weight));
+                }
                 search.relax(
-                    graph,
+                    self,
                     state,
                     State::TurnBack(arc, next_phase, via),
                     cost,
@@ -684,21 +599,19 @@ impl Policy<'_> {
             }
         }
         if usize::from(via) == search.vias.len() {
-            for (i, &to) in targets.iter().enumerate() {
-                if let Position::Interior(id, end) = to
-                    && arc.segment() == id
-                    && end != start
+            for (i, end) in targets.along(arc.segment()) {
+                if end != start
                     && ahead(station, end)
                     && let Some(step) = travel(end)
                 {
-                    search.relax(graph, state, State::Goal(i as u32), cost, Some(step))?;
+                    search.relax(self, state, State::Goal(i), cost, Some(step))?;
                 }
             }
         }
         let end = if reverse { 0 } else { segment.length_mm };
         if let Some(step) = travel(end) {
             search.relax(
-                graph,
+                self,
                 state,
                 State::Arrival(arc, next, next_phase, via),
                 cost,
