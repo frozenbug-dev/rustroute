@@ -16,6 +16,8 @@ import type { Review } from '../lib/review'
 import { buildReport, emptyReview, reduce } from '../lib/review'
 import type { Search } from '../lib/search'
 import { fmtPoint, fmtPoints, legacyHash, MAX_VIA, parseView, point, points, validateSearch } from '../lib/search'
+import type { Detent } from '../lib/sheet'
+import { detentPx, phone, useSheet } from '../lib/sheet'
 import { BASES, loadStyle } from '../lib/style'
 import type { LngLat, Mode, Route as RouteJson, RouteParams } from '../lib/types'
 import { getConfig, getGraphs, getLive, getOutput, getRoute, parseLive, parseRoute, saveReport } from '../server/api.functions'
@@ -33,18 +35,16 @@ const CENTERS: Record<string, { zoom: number; center: LngLat }> = {
 }
 /** Width of the floating panel plus its 16 px margin on desktop, px. */
 const PANEL_PX = 408
-/** Height of the collapsed bottom sheet on phones, px; matches `.panel.collapsed` in styles.css. */
-const SHEET_COLLAPSED_PX = 152
-const phone = () => typeof window !== 'undefined' && window.innerWidth <= 640
 
 /**
  * The part of the map the panel covers. Given to MapLibre as the map's padding, so rotating,
  * pitching, the zoom buttons and `flyTo` all turn around the middle of the area you can see
  * instead of the middle of the window.
  */
-function covered(sheetOpen: boolean) {
+function covered(detent: Detent) {
   if (!phone()) return { top: 0, bottom: 0, left: PANEL_PX, right: 0 }
-  return { top: 0, bottom: sheetOpen ? Math.min(window.innerHeight * 0.62, 560) : SHEET_COLLAPSED_PX, left: 0, right: 0 }
+  // A full-height sheet leaves too little map to centre on, so the map keeps the half-height centre.
+  return { top: 0, bottom: Math.min(detentPx(detent), detentPx('half')), left: 0, right: 0 }
 }
 
 /** Extra room around a fitted route, on top of `covered`: clear of the map controls, px. */
@@ -293,23 +293,23 @@ function Viewer() {
   }
 
   const [depart, setDepart] = useState(search.depart ?? '')
-  const [sheetOpen, setSheetOpen] = useState(true)
+  const sheet = useSheet()
   useEffect(() => {
     const map = mapRef.current
     if (!map || !mapLoaded) return
     // setPadding is a camera jump that would cut short a running fit, so only call it on a change.
     const apply = () => {
-      const want = covered(sheetOpen), have = map.getPadding()
+      const want = covered(sheet.detent), have = map.getPadding()
       if (want.top !== have.top || want.bottom !== have.bottom || want.left !== have.left || want.right !== have.right) map.setPadding(want)
     }
     apply()
     window.addEventListener('resize', apply)
     return () => window.removeEventListener('resize', apply)
-  }, [mapLoaded, sheetOpen])
+  }, [mapLoaded, sheet.detent])
   const error = routeQuery.isError ? (routeQuery.error as Error).message : null
   const modeLabel = { car: 'Car', bike: 'Bike', walk: 'Walk' }[mode]
   const reviewSummary = route ? `${modeLabel} · ${(route.distance_mm / 1e6).toFixed(2)} km · ${duration(route.duration_ms)}` : modeLabel
-  const appStyle = { '--mode': MODE_COLOR[mode], '--mode-light': MODE_LIGHT[mode], '--mode-edge': MODE_EDGE[mode] } as React.CSSProperties
+  const appStyle = { '--mode': MODE_COLOR[mode], '--mode-light': MODE_LIGHT[mode], '--mode-edge': MODE_EDGE[mode], '--sheet-h': `${sheet.heightPx}px` } as React.CSSProperties
 
   return (
     <div className="app" style={appStyle}>
@@ -317,7 +317,7 @@ function Viewer() {
         <RouteMap
           mapRef={mapRef}
           mapStyle={style.data?.style ?? null}
-          initialView={{ ...initialView, padding: covered(true) }}
+          initialView={{ ...initialView, padding: covered('half') }}
           route={route}
           arcs={arcs}
           a={a}
@@ -356,21 +356,23 @@ function Viewer() {
         </Menu>
       )}
 
-      <aside className={`panel${sheetOpen ? '' : ' collapsed'}`}>
-        <Button className="sheet-handle" aria-label={sheetOpen ? 'Collapse the panel' : 'Expand the panel'} onPress={() => setSheetOpen(!sheetOpen)}>
-          <span />
-        </Button>
-        <header className="panel-head">
-          <span className="logo"><Icon d={PATHS.logo} size={22} /></span>
-          <h1>rustroute</h1>
-          <Picker label="Graph" compact className="chip-picker" value={graph ?? null} options={graphs.data?.graphs ?? []}
-            onChange={(g) => { fitted.current = false; setSearch({ graph: g }) }} />
-          <span className="grow" />
-          <Link className="btn docs-link" to="/docs">API</Link>
-          <Button className={`btn${reviewing ? ' danger-solid' : ' dark'}`} onPress={() => setSearch({ review: reviewing ? undefined : true })}>
-            {reviewing ? 'Done' : 'Review'}
+      <aside className={`panel${sheet.dragging ? ' dragging' : ''}`} data-detent={sheet.detent}>
+        <div className="sheet-grab" {...sheet.bind}>
+          <Button className="sheet-handle" aria-label={sheet.detent === 'peek' ? 'Expand the panel' : 'Collapse the panel'} onPress={sheet.toggle}>
+            <span />
           </Button>
-        </header>
+          <header className="panel-head">
+            <span className="logo"><Icon d={PATHS.logo} size={22} /></span>
+            <h1>rustroute</h1>
+            <Picker label="Graph" compact className="chip-picker" value={graph ?? null} options={graphs.data?.graphs ?? []}
+              onChange={(g) => { fitted.current = false; setSearch({ graph: g }) }} />
+            <span className="grow" />
+            <Link className="btn docs-link" to="/docs">API</Link>
+            <Button className={`btn${reviewing ? ' danger-solid' : ' dark'}`} onPress={() => setSearch({ review: reviewing ? undefined : true })}>
+              {reviewing ? 'Done' : 'Review'}
+            </Button>
+          </header>
+        </div>
 
         {!reviewing && (
           <>

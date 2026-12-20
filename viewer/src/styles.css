@@ -251,9 +251,13 @@ h1 { font-size: 16px; margin: 0; letter-spacing: -0.01em; }
 
 /* ---- Phones: the panel becomes a bottom sheet */
 @media (max-width: 640px) {
-  .panel { top: auto; left: 0; right: 0; bottom: 0; width: 100%; height: min(62vh, 560px); border-radius: 20px 20px 0 0; border-bottom: 0; }
-  .panel.collapsed { height: 152px; }
-  .sheet-handle { display: grid; place-items: center; flex: none; height: 22px; border: 0; background: transparent; padding: 0; }
+  .panel { top: auto; left: 0; right: 0; bottom: 0; width: 100%; height: var(--sheet-h); border-radius: 20px 20px 0 0; border-bottom: 0;
+    transition: height 0.28s cubic-bezier(0.2, 0.8, 0.2, 1); }
+  .panel { z-index: 2; }
+  .panel.dragging { transition: none; }
+  .sheet-grab { flex: none; touch-action: none; cursor: grab; }
+  .panel.dragging .sheet-grab { cursor: grabbing; }
+  .sheet-handle { display: grid; place-items: center; flex: none; width: 100%; height: 22px; border: 0; background: transparent; padding: 0; }
   .sheet-handle span { width: 40px; height: 5px; border-radius: 3px; background: #D1D5DB; box-shadow: inset 0 1px 1px rgba(17, 24, 39, 0.15); }
   .panel-head { padding-top: 4px; }
   .panel-head .docs-link { display: none; }
@@ -262,8 +266,7 @@ h1 { font-size: 16px; margin: 0; letter-spacing: -0.01em; }
   .bases .segment { padding: 0 8px; font-size: 12px; }
   .maplibregl-ctrl-scale { display: none; }
   /* Keep the attribution just above the sheet, whatever its height. */
-  .maplibregl-ctrl-bottom-right { bottom: min(62vh, 560px); }
-  .app:has(.panel.collapsed) .maplibregl-ctrl-bottom-right { bottom: 152px; }
+  .maplibregl-ctrl-bottom-right { bottom: min(var(--sheet-h), 62vh); }
   .banner, .hover { left: 50%; }
   .banner { bottom: auto; top: 64px; white-space: normal; height: auto; padding: 8px 14px; max-width: calc(100% - 24px); }
 }
