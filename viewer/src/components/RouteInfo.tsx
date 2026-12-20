@@ -1,8 +1,8 @@
 import { Disclosure, DisclosurePanel, Heading, ListBox, ListBoxItem } from 'react-aria-components'
 
-import { duration, meters } from '../lib/geometry'
+import { allSteps, duration, meters } from '../lib/geometry'
 import type { Intersection, Route } from '../lib/types'
-import { Icon, laneArrows, maneuverPath } from './icons'
+import { Icon, laneArrows, maneuverPath, PATHS } from './icons'
 import { Button } from './ui'
 
 function Lanes({ at }: { at?: Intersection | null }) {
@@ -35,7 +35,10 @@ export function RouteInfo({ route, step, onStep }: { route: Route; step: number 
     const mm = Math.abs(t.end_mm - t.start_mm)
     if (last?.way === t.span.way) { last.mm += mm; last.ms += t.duration_ms } else ways.push({ way: t.span.way, mm, ms: t.duration_ms })
   }
-  const steps = route.legs?.[0]?.steps ?? []
+  const steps = allSteps(route)
+  // Every leg but the last ends with an `arrive` at a via point: number them in order.
+  const vias = new Map<number, number>()
+  steps.forEach((s, i) => { if (s.maneuver.type === 'arrive' && i < steps.length - 1) vias.set(i, vias.size + 1) })
   return (
     <>
       <section className="summary">
@@ -62,11 +65,13 @@ export function RouteInfo({ route, step, onStep }: { route: Route; step: number 
         >
           {steps.map((s, i) => {
             const at = s.intersections.find((x) => x.lanes && x.geometry_index === s.geometry_range[0]) ?? (s.maneuver.type === 'depart' ? null : s.intersections[0])
+            const via = vias.get(i)
+            const text = via ? `Via point ${via} reached` : s.instruction
             return (
-              <ListBoxItem key={i} id={i} className="step" textValue={s.instruction}>
-                <span className="glyph"><Icon d={maneuverPath(s.maneuver)} size={16} width={2.2} /></span>
+              <ListBoxItem key={i} id={i} className={`step${via ? ' via' : ''}`} textValue={text}>
+                <span className="glyph"><Icon d={via ? PATHS.via : maneuverPath(s.maneuver)} size={16} width={2.2} /></span>
                 <span className="body">
-                  <span>{s.instruction}</span>
+                  <span>{text}</span>
                   <Lanes at={at} />
                 </span>
                 <span className="dist">{s.distance_mm ? meters(s.distance_mm) : ''}</span>
@@ -89,7 +94,7 @@ export function RouteInfo({ route, step, onStep }: { route: Route; step: number 
             <div><dt>weight</dt><dd>{route.weight.toLocaleString()}</dd></div>
             <div><dt>settled states</dt><dd>{route.settled.toLocaleString()}</dd></div>
             <div><dt>snap A</dt><dd>{route.snaps[0].distance_m.toFixed(1)} m</dd></div>
-            <div><dt>snap B</dt><dd>{route.snaps[1].distance_m.toFixed(1)} m</dd></div>
+            <div><dt>snap B</dt><dd>{route.snaps[route.snaps.length - 1].distance_m.toFixed(1)} m</dd></div>
             <div><dt>arcs</dt><dd>{route.trace.length.toLocaleString()}</dd></div>
             <div><dt>ways</dt><dd>{ways.length.toLocaleString()}</dd></div>
           </dl>

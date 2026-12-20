@@ -1,4 +1,4 @@
-import type { LaneChoice, LngLat, Route, TraceArc } from './types'
+import type { LaneChoice, LngLat, Route, Step, TraceArc } from './types'
 
 export function haversine(p: LngLat, q: LngLat) {
   const r = Math.PI / 180
@@ -47,6 +47,9 @@ export interface Arc {
   laneLine: LngLat[]
 }
 
+/** The steps of every leg in order. A via point ends one leg with `arrive` and starts the next with `depart`. */
+export const allSteps = (r: Route | null | undefined): Step[] => r?.legs?.flatMap((l) => l.steps) ?? []
+
 /** Splits the centreline and the lane line at the trace's arc boundaries (by length). */
 export function buildArcs(r: Route): Arc[] {
   const total = r.trace.reduce((t, a) => t + Math.abs(a.end_mm - a.start_mm), 0) || 1
@@ -55,7 +58,7 @@ export function buildArcs(r: Route): Arc[] {
   const centre = split(r.geometry.coordinates, cuts)
   const lane = r.lanes?.geometry ? split(r.lanes.geometry.coordinates, cuts) : centre
   const len = centre.cum.at(-1) || 1
-  const steps = r.legs?.[0]?.steps ?? []
+  const steps = allSteps(r)
   return r.trace.map((a, i) => {
     const mm = Math.abs(a.end_mm - a.start_mm)
     const [s, e] = [cuts[i] * len, cuts[i + 1] * len]

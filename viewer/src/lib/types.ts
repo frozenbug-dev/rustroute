@@ -6,6 +6,8 @@ export interface RouteParams {
   graph: string
   mode: Mode
   from: string
+  /** Via points in order, each "lon,lat". */
+  via: string[]
   to: string
   connected: boolean
   radius_m?: number

@@ -1,4 +1,5 @@
 import type { Arc } from './geometry'
+import { allSteps } from './geometry'
 import type { LngLat, Route } from './types'
 
 export const KINDS = [
@@ -135,7 +136,7 @@ export function buildReport({ review, route, arcs, search, view }: ReportInput) 
       index: a.index, way: a.a.span.way, name: a.name, distance_m: +(a.mm / 1000).toFixed(1), kmh: +a.kmh.toFixed(1),
       lane: a.lane?.kind ?? null, flagged: issueOf(review, a.index)?.n ?? null,
     })),
-    steps: route?.legs?.[0]?.steps?.map((s) => s.instruction) ?? [],
+    steps: allSteps(route).map((s) => s.instruction),
     route,
   }
 }

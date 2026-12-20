@@ -27,6 +27,7 @@ export const PATHS = {
   walk: 'M13 4.5a1.5 1.5 0 1 0 0-.01M10 21l2-6 3 3v3M9 12l2-4 4 2 2 3M11 8l-2 6',
   depart: 'M12 12m-4 0a4 4 0 1 0 8 0a4 4 0 1 0-8 0',
   arrive: 'M6 21V4M6 4h11l-2 4 2 4H6',
+  via: 'M12 3l7 9-7 9-7-9z',
   roundabout: 'M12 21v-7M8 10a4 4 0 1 1 8 0a4 4 0 1 1-8 0M14.8 7.2L19 3M15 3h4v4',
   swap: 'M7 4v16M3 8l4-4 4 4M17 20V4M13 16l4 4 4-4',
   chevron: 'M6 9l6 6 6-6',

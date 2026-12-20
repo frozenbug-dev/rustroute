@@ -6,6 +6,8 @@ export interface Search {
   mode?: Mode
   a?: string
   b?: string
+  /** Via points between A and B in order, "lon,lat;lon,lat". */
+  via?: string
   base?: string
   radius?: number
   connected?: boolean
@@ -32,7 +34,7 @@ export function validateSearch(s: Record<string, unknown>): Search {
   const mode = str(s.mode)
   return {
     graph: str(s.graph), mode: mode === 'car' || mode === 'bike' || mode === 'walk' ? mode : undefined,
-    a: str(s.a), b: str(s.b), base: str(s.base), radius: num(s.radius), connected: bool(s.connected),
+    a: str(s.a), b: str(s.b), via: str(s.via), base: str(s.base), radius: num(s.radius), connected: bool(s.connected),
     live: bool(s.live), depart: str(s.depart), view: str(s.view), step: num(s.step),
     review: bool(s.review), overlay: str(s.overlay), style: str(s.style), martin: str(s.martin),
   }
@@ -44,6 +46,15 @@ export function point(s?: string): LngLat | null {
 }
 
 export const fmtPoint = (p: LngLat) => p.map((v) => v.toFixed(6)).join(',')
+
+/** Most via points a route may have: the server takes 25 locations, A and B included. */
+export const MAX_VIA = 23
+
+export function points(s?: string): LngLat[] {
+  return (s ?? '').split(';').map((p) => point(p)).filter((p): p is LngLat => p !== null).slice(0, MAX_VIA)
+}
+
+export const fmtPoints = (ps: LngLat[]) => (ps.length ? ps.map(fmtPoint).join(';') : undefined)
 
 export function parseView(s?: string): { zoom: number; center: LngLat } | null {
   const v = s?.split('/').map(Number)

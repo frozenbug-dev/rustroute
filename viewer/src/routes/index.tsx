@@ -2,19 +2,20 @@ import { keepPreviousData, useMutation, useQuery } from '@tanstack/react-query'
 import { createFileRoute, Link, useNavigate } from '@tanstack/react-router'
 import type { MapRef } from '@vis.gl/react-maplibre'
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
-import { Disclosure, DisclosurePanel, DropZone, Heading, Input, TextField } from 'react-aria-components'
+import { Disclosure, DisclosurePanel, DropZone, Heading, Input, Menu, MenuItem, TextField } from 'react-aria-components'
 import type { DropItem, FileDropItem } from 'react-aria-components'
 
 import { ReviewPanel } from '../components/ReviewPanel'
 import { RouteInfo } from '../components/RouteInfo'
 import { Icon, PATHS } from '../components/icons'
+import type { Slot } from '../components/RouteMap'
 import { MODE_COLOR, MODE_EDGE, MODE_LIGHT, RouteMap } from '../components/RouteMap'
 import { Button, Num, Picker, Segmented, Text, Toggle } from '../components/ui'
-import { bounds, buildArcs, duration } from '../lib/geometry'
+import { allSteps, bounds, buildArcs, duration, haversine } from '../lib/geometry'
 import type { Review } from '../lib/review'
 import { buildReport, emptyReview, reduce } from '../lib/review'
 import type { Search } from '../lib/search'
-import { fmtPoint, legacyHash, parseView, point, validateSearch } from '../lib/search'
+import { fmtPoint, fmtPoints, legacyHash, MAX_VIA, parseView, point, points, validateSearch } from '../lib/search'
 import { BASES, loadStyle } from '../lib/style'
 import type { LngLat, Mode, Route as RouteJson, RouteParams } from '../lib/types'
 import { getConfig, getGraphs, getLive, getOutput, getRoute, parseLive, parseRoute, saveReport } from '../server/api.functions'
@@ -76,6 +77,7 @@ function Viewer() {
   const mode: Mode = search.mode ?? 'car'
   const a = point(search.a)
   const b = point(search.b)
+  const via = useMemo(() => points(search.via), [search.via])
   const reviewing = search.review === true
   const config = useQuery({ queryKey: ['config'], queryFn: () => getConfig(), staleTime: Infinity })
   const martin = search.martin ?? config.data?.tiles ?? `${location.protocol}//${location.hostname}:3001`
@@ -95,7 +97,7 @@ function Viewer() {
 
   const [dropped, setDropped] = useState<RouteJson | null>(null)
   const params: RouteParams | null = graph && a && b ? {
-    graph, mode, from: a.join(','), to: b.join(','), connected: search.connected ?? true, radius_m: search.radius ?? 100,
+    graph, mode, from: a.join(','), via: via.map((v) => v.join(',')), to: b.join(','), connected: search.connected ?? true, radius_m: search.radius ?? 100,
     depart: search.depart ?? null,
   } : null
   const routeQuery = useQuery({
@@ -158,12 +160,12 @@ function Viewer() {
   // ---- Steps
   const [step, setStep] = useState<number | null>(search.step ?? null)
   const stepLine = useMemo(() => {
-    const s = step === null ? null : route?.legs?.[0]?.steps?.[step]
+    const s = step === null ? null : allSteps(route)[step]
     return s && route ? route.geometry.coordinates.slice(s.geometry_range[0], s.geometry_range[1] + 1) : null
   }, [route, step])
   const focusStep = useCallback((i: number) => {
     setStep(i)
-    const s = route?.legs?.[0]?.steps?.[i]
+    const s = allSteps(route)[i]
     const map = mapRef.current
     if (s && map) map.flyTo({ center: s.maneuver.location, zoom: Math.max(map.getZoom(), 17.5), duration: 600 })
   }, [route])
@@ -178,15 +180,52 @@ function Viewer() {
     if (search.step !== undefined && route && !openedStep.current) { openedStep.current = true; focusStep(search.step) }
   }, [route, search.step, focusStep])
 
-  // ---- Pins
-  const place = (k: 'a' | 'b', p: LngLat | null) => {
+  // ---- Points: A, B and the via points between them
+  const place = (slot: Slot, p: LngLat | null) => {
     setDropped(null)
-    setSearch({ [k]: p ? fmtPoint(p) : undefined, step: undefined })
+    if (typeof slot === 'number') {
+      const next = [...via]
+      if (p) next[slot] = p
+      else next.splice(slot, 1)
+      setSearch({ via: fmtPoints(next), step: undefined })
+    } else setSearch({ [slot]: p ? fmtPoint(p) : undefined, step: undefined })
   }
+  /** Inserts a via point into the leg it lengthens least, measured as the crow flies. */
+  const addVia = (p: LngLat) => {
+    if (!a || !b || via.length >= MAX_VIA) return
+    const stops = [a, ...via, b]
+    let best = 0
+    let least = Infinity
+    for (let i = 0; i < stops.length - 1; i++) {
+      const detour = haversine(stops[i], p) + haversine(p, stops[i + 1]) - haversine(stops[i], stops[i + 1])
+      if (detour < least) { least = detour; best = i }
+    }
+    setDropped(null)
+    setSearch({ via: fmtPoints([...via.slice(0, best), p, ...via.slice(best)]), step: undefined })
+  }
+  // A focused point field waits for a map click to set its point.
+  const [picking, setPicking] = useState<Slot | null>(null)
+  const [menu, setMenu] = useState<{ at: LngLat; x: number; y: number } | null>(null)
+  const onMapClick = (p: LngLat, shift: boolean) => {
+    setMenu(null)
+    if (picking === null) return place(!a || shift ? 'a' : 'b', p)
+    place(picking, p)
+    setPicking(null)
+    ;(document.activeElement as HTMLElement | null)?.blur()
+  }
+  const slotName = (s: Slot) => (typeof s === 'number' ? `via point ${s + 1}` : s.toUpperCase())
+  // A right-click menu closes on a press anywhere else.
+  useEffect(() => {
+    if (!menu) return
+    const close = (e: PointerEvent) => { if (!(e.target as HTMLElement).closest('.context-menu')) setMenu(null) }
+    addEventListener('pointerdown', close, true)
+    return () => removeEventListener('pointerdown', close, true)
+  }, [menu])
 
   // ---- Keyboard
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') { setMenu(null); setPicking(null) }
       if ((e.target as HTMLElement).closest('input, textarea, [role=listbox], [role=combobox]')) return
       if (e.key === 'r' || e.key === 'R') setSearch({ review: reviewing ? undefined : true })
       else if (e.key === 'Escape' && reviewing) setSearch({ review: undefined })
@@ -245,7 +284,8 @@ function Viewer() {
       if (r?.geometry?.type !== 'LineString' || !r.snaps) throw new Error('not a rustroute route JSON')
       setDropped(r)
       fitted.current = false
-      setSearch({ a: fmtPoint(r.snaps[0].location), b: fmtPoint(r.snaps[1].location), mode: r.mode })
+      const located: LngLat[] = r.snaps.map((s: { location: LngLat }) => s.location)
+      setSearch({ a: fmtPoint(located[0]), via: fmtPoints(located.slice(1, -1)), b: fmtPoint(located[located.length - 1]), mode: r.mode })
       setDropError(null)
     } catch (err) {
       setDropError(`${file.name}: ${(err as Error).message}`)
@@ -282,13 +322,15 @@ function Viewer() {
           arcs={arcs}
           a={a}
           b={b}
+          via={via}
           stepLine={stepLine}
           live={live.data ?? null}
           overlay={droppedOverlay ?? overlay.data ?? null}
           reviewing={reviewing}
           review={review}
-          onPlace={(k, p) => place(k, p)}
-          onDrag={(k, p) => place(k, p)}
+          onMapClick={onMapClick}
+          onDrag={place}
+          onContext={setMenu}
           onArc={(index, range) => dispatch({ type: 'arc', index, range })}
           onPoint={(at) => dispatch({ type: 'point', at })}
           onUnpoint={(n, k) => dispatch({ type: 'unpoint', n, k })}
@@ -296,6 +338,23 @@ function Viewer() {
           onLoad={() => { window.viewerMap = mapRef.current?.getMap(); setMapLoaded(true) }}
         />
       </DropZone>
+      {picking !== null && !reviewing && (
+        <div className="banner"><span className="dot pick" />Click the map to set {slotName(picking)} · <kbd>Esc</kbd> to cancel</div>
+      )}
+      {menu && (
+        <Menu className="context-menu" aria-label="Route from this point" autoFocus="first"
+          style={{ left: Math.min(menu.x, innerWidth - 230), top: Math.min(menu.y, innerHeight - 150) }}
+          disabledKeys={a && b && via.length < MAX_VIA ? [] : ['via']}
+          onAction={(key) => {
+            if (key === 'via') addVia(menu.at)
+            else place(key as 'a' | 'b', menu.at)
+            setMenu(null)
+          }}>
+          <MenuItem id="a" className="menu-item"><span className="pin-mark">A</span>Route from here</MenuItem>
+          <MenuItem id="b" className="menu-item"><span className="pin-mark">B</span>Route to here</MenuItem>
+          <MenuItem id="via" className="menu-item"><span className="pin-mark via"><Icon d={PATHS.via} size={10} width={3} /></span>Add a via point here</MenuItem>
+        </Menu>
+      )}
 
       <aside className={`panel${sheetOpen ? '' : ' collapsed'}`}>
         <Button className="sheet-handle" aria-label={sheetOpen ? 'Collapse the panel' : 'Expand the panel'} onPress={() => setSheetOpen(!sheetOpen)}>
@@ -317,10 +376,14 @@ function Viewer() {
           <>
             <div className="points">
               <div className="point-fields">
-                <PointField label="A" value={search.a} onCommit={(p) => place('a', p)} />
-                <PointField label="B" value={search.b} onCommit={(p) => place('b', p)} />
+                <PointField label="A" value={search.a} picking={picking === 'a'} onPick={() => setPicking('a')} onCommit={(p) => { setPicking(null); place('a', p) }} />
+                {via.map((v, i) => (
+                  <PointField key={i} label={String(i + 1)} via value={fmtPoint(v)} picking={picking === i} onPick={() => setPicking(i)}
+                    onCommit={(p) => { setPicking(null); place(i, p) }} onRemove={() => { setPicking(null); place(i, null) }} />
+                ))}
+                <PointField label="B" value={search.b} picking={picking === 'b'} onPick={() => setPicking('b')} onCommit={(p) => { setPicking(null); place('b', p) }} />
               </div>
-              <Button className="btn icon" aria-label="Swap A and B" onPress={() => setSearch({ a: search.b, b: search.a, step: undefined })}>
+              <Button className="btn icon" aria-label="Swap A and B" onPress={() => setSearch({ a: search.b, b: search.a, via: fmtPoints([...via].reverse()), step: undefined })}>
                 <Icon d={PATHS.swap} />
               </Button>
             </div>
@@ -348,8 +411,8 @@ function Viewer() {
             <>
               {!route && !routeQuery.isFetching && (
                 <p className="hint">
-                  Click the map to place <b>A</b>, then <b>B</b>. Drag the pins to reroute; <kbd>Shift</kbd>-click moves A.
-                  Drop a route JSON on the map to show it.
+                  Click the map to place <b>A</b>, then <b>B</b>. To move a point, click its field and then the map, or drag its pin.
+                  Right-click the map to route from or to a place, or to add a via point. Drop a route JSON on the map to show it.
                 </p>
               )}
               {routeQuery.isFetching && !route && <div className="hint">Routing…</div>}
@@ -357,7 +420,7 @@ function Viewer() {
               {route && !error && <RouteInfo route={route} step={step} onStep={focusStep} />}
               {(a || b) && (
                 <p className="hint small">
-                  <Button className="link" onPress={() => { setDropped(null); setSearch({ a: undefined, b: undefined, step: undefined }) }}>Clear the route</Button>
+                  <Button className="link" onPress={() => { setDropped(null); setSearch({ a: undefined, b: undefined, via: undefined, step: undefined }) }}>Clear the route</Button>
                   {routeQuery.isFetching && route && <span> · updating…</span>}
                 </p>
               )}
@@ -400,10 +463,22 @@ function Viewer() {
   )
 }
 
-/** A or B as "lon,lat": shows the pin's coordinates, and moves the pin when a new pair is typed. */
-function PointField({ label, value, onCommit }: { label: 'A' | 'B'; value?: string; onCommit: (p: LngLat | null) => void }) {
+/**
+ * A route point as "lon,lat": shows the pin's coordinates, and moves the pin when a new pair is
+ * typed. Clicking it also arms the map, so the next map click sets this point.
+ */
+function PointField({ label, value, via = false, picking, onPick, onCommit, onRemove }: {
+  label: string
+  value?: string
+  via?: boolean
+  picking: boolean
+  onPick: () => void
+  onCommit: (p: LngLat | null) => void
+  onRemove?: () => void
+}) {
   const [text, setText] = useState(value ?? '')
   useEffect(() => setText(value ?? ''), [value])
+  const name = via ? `via point ${label}` : label
   const commit = () => {
     const t = text.trim()
     if (t === (value ?? '')) return
@@ -413,10 +488,14 @@ function PointField({ label, value, onCommit }: { label: 'A' | 'B'; value?: stri
     else setText(value ?? '')
   }
   return (
-    <TextField className="point" value={text} onChange={setText} aria-label={`Point ${label}, longitude,latitude`}>
-      <span className="pin-mark" aria-hidden="true">{label}</span>
-      <Input className="point-input" placeholder="Click the map, or type lon,lat"
-        onBlur={commit} onKeyDown={(e) => { if (e.key === 'Enter') commit() }} />
+    <TextField className={`point${picking ? ' picking' : ''}`} value={text} onChange={setText} aria-label={`Point ${name}, longitude,latitude`}>
+      <span className={`pin-mark${via ? ' via' : ''}`} aria-hidden="true">{label}</span>
+      <Input className="point-input" placeholder={picking ? `Click the map to set ${name}` : 'Click here, then the map, or type lon,lat'}
+        onFocus={onPick} onBlur={commit} onKeyDown={(e) => {
+          if (e.key === 'Enter') commit()
+          if (e.key === 'Escape') e.currentTarget.blur()
+        }} />
+      {onRemove && <Button className="point-remove" aria-label={`Remove ${name}`} onPress={onRemove}><Icon d={PATHS.close} size={12} width={2.4} /></Button>}
     </TextField>
   )
 }

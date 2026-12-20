@@ -107,12 +107,13 @@ export async function listGraphs() {
 }
 
 export async function route(p: RouteParams) {
-  if (!MODES.has(p.mode) || !COORD.test(p.from) || !COORD.test(p.to)) throw new RouteError('bad mode or coordinates')
+  const via = Array.isArray(p.via) ? p.via : []
+  if (!MODES.has(p.mode) || ![p.from, ...via, p.to].every((c) => COORD.test(c)) || via.length > 23) throw new RouteError('bad mode or coordinates')
   if (p.depart && !INSTANT.test(p.depart)) throw new RouteError('bad departure instant')
   const { url } = await backend(p.graph)
   const point = (s: string) => s.split(',').map(Number)
   const request = {
-    schema: 1, mode: p.mode, locations: [point(p.from), point(p.to)], steps: true, lanes: true,
+    schema: 1, mode: p.mode, locations: [p.from, ...via, p.to].map(point), steps: true, lanes: true,
     connected: p.connected,
     ...(p.radius_m ? { radius_m: Math.max(1, Math.round(p.radius_m)) } : {}),
     ...(p.depart ? { depart_at: p.depart } : {}),

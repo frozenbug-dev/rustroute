@@ -7,7 +7,7 @@ import type { Ref } from 'react'
 import { useMemo, useState } from 'react'
 
 import type { Arc } from '../lib/geometry'
-import { arcLabel } from '../lib/geometry'
+import { allSteps, arcLabel } from '../lib/geometry'
 import type { Review } from '../lib/review'
 import { colorOf, issueOf } from '../lib/review'
 import type { LiveLayer, LngLat, Route } from '../lib/types'
@@ -35,6 +35,9 @@ const lineWidth = (lo: number, hi: number): ExpressionSpecification => ['interpo
 const round = { 'line-join': 'round', 'line-cap': 'round' } as const
 const line = (coordinates: LngLat[]) => ({ type: 'Feature' as const, properties: {}, geometry: { type: 'LineString' as const, coordinates } })
 
+/** A route point: A, B, or the via point at that index. */
+export type Slot = 'a' | 'b' | number
+
 interface Props {
   mapRef: Ref<MapRef>
   mapStyle: string | StyleSpecification | null
@@ -43,13 +46,17 @@ interface Props {
   arcs: Arc[]
   a: LngLat | null
   b: LngLat | null
+  via: LngLat[]
   stepLine: LngLat[] | null
   live: LiveLayer | null
   overlay: GeoJSON.FeatureCollection | null
   reviewing: boolean
   review: Review
-  onPlace: (which: 'a' | 'b', p: LngLat, shift: boolean) => void
-  onDrag: (which: 'a' | 'b', p: LngLat) => void
+  /** A click on the map outside review mode, not on a maneuver. */
+  onMapClick: (p: LngLat, shift: boolean) => void
+  onDrag: (slot: Slot, p: LngLat) => void
+  /** A right-click outside review mode (with where it happened, in px from the map's corner), or null to close the menu. */
+  onContext: (at: { at: LngLat; x: number; y: number } | null) => void
   onArc: (index: number, range: boolean) => void
   onPoint: (p: LngLat) => void
   onUnpoint: (n: number, k: number) => void
@@ -74,7 +81,7 @@ export function RouteMap(p: Props) {
 
   const maneuvers = useMemo(() => ({
     type: 'FeatureCollection' as const,
-    features: (p.route?.legs?.[0]?.steps ?? []).slice(1, -1).map((s, i) => ({
+    features: allSteps(p.route).slice(1, -1).map((s, i) => ({
       type: 'Feature' as const, properties: { i: i + 1 }, geometry: { type: 'Point' as const, coordinates: s.maneuver.location },
     })),
   }), [p.route])
@@ -82,13 +89,13 @@ export function RouteMap(p: Props) {
   const snaps = useMemo(() => ({
     type: 'FeatureCollection' as const,
     features: (p.route?.snaps ?? []).flatMap((s, i) => {
-      const input = [p.a, p.b][i]
+      const input = [p.a, ...p.via, p.b][i]
       return [
         { type: 'Feature' as const, properties: {}, geometry: { type: 'Point' as const, coordinates: s.location } },
         ...(input ? [line([input, s.location])] : []),
       ]
     }),
-  }), [p.route, p.a, p.b])
+  }), [p.route, p.a, p.b, p.via])
 
   const onClick = (e: MapLayerMouseEvent) => {
     const f = e.features?.[0]
@@ -98,7 +105,7 @@ export function RouteMap(p: Props) {
       return p.onPoint([e.lngLat.lng, e.lngLat.lat])
     }
     if (f?.layer.id === 'maneuvers') return p.onManeuver(f.properties.i as number)
-    p.onPlace(!p.a || shift ? 'a' : 'b', [e.lngLat.lng, e.lngLat.lat], shift)
+    p.onMapClick([e.lngLat.lng, e.lngLat.lat], shift)
   }
   const onMove = (e: MapLayerMouseEvent) => {
     const f = p.reviewing ? e.features?.find((x) => x.layer.id.startsWith('arcs-hit')) : undefined
@@ -138,6 +145,12 @@ export function RouteMap(p: Props) {
         onMouseMove={onMove}
         onMouseLeave={() => setHover(null)}
         onLoad={p.onLoad}
+        onContextMenu={(e) => {
+          if (p.reviewing) return
+          e.preventDefault()
+          p.onContext({ at: [e.lngLat.lng, e.lngLat.lat], x: e.point.x, y: e.point.y })
+        }}
+        onMoveStart={() => p.onContext(null)}
         dragRotate={DRAG_ROTATE}
       >
         <ScaleControl position="bottom-right" />
@@ -207,6 +220,12 @@ export function RouteMap(p: Props) {
             </Marker>
           )
         })}
+        {p.via.map((at, i) => (
+          <Marker key={`via${i}`} longitude={at[0]} latitude={at[1]} draggable
+            onDragEnd={(e) => p.onDrag(i, [e.lngLat.lng, e.lngLat.lat])}>
+            <div className="pin via" title={`Via point ${i + 1}: drag to move`}>{i + 1}</div>
+          </Marker>
+        ))}
         {p.review.issues.flatMap((issue) => issue.points.map((pt, k) => (
           <Marker key={`${issue.n}-${k}`} longitude={pt[0]} latitude={pt[1]}
             onClick={(e) => { e.originalEvent.stopPropagation(); p.onUnpoint(issue.n, k) }}>
