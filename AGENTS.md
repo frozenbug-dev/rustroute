@@ -115,7 +115,7 @@ Then open e.g. `http://127.0.0.1:8090/?graph=romania&mode=car&a=21.2809,46.1691&
 
 **Matrices and exports** use the same policy and transitions (with Dijkstra and many targets), so a matrix cell always equals the route between the same two points.
 
-## Where things live
+## Codebase structure
 
 ```
 rustroute/
