@@ -2,8 +2,6 @@
 
 This file is for whoever changes the code, human or agent. The README explains how to *use* rustroute; this file explains how it works inside and how to work on it.
 
-It starts with the big picture (what the project is, how to get it running, the words we use, how a route is made), then shows where things live, then lists the rules and the detailed notes you need when touching a specific part.
-
 Open work is tracked in local, git-ignored plan files under `.agents/plans/`. They may be missing in a fresh clone.
 
 ## What rustroute is
