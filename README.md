@@ -63,6 +63,7 @@ The server speaks JSON over HTTP. Every request and response carries `"schema": 
 | `POST /matrix` | Costs between many stops |
 | `POST /trip` | Drive or ride to a transfer point, then walk |
 | `GET /live` | The live traffic revisions and the one in use |
+| `GET /live/features` | The closed and slowed roads as GeoJSON, to draw on a map |
 | `POST /live/feeds` | Publish live traffic (needs the API key) |
 | `POST /live/rollback` | Go back to an earlier live revision (needs the API key) |
 | `GET /health` | Whether the server is up, and which graph it serves |
@@ -201,15 +202,16 @@ Feeds are merged into numbered revisions, published atomically and can be rolled
 
 ## See routes on a map
 
-The [route viewer](viewer/) is a web app for looking at routes. It needs a source checkout, [mise](https://mise.jdx.dev/) and Docker:
+The [route viewer](viewer/) is a web app for looking at routes. It asks a running `rustroute serve` for everything, so start a server first. It needs a source checkout, [mise](https://mise.jdx.dev/) and Docker:
 
 ```sh
+mise run serve:romania   # the server on :8091 (or any rustroute serve, see below)
 mise run tiles:build     # street tiles with lanes, built with the rustile image (optional)
 mise run tiles           # serve them on :3001
 mise run viewer          # http://127.0.0.1:8090/
 ```
 
-Click to place A and B, drag the pins to reroute and switch between car, bike and walk. The panel shows distance, time, the steps and the OSM ways on the route; from zoom 16 the route is drawn in its lane over rustile's street detail. **Review route** lets you flag wrong parts of a route and export a report. `/docs` shows the API reference. The viewer runs the CLI for every request; `mise run serve:romania` and `mise run viewer:serve` route through a running server instead.
+Click to place A and B, drag the pins to reroute and switch between car, bike and walk. The panel shows distance, time, the steps and the OSM ways on the route; from zoom 16 the route is drawn in its lane over rustile's street detail. **Review route** lets you flag wrong parts of a route and export a report. `/docs` shows the API reference. The viewer talks to `http://127.0.0.1:8091` by default; set `RUSTROUTE_SERVE` to a comma-separated list of server URLs (for example the Docker Compose one) to use others, one graph per server.
 
 ## Reference
 

@@ -9,8 +9,8 @@ export interface Search {
   base?: string
   radius?: number
   connected?: boolean
+  /** Draw the server's live closures and slowdowns. Routes always use its live snapshot. */
   live?: boolean
-  at?: string
   depart?: string
   /** zoom/lat/lon pins the camera, e.g. for screenshots. */
   view?: string
@@ -33,7 +33,7 @@ export function validateSearch(s: Record<string, unknown>): Search {
   return {
     graph: str(s.graph), mode: mode === 'car' || mode === 'bike' || mode === 'walk' ? mode : undefined,
     a: str(s.a), b: str(s.b), base: str(s.base), radius: num(s.radius), connected: bool(s.connected),
-    live: bool(s.live), at: str(s.at), depart: str(s.depart), view: str(s.view), step: num(s.step),
+    live: bool(s.live), depart: str(s.depart), view: str(s.view), step: num(s.step),
     review: bool(s.review), overlay: str(s.overlay), style: str(s.style), martin: str(s.martin),
   }
 }

@@ -55,7 +55,7 @@ A store is a directory of numbered, complete revisions (`rev-00000001.json`, …
 
 ## Viewer
 
-`mise run viewer` shows a **live traffic** checkbox for a graph `X` when `data/out/X.live/` exists. Closed arcs are drawn as red dashes and slowed arcs in orange, under the route. The hash accepts `live=1` and `at=<RFC3339>`.
+`mise run viewer` shows a **live traffic** checkbox when its server has a published live snapshot. It draws `GET /live/features`: closed arcs as red dashes and slowed arcs in orange, under the route. Routes use the server's snapshot whether or not the layer is shown. The URL accepts `live=1`.
 
 ![Before: the static route along Strada Berzei](screenshots/m6-before.png)
 ![Live: roadworks close Strada Berzei, the route detours](screenshots/m6-live-closure.png)

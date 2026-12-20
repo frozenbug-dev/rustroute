@@ -7,7 +7,7 @@ use rustroute_core::{
     Graph, Policy, TripContext,
     live::{Feed, Live, Report, Store},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{fs, io, path::PathBuf, sync::Arc};
 
 #[derive(Args)]
@@ -136,38 +136,7 @@ pub(super) fn run(args: &LiveArgs) -> Result<()> {
             let live = live
                 .compile(&graph, &TripContext::default())?
                 .context("--live is required")?;
-            let features: Vec<_> = live
-                .affected()
-                .into_iter()
-                .map(|(arc, closed, speed)| {
-                    let segment = &graph.segments()[arc.segment().0 as usize];
-                    let mut shape: Vec<[f64; 2]> = graph
-                        .shape(arc.segment())
-                        .iter()
-                        .map(|c| c.position())
-                        .collect();
-                    if arc.reverse() {
-                        shape.reverse();
-                    }
-                    json!({
-                        "type": "Feature",
-                        "properties": {
-                            "kind": if closed { "closure" } else { "speed" },
-                            "way": segment.span.way,
-                            "reverse": arc.reverse(),
-                            "speed_kmh": speed,
-                            "observations": live.sources(arc),
-                            "stroke": if closed { "#d7191c" } else { "#fdae61" },
-                        },
-                        "geometry": {"type": "LineString", "coordinates": shape},
-                    })
-                })
-                .collect();
-            let collection = json!({
-                "type": "FeatureCollection",
-                "live": live.report(),
-                "features": features,
-            });
+            let collection = features(&graph, &live);
             match output {
                 Some(out) => {
                     protect(path, out)?;
@@ -177,4 +146,41 @@ pub(super) fn run(args: &LiveArgs) -> Result<()> {
             }
         }
     }
+}
+
+/// The arcs a compiled live snapshot closes or slows, as a `GeoJSON` `FeatureCollection` whose
+/// `live` member is the snapshot's report. `live show` and `GET /live/features` both answer this.
+pub(super) fn features(graph: &Graph, live: &Live) -> Value {
+    let features: Vec<_> = live
+        .affected()
+        .into_iter()
+        .map(|(arc, closed, speed)| {
+            let segment = &graph.segments()[arc.segment().0 as usize];
+            let mut shape: Vec<[f64; 2]> = graph
+                .shape(arc.segment())
+                .iter()
+                .map(|c| c.position())
+                .collect();
+            if arc.reverse() {
+                shape.reverse();
+            }
+            json!({
+                "type": "Feature",
+                "properties": {
+                    "kind": if closed { "closure" } else { "speed" },
+                    "way": segment.span.way,
+                    "reverse": arc.reverse(),
+                    "speed_kmh": speed,
+                    "observations": live.sources(arc),
+                    "stroke": if closed { "#d7191c" } else { "#fdae61" },
+                },
+                "geometry": {"type": "LineString", "coordinates": shape},
+            })
+        })
+        .collect();
+    json!({
+        "type": "FeatureCollection",
+        "live": live.report(),
+        "features": features,
+    })
 }

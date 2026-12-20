@@ -55,9 +55,9 @@ depends = ["data:romania"]
 run = "python3 bench/measure.py data/in/romania.osm.pbf 26.0975,44.435 26.0874,44.446"
 
 [tasks.viewer]
-description = "Route viewer on :8090 (TanStack Start): routes against the graphs in data/out/, review and export routes"
+description = "Route viewer on :8090 (TanStack Start), answering from rustroute serve (start serve:romania first; RUSTROUTE_SERVE for other servers)"
 dir = "viewer"
-run = ["cargo build --release", "npm ci --no-fund --no-audit", "npm run dev"]
+run = ["npm ci --no-fund --no-audit", "npm run dev"]
 
 [tasks."viewer:check"]
 description = "Typecheck and build the viewer"
@@ -81,12 +81,6 @@ run = [
   "test -f data/out/romania.rr || target/release/rustroute build data/in/romania.osm.pbf -o data/out/romania.rr --sort-mib 512",
   "target/release/rustroute serve data/out/romania.rr --listen 127.0.0.1:8091 --live data/out/romania.live --typical examples/predict/bucharest-typical.json",
 ]
-
-[tasks."viewer:serve"]
-description = "Route viewer on :8090 answering Romania from a running `mise run serve:romania`"
-dir = "viewer"
-env = { RUSTROUTE_SERVE = "romania=http://127.0.0.1:8091" }
-run = ["npm ci --no-fund --no-audit", "npm run dev"]
 
 [tasks.tiles]
 description = "Serve the viewer's rustile street tiles with Martin on :3001 (build them first with tiles:build)"

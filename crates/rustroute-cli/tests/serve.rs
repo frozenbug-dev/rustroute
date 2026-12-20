@@ -180,6 +180,7 @@ fn answers_equal_the_cli_and_errors_map_to_status_codes() {
     let (status, health) = server.call("GET", "/health", "");
     assert_eq!((status, health["status"].as_str()), (200, Some("ok")));
     assert_eq!(health["graph_format"], 2);
+    assert_eq!(health["graph"], "graph");
 
     // The prebuilt default policy and the CLI's fresh one give the same answer.
     let request = dir.path().join("bike.json");
@@ -389,6 +390,7 @@ fn trips_and_the_openapi_document_are_served() {
         "/live",
         "/live/feeds",
         "/live/rollback",
+        "/live/features",
     ] {
         assert!(api["paths"][path].is_object(), "{path} missing");
     }
@@ -437,6 +439,15 @@ fn feeds_published_over_http_need_the_api_key() {
         (400, Some("invalid_request"))
     );
 
+    let (status, headers, nothing) = server.exchange("GET", "/live/features", "", "");
+    assert_eq!(status, 200);
+    assert!(
+        headers.contains("content-type: application/geo+json"),
+        "{headers}"
+    );
+    assert_eq!(nothing["features"], json!([]));
+    assert!(nothing["live"].is_null());
+
     let (_, before) = server.call("POST", "/route", BIKE);
     assert_eq!(ways(&before), [10, 11]);
     let (status, published) = server.call_with("POST", "/live/feeds", &feed, &auth);
@@ -446,6 +457,25 @@ fn feeds_published_over_http_need_the_api_key() {
     let (_, after) = server.call("POST", "/route", BIKE);
     assert_eq!(after["live"]["revision"], 1);
     assert_eq!(ways(&after), [12, 13]);
+    // Both directions of way 11 are closed, and drawn as closures.
+    let (_, features) = server.call("GET", "/live/features", "");
+    assert_eq!(features["live"]["revision"], 1);
+    let kinds: Vec<_> = features["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["properties"]["way"].as_i64(),
+                f["properties"]["kind"].as_str(),
+            )
+        })
+        .collect();
+    assert!(kinds.len() >= 2, "{kinds:?}");
+    assert!(
+        kinds.iter().all(|k| *k == (Some(11), Some("closure"))),
+        "{kinds:?}"
+    );
 
     let empty = json!({"schema": 1, "source": "test", "issued_at": "2026-01-01T00:01:00Z",
         "observations": []})

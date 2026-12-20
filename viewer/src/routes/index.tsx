@@ -73,7 +73,7 @@ function Viewer() {
   const [dropped, setDropped] = useState<RouteJson | null>(null)
   const params: RouteParams | null = graph && a && b ? {
     graph, mode, from: a.join(','), to: b.join(','), connected: search.connected ?? true, radius_m: search.radius ?? 100,
-    live: hasLive && search.live === true, at: search.at ?? null, depart: search.depart ?? null,
+    depart: search.depart ?? null,
   } : null
   const routeQuery = useQuery({
     queryKey: ['route', params],
@@ -87,8 +87,8 @@ function Viewer() {
   const arcs = useMemo(() => (route ? buildArcs(route) : []), [route])
 
   const live = useQuery({
-    queryKey: ['live', graph, search.at],
-    queryFn: async () => parseLive(await getLive({ data: { graph: graph!, at: search.at } })),
+    queryKey: ['live', graph],
+    queryFn: async () => parseLive(await getLive({ data: graph! })),
     enabled: hasLive && search.live === true,
   })
   const overlay = useQuery({
@@ -278,7 +278,7 @@ function Viewer() {
               <Toggle isSelected={search.connected ?? true} onChange={(v) => setSearch({ connected: v ? undefined : false })}>Connected snapping</Toggle>
               {hasLive && (
                 <Toggle isSelected={search.live === true} onChange={(v) => setSearch({ live: v || undefined })}>
-                  Live traffic {live.data?.live && <span className="muted">rev {live.data.live.revision}: {live.data.live.closed_arcs} closed, {live.data.live.speed_arcs} slowed</span>}
+                  Show live traffic {live.data?.live && <span className="muted">rev {live.data.live.revision}: {live.data.live.closed_arcs} closed, {live.data.live.speed_arcs} slowed</span>}
                 </Toggle>
               )}
               <form onSubmit={(e) => { e.preventDefault(); setSearch({ depart: depart.trim() || undefined }) }}
@@ -292,8 +292,8 @@ function Viewer() {
         <div className="scroll">
           {style.data?.warning && <div className="warn">{style.data.warning}</div>}
           {graphs.isError && <div className="err">No API: {(graphs.error as Error).message}</div>}
-          {graphs.data && !graphs.data.graphs.length && <div className="err">No graphs in data/out/. Run <code>rustroute build</code> first.</div>}
-          {graphs.data && !graphs.data.binary && <div className="err">No release binary: run <code>cargo build --release</code>.</div>}
+          {graphs.data && !graphs.data.graphs.length && <div className="err">No rustroute server answers at {graphs.data.servers.join(', ')}. Start one with <code>mise run serve:romania</code>, or point <code>RUSTROUTE_SERVE</code> at yours.</div>}
+          {graphs.data && graphs.data.graphs.length > 0 && graphs.data.down.length > 0 && <div className="warn">Not answering: {graphs.data.down.join(', ')}</div>}
           {dropError && <div className="err">{dropError}</div>}
           {reviewing ? (
             route ? (

@@ -9,8 +9,6 @@ export interface RouteParams {
   to: string
   connected: boolean
   radius_m?: number
-  live?: boolean
-  at?: string | null
   depart?: string | null
 }
 

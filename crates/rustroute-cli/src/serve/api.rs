@@ -79,6 +79,7 @@ pub(super) fn router() -> (Router<Arc<AppState>>, utoipa::openapi::OpenApi) {
         .routes(routes!(matrix_handler))
         .routes(routes!(trip_handler))
         .routes(routes!(live_status))
+        .routes(routes!(live_features))
         .routes(routes!(live_publish))
         .routes(routes!(live_rollback))
         .split_for_parts();
@@ -282,6 +283,8 @@ where
 struct Health {
     /// `ok`, or `draining` once a stop signal arrived.
     status: &'static str,
+    /// The graph file's name without `.rr`, e.g. `romania`.
+    graph: String,
     source_sha256: String,
     graph_format: u32,
     /// The live snapshot requests are served from, if the server has a live store.
@@ -305,6 +308,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Health> {
         } else {
             "ok"
         },
+        graph: state.name.clone(),
         source_sha256: state.graph.source_sha256(),
         graph_format: state.graph.format_version(),
         live: state.pin().live.as_ref().map(|l| l.report().clone()),
@@ -471,6 +475,37 @@ async fn live_status(State(state): State<Arc<AppState>>) -> Result<Json<LiveStat
         store: status,
         live: state.pin().live.as_ref().map(|l| l.report().clone()),
     }))
+}
+
+/// Live features
+///
+/// The arcs the live snapshot closes or slows, as `GeoJSON` to draw on a map.
+/// A `FeatureCollection` of `LineString`s in the direction of travel, each with `kind`
+/// (`closure` or `speed`), `way`, `reverse`, `speed_kmh`, the `observations` behind it and a
+/// suggested `stroke` colour. Its `live` member is the snapshot's report, or `null` while
+/// nothing is published.
+#[utoipa::path(get, path = "/live/features", tag = "live", operation_id = "liveFeatures",
+    responses(
+        (status = 200, description = "The affected arcs as GeoJSON.", body = Object,
+         content_type = "application/geo+json"),
+        (status = 409, description = "The server has no live store (`--live`).", body = ErrorBody),
+    ))]
+async fn live_features(State(state): State<Arc<AppState>>) -> Result<Response, ApiError> {
+    live_store(&state)?;
+    let prebuilt = state.pin();
+    let state = Arc::clone(&state);
+    let Json(collection) = blocking(move || {
+        Ok(match &prebuilt.live {
+            Some(live) => crate::live::features(state.graph, live),
+            None => serde_json::json!({"type": "FeatureCollection", "live": null, "features": []}),
+        })
+    })
+    .await?;
+    Ok((
+        [(header::CONTENT_TYPE, "application/geo+json")],
+        Json(collection),
+    )
+        .into_response())
 }
 
 /// A newly published revision.

@@ -9,7 +9,7 @@ target/release/rustroute serve data/out/romania.rr --listen 127.0.0.1:8091 \
 curl -s localhost:8091/route -d '{"schema":1,"mode":"car","locations":[[26.0963,44.4378],[26.1180,44.4268]]}'
 ```
 
-`mise run serve:romania` (or `serve:monaco`) builds the graph if it is missing and starts the server on `:8091` with a live store in `data/out/<name>.live`; set `RUSTROUTE_API_KEY` first to enable live writes. `mise run viewer:serve` starts the viewer answering Romania from it.
+`mise run serve:romania` (or `serve:monaco`) builds the graph if it is missing and starts the server on `:8091` with a live store in `data/out/<name>.live`; set `RUSTROUTE_API_KEY` first to enable live writes. `mise run viewer` then starts the viewer, which answers everything from it.
 
 On start the server prints `{"listening": "<address>"}` on stdout (`--listen 127.0.0.1:0` picks a free port), then logs with `tracing`.
 
@@ -21,11 +21,12 @@ On start the server prints `{"listening": "<address>"}` on stdout (`--listen 127
 
 | Request | Answer |
 |---|---|
-| `GET /health` | `status` (`ok` or `draining`), graph digest and format, the live report, requests in flight |
+| `GET /health` | `status` (`ok` or `draining`), the graph's name (its file name without `.rr`), digest and format, the live report, requests in flight |
 | `POST /route` | The body and response of `rustroute route --request`, including `steps`, `lanes` and `explain`, in any mode: `car`, `bike` or `walk` |
 | `POST /matrix` | The body and response of `rustroute matrix --request`, in any mode |
 | `POST /trip` | The body and response of `rustroute trip --request`: drive or ride to a transfer point, then continue in a second mode, e.g. `["car", "walk"]` or `["bike", "walk"]` |
 | `GET /live` | The live store's revisions and the snapshot in use |
+| `GET /live/features` | The arcs the snapshot closes or slows, as a GeoJSON `FeatureCollection` (the output of `rustroute live show`) |
 | `POST /live/feeds` | Publish a live feed (schema 1, as for `rustroute live publish`); needs the API key |
 | `POST /live/rollback` | Make an earlier revision current: `{"revision": 3}`; needs the API key |
 | `GET /openapi.json` | The OpenAPI document |
@@ -94,4 +95,4 @@ Contraction hierarchies or landmarks (ALT) would cut long queries further. They 
 
 ## The viewer
 
-`RUSTROUTE_SERVE=romania=http://127.0.0.1:8091 mise run viewer` sends that graph's routes to a running server instead of starting the CLI for each one. It falls back to the CLI when the server's live setting differs from the viewer's toggle or when a fixed instant is asked for. A live Bucharest route with steps and lanes takes about 0.1 s that way instead of 1.4 s.
+The viewer never runs the CLI: routes, the live layer and the API document all come from `rustroute serve`. It asks `http://127.0.0.1:8091` by default; `RUSTROUTE_SERVE=URL,URL,... mise run viewer` uses other servers, one graph each, named by their `/health` (write `NAME=URL` to rename one). Routes always use the server's live snapshot; the viewer's live toggle only draws it. Departure times need a server started with `--typical`. A live Bucharest route with steps and lanes takes about 0.1 s.

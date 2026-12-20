@@ -1,122 +1,118 @@
-// Server-only side of the viewer: runs the release `rustroute` binary against graphs in
-// data/out/, or forwards to a running `rustroute serve` (RUSTROUTE_SERVE=romania=http://...).
-// Every CLI request reopens the graph, so expect about a second per Romania route.
-import { execFile } from 'node:child_process'
-import { existsSync, statSync } from 'node:fs'
+// Server-only side of the viewer. Routes, live layers and the API document come from running
+// `rustroute serve` instances over HTTP; the viewer never runs the binary. Only result files and
+// review reports are read and written here, under data/out/.
+import { existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 
 import type { RouteParams } from '../lib/types'
 
 const ROOT = resolve(process.env.RUSTROUTE_ROOT ?? join(process.cwd(), '..'))
-const BIN = process.env.RUSTROUTE_BIN ?? join(ROOT, 'target/release/rustroute')
 const GRAPHS = process.env.RUSTROUTE_GRAPHS ?? join(ROOT, 'data/out')
-const TYPICAL = process.env.RUSTROUTE_TYPICAL ?? join(ROOT, 'examples/predict/bucharest-typical.json')
 const REPORTS = join(GRAPHS, 'reports')
-// NAME=URL pairs, comma separated: answer that graph from `rustroute serve`.
-const BACKENDS = new Map(
-  (process.env.RUSTROUTE_SERVE ?? '')
-    .split(',')
-    .filter(Boolean)
-    .map((pair) => pair.split('=', 2) as [string, string]),
-)
+/** `rustroute serve` instances, comma separated: `URL`, or `NAME=URL` to rename the graph. */
+const SERVE = (process.env.RUSTROUTE_SERVE || 'http://127.0.0.1:8091')
+  .split(',')
+  .map((entry) => entry.trim())
+  .filter(Boolean)
+  .map((entry) => {
+    const named = entry.match(/^([\w.-]+)=(.+)$/)
+    return { name: named?.[1] ?? null, url: (named?.[2] ?? entry).replace(/\/$/, '') }
+  })
 const COORD = /^-?\d+(\.\d+)?,-?\d+(\.\d+)?$/
 const INSTANT = /^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d)?Z$/
 const MODES = new Set(['car', 'bike', 'walk'])
 
 export class RouteError extends Error {}
 
-async function graphFiles(): Promise<Map<string, string>> {
-  const names = existsSync(GRAPHS) ? await readdir(GRAPHS) : []
-  return new Map(names.filter((n) => n.endsWith('.rr')).map((n) => [n.slice(0, -3), join(GRAPHS, n)]))
+interface Health {
+  graph: string
+  live: { revision: number } | null
 }
 
-export async function listGraphs() {
-  const graphs = [...(await graphFiles()).keys()].sort()
-  // A live store for graph X lives in data/out/X.live/ (see `rustroute live`).
-  const live = graphs.filter((g) => existsSync(join(GRAPHS, `${g}.live`)) && statSync(join(GRAPHS, `${g}.live`)).isDirectory())
-  return { graphs, live, binary: existsSync(BIN) }
+interface Backend {
+  name: string
+  url: string
+  live: boolean
 }
 
-function run(args: string[]): Promise<unknown> {
-  if (!existsSync(BIN)) throw new RouteError(`missing ${BIN}: run \`cargo build --release\` first`)
-  return new Promise((done, fail) => {
-    execFile(BIN, args, { env: { RUST_LOG: 'warn', PATH: '/usr/bin:/bin' }, maxBuffer: 256 << 20 }, (err, stdout, stderr) => {
-      if (!err) {
-        try {
-          return done(JSON.parse(stdout))
-        } catch {
-          return fail(new RouteError('rustroute printed something that is not JSON'))
-        }
-      }
+/** Ask every server which graph it serves; the answer is kept briefly so a route costs one call. */
+async function discover(): Promise<{ backends: Backend[]; down: string[] }> {
+  const answers = await Promise.all(
+    SERVE.map(async ({ name, url }) => {
       try {
-        return fail(new RouteError(JSON.parse(stdout).error.message))
+        const res = await fetch(`${url}/health`, { signal: AbortSignal.timeout(2000) })
+        const health = (await res.json()) as Health
+        return { name: name ?? (health.graph || url), url, live: health.live != null }
       } catch {
-        const lines = stderr.trim().split('\n').filter((l) => l.startsWith('Error'))
-        const msg = lines.at(-1) ?? stderr.trim().slice(-500)
-        return fail(new RouteError(msg.replace(/^Error: /, '')))
+        return url
       }
-    })
-  })
+    }),
+  )
+  const backends = answers.filter((a): a is Backend => typeof a !== 'string')
+  const down = answers.filter((a): a is string => typeof a === 'string')
+  return { backends, down }
 }
 
-function liveFlags(graph: string, at?: string | null) {
-  const store = join(GRAPHS, `${graph}.live`)
-  if (!existsSync(store) || (at && !INSTANT.test(at))) throw new RouteError('no live store or bad instant')
-  return ['--live', store, ...(at ? ['--live-at', at] : [])]
+let cached: { at: number; value: ReturnType<typeof discover> } | null = null
+function backends() {
+  if (!cached || Date.now() - cached.at > 5000) cached = { at: Date.now(), value: discover() }
+  return cached.value
 }
 
-/** Answer from `rustroute serve`; null to fall back to the CLI. */
-async function forward(base: string, p: RouteParams): Promise<unknown | null> {
-  let health: { live?: unknown }
-  try {
-    health = await (await fetch(`${base}/health`, { signal: AbortSignal.timeout(2000) })).json()
-  } catch {
-    return null
+async function backend(graph: string): Promise<Backend> {
+  const found = (await backends()).backends.find((b) => b.name === graph)
+  if (!found) {
+    cached = null
+    throw new RouteError(`no running rustroute serve answers graph ${JSON.stringify(graph)}`)
   }
-  if ((health.live != null) !== Boolean(p.live)) return null
-  const point = (s: string) => s.split(',').map(Number)
-  const request = {
-    schema: 1, mode: p.mode, locations: [point(p.from), point(p.to)], steps: true, lanes: true,
-    connected: p.connected, ...(p.radius_m ? { radius_m: p.radius_m } : {}),
-  }
+  return found
+}
+
+/** Call a server and return its JSON, turning a schema 1 error body into a RouteError. */
+async function call(url: string, init?: RequestInit): Promise<unknown> {
   let res: Response
   try {
-    res = await fetch(`${base}/route`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request),
-      signal: AbortSignal.timeout(30000),
-    })
-  } catch {
-    return null
+    res = await fetch(url, { ...init, signal: AbortSignal.timeout(60000) })
+  } catch (e) {
+    cached = null
+    throw new RouteError(`rustroute serve at ${new URL(url).origin} did not answer: ${(e as Error).message}`)
   }
-  const body = await res.json().catch(() => null)
-  if (!res.ok) throw new RouteError(body?.error?.message ?? `backend answered ${res.status}`)
+  const body = (await res.json().catch(() => null)) as { error?: { message?: string } } | null
+  if (!res.ok) throw new RouteError(body?.error?.message ?? `rustroute serve answered ${res.status}`)
   return body
 }
 
-export async function route(p: RouteParams) {
-  const graphs = await graphFiles()
-  const file = graphs.get(p.graph)
-  if (!file) throw new RouteError(`unknown graph ${JSON.stringify(p.graph)}`)
-  if (!MODES.has(p.mode) || !COORD.test(p.from) || !COORD.test(p.to)) throw new RouteError('bad mode or coordinates')
-  if (p.depart && !INSTANT.test(p.depart)) throw new RouteError('bad departure instant')
-  const backend = BACKENDS.get(p.graph)
-  if (backend && !p.at && !p.depart) {
-    const answer = await forward(backend, p)
-    if (answer) return answer
+export async function listGraphs() {
+  const { backends: found, down } = await backends()
+  return {
+    graphs: found.map((b) => b.name).sort(),
+    live: found.filter((b) => b.live).map((b) => b.name),
+    servers: SERVE.map((s) => s.url),
+    down,
   }
-  const args = ['route', file, '--mode', p.mode, '--from', p.from, '--to', p.to, '--steps', '--lanes']
-  if (p.radius_m) args.push('--radius-m', String(Math.max(1, Math.round(p.radius_m))))
-  if (p.connected) args.push('--connected')
-  if (p.depart) args.push('--depart-at', p.depart, '--typical', TYPICAL)
-  if (p.live) args.push(...liveFlags(p.graph, p.depart ? null : p.at))
-  return run(args)
 }
 
-export async function live(graph: string, at?: string | null) {
-  const file = (await graphFiles()).get(graph)
-  if (!file) throw new RouteError(`unknown graph ${JSON.stringify(graph)}`)
-  return run(['live', 'show', file, ...liveFlags(graph, at)])
+export async function route(p: RouteParams) {
+  if (!MODES.has(p.mode) || !COORD.test(p.from) || !COORD.test(p.to)) throw new RouteError('bad mode or coordinates')
+  if (p.depart && !INSTANT.test(p.depart)) throw new RouteError('bad departure instant')
+  const { url } = await backend(p.graph)
+  const point = (s: string) => s.split(',').map(Number)
+  const request = {
+    schema: 1, mode: p.mode, locations: [point(p.from), point(p.to)], steps: true, lanes: true,
+    connected: p.connected,
+    ...(p.radius_m ? { radius_m: Math.max(1, Math.round(p.radius_m)) } : {}),
+    ...(p.depart ? { depart_at: p.depart } : {}),
+  }
+  return call(`${url}/route`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request),
+  })
+}
+
+/** The arcs the server's live snapshot closes or slows, as GeoJSON. */
+export async function live(graph: string) {
+  const { url } = await backend(graph)
+  return call(`${url}/live/features`)
 }
 
 /** JSON results written directly into the graphs directory, e.g. ortools-vrp.geojson. */
@@ -142,21 +138,18 @@ export async function saveReport(report: string, mode: string, png: string | nul
   return { path: json, image }
 }
 
-// The OpenAPI document of `rustroute serve`, with the servers to try requests against. Taken
-// from the first running server in RUSTROUTE_SERVE, so it matches that build; otherwise
-// generated by the binary (`rustroute openapi`) and pointed at serve's default address.
+// The OpenAPI document of the first running server, with every configured server to try
+// requests against.
 export async function openapi() {
-  const backends = [...BACKENDS].map(([name, url]) => ({ url: url.replace(/\/$/, ''), description: `rustroute serve (${name})` }))
-  const servers = backends.length ? backends : [{ url: 'http://127.0.0.1:8091', description: 'rustroute serve (default address)' }]
-  for (const { url } of backends) {
+  const { backends: found } = await backends()
+  const servers = found.map((b) => ({ url: b.url, description: `rustroute serve (${b.name})` }))
+  for (const { url } of found) {
     try {
-      const res = await fetch(`${url}/openapi.json`, { signal: AbortSignal.timeout(2000) })
-      if (res.ok) return { spec: { ...(await res.json()), servers }, source: url }
+      const spec = (await call(`${url}/openapi.json`)) as Record<string, unknown>
+      return { spec: { ...spec, servers }, source: url }
     } catch {
-      // Not running: try the next one, then the binary.
+      // Gone since discovery: try the next one.
     }
   }
-  const spec = (await run(['openapi'])) as Record<string, unknown>
-  return { spec: { ...spec, servers }, source: 'rustroute openapi' }
+  throw new RouteError(`no rustroute serve answers at ${SERVE.map((s) => s.url).join(', ')}`)
 }
-

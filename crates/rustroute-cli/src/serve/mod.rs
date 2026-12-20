@@ -113,6 +113,8 @@ impl Prebuilt {
 /// Everything the handlers share.
 struct AppState {
     graph: &'static Graph,
+    /// The graph file's stem, e.g. `romania` for `romania.rr`, so clients can tell servers apart.
+    name: String,
     store: Option<Store>,
     prebuilt: RwLock<Arc<Prebuilt>>,
     /// Typical speeds and the live store for requests with `depart_at`.
@@ -224,6 +226,10 @@ async fn serve(args: &ServeArgs) -> Result<()> {
         .max(1);
     let state = Arc::new(AppState {
         graph,
+        name: args
+            .graph
+            .file_stem()
+            .map_or_else(String::new, |s| s.to_string_lossy().into_owned()),
         store,
         prebuilt: RwLock::new(Arc::new(Prebuilt::build(graph, live)?)),
         sources: Sources {

@@ -11,8 +11,8 @@ export const getRoute = createServerFn()
   .handler(async ({ data }) => JSON.stringify(await rr.route(data)))
 
 export const getLive = createServerFn()
-  .validator((p: { graph: string; at?: string | null }) => p)
-  .handler(async ({ data }) => JSON.stringify(await rr.live(data.graph, data.at)))
+  .validator((graph: string) => graph)
+  .handler(async ({ data }) => JSON.stringify(await rr.live(data)))
 
 export const getOutput = createServerFn()
   .validator((name: string) => name)
