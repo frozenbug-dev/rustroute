@@ -31,7 +31,7 @@ const line = (coordinates: LngLat[]) => ({ type: 'Feature' as const, properties:
 interface Props {
   mapRef: Ref<MapRef>
   mapStyle: string | StyleSpecification | null
-  initialView: { zoom: number; center: LngLat }
+  initialView: { zoom: number; center: LngLat; padding?: { top: number; bottom: number; left: number; right: number } }
   route: Route | null
   arcs: Arc[]
   a: LngLat | null
@@ -122,7 +122,7 @@ export function RouteMap(p: Props) {
     <>
       <Map
         ref={p.mapRef}
-        initialViewState={{ longitude: p.initialView.center[0], latitude: p.initialView.center[1], zoom: p.initialView.zoom }}
+        initialViewState={{ longitude: p.initialView.center[0], latitude: p.initialView.center[1], zoom: p.initialView.zoom, padding: p.initialView.padding }}
         mapStyle={p.mapStyle}
         style={{ position: 'absolute', inset: 0 }}
         interactiveLayerIds={p.reviewing ? ['arcs-hit', 'arcs-hit-lane'] : ['maneuvers']}

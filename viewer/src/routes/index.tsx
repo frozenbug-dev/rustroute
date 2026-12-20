@@ -30,11 +30,25 @@ const CENTERS: Record<string, { zoom: number; center: LngLat }> = {
   monaco: { zoom: 14, center: [7.4246, 43.7384] },
   romania: { zoom: 12, center: [26.1025, 44.4268] },
 }
-/** Map padding that keeps a fitted route clear of the floating panel and controls (or, on phones, of the bottom sheet). */
-function pad() {
-  if (typeof window === 'undefined' || window.innerWidth > 640) return { top: 60, bottom: 60, left: 448, right: 290 }
-  const sheet = document.querySelector('.panel.collapsed') ? 152 : Math.min(window.innerHeight * 0.62, 560)
-  return { top: 110, bottom: sheet + 30, left: 30, right: 70 }
+/** Width of the floating panel plus its 16 px margin on desktop, px. */
+const PANEL_PX = 408
+/** Height of the collapsed bottom sheet on phones, px; matches `.panel.collapsed` in styles.css. */
+const SHEET_COLLAPSED_PX = 152
+const phone = () => typeof window !== 'undefined' && window.innerWidth <= 640
+
+/**
+ * The part of the map the panel covers. Given to MapLibre as the map's padding, so rotating,
+ * pitching, the zoom buttons and `flyTo` all turn around the middle of the area you can see
+ * instead of the middle of the window.
+ */
+function covered(sheetOpen: boolean) {
+  if (!phone()) return { top: 0, bottom: 0, left: PANEL_PX, right: 0 }
+  return { top: 0, bottom: sheetOpen ? Math.min(window.innerHeight * 0.62, 560) : SHEET_COLLAPSED_PX, left: 0, right: 0 }
+}
+
+/** Extra room around a fitted route, on top of `covered`: clear of the map controls, px. */
+function margin() {
+  return phone() ? { top: 110, bottom: 30, left: 30, right: 70 } : { top: 60, bottom: 60, left: 40, right: 290 }
 }
 
 declare global {
@@ -127,7 +141,7 @@ function Viewer() {
   const fitted = useRef(!!view)
   const fit = useCallback((coords: LngLat[], maxZoom = 17) => {
     const bb = bounds(coords)
-    if (bb) mapRef.current?.fitBounds(bb, { padding: pad(), maxZoom, duration: 500 })
+    if (bb) mapRef.current?.fitBounds(bb, { padding: margin(), maxZoom, duration: 500 })
   }, [])
   // The map is created once its style has loaded, which can be after the route arrives.
   const [mapLoaded, setMapLoaded] = useState(false)
@@ -240,6 +254,18 @@ function Viewer() {
 
   const [depart, setDepart] = useState(search.depart ?? '')
   const [sheetOpen, setSheetOpen] = useState(true)
+  useEffect(() => {
+    const map = mapRef.current
+    if (!map || !mapLoaded) return
+    // setPadding is a camera jump that would cut short a running fit, so only call it on a change.
+    const apply = () => {
+      const want = covered(sheetOpen), have = map.getPadding()
+      if (want.top !== have.top || want.bottom !== have.bottom || want.left !== have.left || want.right !== have.right) map.setPadding(want)
+    }
+    apply()
+    window.addEventListener('resize', apply)
+    return () => window.removeEventListener('resize', apply)
+  }, [mapLoaded, sheetOpen])
   const error = routeQuery.isError ? (routeQuery.error as Error).message : null
   const modeLabel = { car: 'Car', bike: 'Bike', walk: 'Walk' }[mode]
   const reviewSummary = route ? `${modeLabel} · ${(route.distance_mm / 1e6).toFixed(2)} km · ${duration(route.duration_ms)}` : modeLabel
@@ -251,7 +277,7 @@ function Viewer() {
         <RouteMap
           mapRef={mapRef}
           mapStyle={style.data?.style ?? null}
-          initialView={initialView}
+          initialView={{ ...initialView, padding: covered(true) }}
           route={route}
           arcs={arcs}
           a={a}
