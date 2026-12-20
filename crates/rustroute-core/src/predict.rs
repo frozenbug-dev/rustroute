@@ -28,6 +28,7 @@ use crate::{ArcId, Graph, Mode};
 
 /// Typical (historical) speeds as factors of the profile speed by local time of week.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Typical {
     pub schema: u32,
@@ -47,6 +48,7 @@ pub struct Typical {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Band {
     /// Two-letter days: `mo` … `su`.
@@ -60,6 +62,7 @@ pub struct Band {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct WayPattern {
     pub way: i64,
@@ -135,6 +138,7 @@ impl Typical {
 /// Inputs of a time-dependent query, kept apart from the policy so one prediction is built
 /// per request.
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct PredictionReport {
     pub depart_at: String,
     pub horizon_end: String,

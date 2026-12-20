@@ -68,6 +68,8 @@ enum Command {
     Export(ExportArgs),
     /// Answer route and matrix requests over HTTP from one shared graph.
     Serve(ServeArgs),
+    /// Print the `OpenAPI` document of `serve`'s HTTP API.
+    Openapi,
     /// Plan a combined trip: drive or ride, park at the best transfer point, walk on.
     Trip(TripArgs),
     /// Publish, inspect and roll back live traffic, closure and weather revisions.
@@ -205,5 +207,6 @@ fn main() -> Result<()> {
         Command::Live(args) => live::run(&args),
         Command::Trip(args) => trip::run(&args),
         Command::Serve(args) => serve::run(&args),
+        Command::Openapi => write_json(io::stdout().lock(), &serve::openapi()),
     }
 }

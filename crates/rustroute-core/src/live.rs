@@ -21,7 +21,9 @@ use crate::profile::SCALE;
 use crate::{ArcId, Graph, Mode, SegmentId, VertexId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "openapi", schema(as = ObservationKind))]
 pub enum Kind {
     /// Achievable speed along an oriented span, e.g. from probe vehicles.
     Speed,
@@ -34,7 +36,9 @@ pub enum Kind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "openapi", schema(as = ObservationDirection))]
 pub enum Direction {
     Forward,
     Backward,
@@ -45,6 +49,7 @@ pub enum Direction {
 /// nodes of the way), or the whole way with an explicit `direction`. Turns name the ways
 /// on both sides of a via node.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Observation {
     pub id: String,
@@ -90,6 +95,7 @@ pub struct Observation {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Feed {
     pub schema: u32,
@@ -263,6 +269,7 @@ impl Feed {
 
 /// A complete published revision: every observation that was live when it was written.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Revision {
     pub schema: u32,
     pub revision: u64,
@@ -281,6 +288,7 @@ pub struct Store {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct StoreStatus {
     pub current: Option<u64>,
     pub revisions: Vec<u64>,
@@ -412,6 +420,7 @@ impl Store {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Quarantined {
     pub id: String,
     pub reason: String,
@@ -419,6 +428,7 @@ pub struct Quarantined {
 
 /// What a compiled snapshot contains, for responses and alerts.
 #[derive(Debug, Clone, Default, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Report {
     pub revision: u64,
     pub effective_time: String,

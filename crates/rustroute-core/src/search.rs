@@ -11,6 +11,7 @@ use std::{
 };
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Route {
     pub mode: Mode,
     pub distance_mm: u64,
@@ -26,6 +27,7 @@ pub struct Route {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Traversal {
     pub arc: ArcId,
     pub span: Span,
@@ -50,6 +52,7 @@ pub(super) enum State {
 
 /// Totals for one path, compared by weight, then duration, then distance.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Default, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Cost {
     pub weight: u64,
     #[serde(rename = "duration_ms")]

@@ -1,5 +1,5 @@
 import { keepPreviousData, useMutation, useQuery } from '@tanstack/react-query'
-import { createFileRoute, useNavigate } from '@tanstack/react-router'
+import { createFileRoute, Link, useNavigate } from '@tanstack/react-router'
 import type { MapRef } from '@vis.gl/react-maplibre'
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
 import { Disclosure, DisclosurePanel, DropZone, Heading } from 'react-aria-components'
@@ -260,6 +260,7 @@ function Viewer() {
         <header>
           <div className="title">
             <h1>rustroute</h1>
+            <Link className="btn" to="/docs">API docs</Link>
             <Button className={`btn review-toggle${reviewing ? ' on' : ''}`} onPress={() => setSearch({ review: reviewing ? undefined : true })}>
               {reviewing ? 'Done reviewing' : 'Review route'}
             </Button>

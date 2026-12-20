@@ -1,5 +1,6 @@
 //! `rustroute serve`: answers equal the CLI, overload and deadlines map to 503 and 504, live
-//! revisions swap in atomically under load, and SIGTERM drains in-flight requests.
+//! revisions swap in atomically under load, feeds published over HTTP need the API key, the
+//! `OpenAPI` document covers every endpoint, and SIGTERM drains in-flight requests.
 #![cfg(unix)]
 
 use std::fs;
@@ -62,7 +63,16 @@ struct Server {
 
 impl Server {
     fn start(graph: &Path, extra: &[&str]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_rustroute"))
+        Self::start_with(graph, extra, None)
+    }
+
+    fn start_with(graph: &Path, extra: &[&str], api_key: Option<&str>) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rustroute"));
+        command.env_remove("RUSTROUTE_API_KEY");
+        if let Some(key) = api_key {
+            command.env("RUSTROUTE_API_KEY", key);
+        }
+        let mut child = command
             .arg("serve")
             .arg(graph)
             .args(["--listen", "127.0.0.1:0"])
@@ -91,12 +101,21 @@ impl Server {
     }
 
     fn call(&self, method: &str, path: &str, body: &str) -> (u16, Value) {
+        self.call_with(method, path, body, "")
+    }
+
+    /// Send a request with extra header lines (each ending in CRLF).
+    fn call_with(&self, method: &str, path: &str, body: &str, extra: &str) -> (u16, Value) {
+        let (status, _, body) = self.exchange(method, path, body, extra);
+        (status, body)
+    }
+
+    fn exchange(&self, method: &str, path: &str, body: &str, extra: &str) -> (u16, String, Value) {
         let mut stream = self.connect();
-        stream
-            .write_all(head(method, path, body).as_bytes())
-            .unwrap();
+        let head = head(method, path, body).replacen("\r\n\r\n", &format!("\r\n{extra}\r\n"), 1);
+        stream.write_all(head.as_bytes()).unwrap();
         stream.write_all(body.as_bytes()).unwrap();
-        read_response(stream)
+        read_raw(stream)
     }
 
     fn signal(&self, name: &str) {
@@ -119,18 +138,28 @@ impl Drop for Server {
 fn head(method: &str, path: &str, body: &str) -> String {
     format!(
         "{method} {path} HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\n\
-         Content-Length: {}\r\n\r\n",
+         Connection: close\r\nContent-Length: {}\r\n\r\n",
         body.len()
     )
 }
 
-fn read_response(mut stream: TcpStream) -> (u16, Value) {
+fn read_response(stream: TcpStream) -> (u16, Value) {
+    let (status, _, body) = read_raw(stream);
+    (status, body)
+}
+
+/// The status, the header block (lower-cased) and the JSON body of a response.
+fn read_raw(mut stream: TcpStream) -> (u16, String, Value) {
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).unwrap();
     let text = String::from_utf8(raw).unwrap();
     let (headers, body) = text.split_once("\r\n\r\n").unwrap();
     let status = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
-    (status, serde_json::from_str(body).unwrap_or(Value::Null))
+    (
+        status,
+        headers.to_ascii_lowercase(),
+        serde_json::from_str(body).unwrap_or(Value::Null),
+    )
 }
 
 fn ways(route: &Value) -> Vec<i64> {
@@ -227,9 +256,11 @@ fn a_full_queue_answers_503_at_once() {
             "3000",
         ],
     );
-    // The only worker waits on a client that never sends its request.
-    thread::sleep(Duration::from_millis(100));
-    let _stalled = server.connect();
+    // The only slot is held by a request whose body never arrives.
+    let mut stalled = server.connect();
+    stalled
+        .write_all(head("POST", "/route", BIKE).as_bytes())
+        .unwrap();
     thread::sleep(Duration::from_millis(300));
     let started = Instant::now();
     let (status, body) = server.call("GET", "/health", "");
@@ -323,4 +354,109 @@ fn sigterm_finishes_in_flight_requests_then_exits() {
         assert!(Instant::now() < deadline, "server did not exit");
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn trips_and_the_openapi_document_are_served() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = graph(dir.path());
+    let server = Server::start(&g, &[]);
+    let trip = json!({
+        "schema": 1, "from": [0.2400, 0], "to": [0.2418, 0], "modes": ["car", "walk"],
+        "radius_m": 20,
+        "transfers": [
+            {"id": "p1", "location": [0.2410, 0], "park_s": 60},
+            {"id": "p2", "location": [0.2422, 0], "park_s": 60}
+        ]
+    });
+    let (status, body) = server.call("POST", "/trip", &trip.to_string());
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["transfer"]["id"], "p1");
+    assert_eq!(body["legs"][1]["mode"], "walk");
+
+    let (status, headers, api) = server.exchange("GET", "/openapi.json", "", "");
+    assert_eq!(status, 200);
+    assert!(
+        headers.contains("access-control-allow-origin: *"),
+        "{headers}"
+    );
+    assert_eq!(api["openapi"], "3.1.0");
+    for path in [
+        "/health",
+        "/route",
+        "/matrix",
+        "/trip",
+        "/live",
+        "/live/feeds",
+        "/live/rollback",
+    ] {
+        assert!(api["paths"][path].is_object(), "{path} missing");
+    }
+    let (status, headers, _) = server.exchange("OPTIONS", "/route", "", "");
+    assert_eq!(status, 204);
+    assert!(
+        headers.contains("access-control-allow-headers: content-type, authorization"),
+        "{headers}"
+    );
+}
+
+#[test]
+fn feeds_published_over_http_need_the_api_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = graph(dir.path());
+    let live = dir.path().join("live");
+    let feed = json!({"schema": 1, "source": "test", "issued_at": "2026-01-01T00:00:00Z",
+        "observations": [{"id": "works-11", "type": "closure", "modes": ["bike"], "way": 11,
+                          "direction": "both"}]})
+    .to_string();
+    let key = "0123456789abcdef-test";
+    let auth = format!("Authorization: Bearer {key}\r\n");
+
+    // Without a key on the server, publishing is refused outright.
+    let closed = Server::start(&g, &["--live", live.to_str().unwrap()]);
+    let (status, body) = closed.call_with("POST", "/live/feeds", &feed, &auth);
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (403, Some("forbidden"))
+    );
+    drop(closed);
+
+    let server = Server::start_with(&g, &["--live", live.to_str().unwrap()], Some(key));
+    let (status, headers, body) = server.exchange("POST", "/live/feeds", &feed, "");
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (401, Some("unauthorized"))
+    );
+    assert!(headers.contains("www-authenticate: bearer"), "{headers}");
+    let wrong = "Authorization: Bearer 0123456789abcdef-tesT\r\n";
+    let (status, _) = server.call_with("POST", "/live/feeds", &feed, wrong);
+    assert_eq!(status, 401);
+    let (status, body) = server.call_with("POST", "/live/feeds", "{\"schema\":1}", &auth);
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (400, Some("invalid_request"))
+    );
+
+    let (_, before) = server.call("POST", "/route", BIKE);
+    assert_eq!(ways(&before), [10, 11]);
+    let (status, published) = server.call_with("POST", "/live/feeds", &feed, &auth);
+    assert_eq!(status, 200, "{published}");
+    assert_eq!(published["revision"], 1);
+    // The next request already sees the new revision, without waiting for a refresh.
+    let (_, after) = server.call("POST", "/route", BIKE);
+    assert_eq!(after["live"]["revision"], 1);
+    assert_eq!(ways(&after), [12, 13]);
+
+    let empty = json!({"schema": 1, "source": "test", "issued_at": "2026-01-01T00:01:00Z",
+        "observations": []})
+    .to_string();
+    let (status, second) = server.call_with("POST", "/live/feeds", &empty, &auth);
+    assert_eq!((status, second["revision"].as_u64()), (200, Some(2)));
+    let (status, rolled) = server.call_with("POST", "/live/rollback", "{\"revision\":1}", &auth);
+    assert_eq!(status, 200, "{rolled}");
+    assert_eq!(rolled["store"]["current"], 1);
+    let (status, state) = server.call("GET", "/live", "");
+    assert_eq!(status, 200);
+    assert_eq!(state["live"]["revision"], 1);
+    assert_eq!(state["store"]["revisions"], json!([1, 2]));
 }

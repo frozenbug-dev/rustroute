@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 pub(super) type Index = RTree<GeomWithData<Rectangle<[f64; 2]>, SegmentId>>;
 
 #[derive(Clone, Copy, Debug, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Snap {
     pub segment: SegmentId,
     /// Station from the start in OSM way order.

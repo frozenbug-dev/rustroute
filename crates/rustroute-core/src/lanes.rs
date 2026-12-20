@@ -121,6 +121,7 @@ fn ring_targets(
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct LaneChoice {
     /// Strip index in the way's cross-section, left to right along the way, as rustile
     /// numbers its strips. `None` on ways without a cross-section.
@@ -137,6 +138,7 @@ pub struct LaneChoice {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct LanePath {
     pub traversals: Vec<LaneChoice>,
     /// The route offset into its selected strips, WGS84 `[lon, lat]`.

@@ -12,6 +12,7 @@ const SAMPLE_MM: u64 = 15_000;
 const LOOKAHEAD_MM: u64 = 250_000;
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Step {
     pub maneuver: Maneuver,
     pub instruction: String,
@@ -26,6 +27,7 @@ pub struct Step {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Maneuver {
     #[serde(rename = "type")]
     pub kind: &'static str,
@@ -38,6 +40,7 @@ pub struct Maneuver {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Intersection {
     pub location: [f64; 2],
     pub geometry_index: usize,
@@ -57,6 +60,7 @@ pub struct Intersection {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Lane {
     pub indications: Vec<String>,
     /// The lane's arrows include this movement.

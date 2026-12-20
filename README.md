@@ -95,7 +95,7 @@ target/release/rustroute serve data/out/romania.rr --live data/out/romania.live
 curl -s localhost:8091/route -d '{"schema":1,"mode":"car","locations":[[26.0963,44.4378],[26.1180,44.4268]]}'
 ```
 
-One graph stays in memory and `POST /route` and `POST /matrix` take the same requests as the CLI, in 5–12 ms for a warm Bucharest route. A bounded queue answers 503 when full, every search has a deadline (504), live revisions are picked up in the background and SIGTERM drains in-flight requests. Routes use an exact A* (`--search dijkstra` on the CLI to compare). See [serving and acceleration](docs/serve.md).
+One graph stays in memory and `POST /route`, `POST /matrix` and `POST /trip` take the same requests as the CLI, by car, bike or on foot, in 5–12 ms for a warm Bucharest route. With `RUSTROUTE_API_KEY` set, `POST /live/feeds` publishes live traffic over HTTP. A bounded queue answers 503 when full, every search has a deadline (504), live revisions are picked up in the background and SIGTERM drains in-flight requests. Routes use an exact A* (`--search dijkstra` on the CLI to compare). `GET /openapi.json` (or `rustroute openapi`) describes the API, and the viewer renders it at `/docs`. See [serving and acceleration](docs/serve.md).
 
 ### See it on a map
 

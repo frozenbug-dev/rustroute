@@ -8,14 +8,16 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use rustroute_core::{
-    Cost, Graph, Mode, Profile, Route, TripContext,
+    Cost, Graph, Mode, Policy, Profile, Route, TripContext,
     guidance::Step,
     lanes::LanePath,
+    live::{Live, Report},
     trip::{Candidate, TransferPoint, combined},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{fs, io, path::PathBuf};
+use std::{fs, io, path::PathBuf, sync::Arc};
+use utoipa::ToSchema;
 
 #[derive(Args)]
 pub(super) struct TripArgs {
@@ -33,9 +35,12 @@ pub(super) struct TripArgs {
     geojson: Option<PathBuf>,
 }
 
-#[derive(Deserialize)]
+/// A place where the vehicle can be left.
+#[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = TripTransfer)]
 struct Transfer {
+    /// Identifier echoed in the response.
     id: String,
     location: [f64; 2],
     /// Time to park and leave the vehicle.
@@ -52,9 +57,12 @@ fn yes() -> bool {
     true
 }
 
-#[derive(Deserialize)]
+/// A schema 1 combined trip: ride or drive to a transfer point, leave the vehicle, continue
+/// in the second mode.
+#[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
-struct Request {
+#[schema(as = TripRequest)]
+pub(super) struct Request {
     schema: u32,
     from: [f64; 2],
     to: [f64; 2],
@@ -76,12 +84,15 @@ struct Request {
     lanes: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ToSchema)]
+#[schema(as = TripLeg)]
 struct Leg<'a> {
     mode: Mode,
     weight: u64,
     duration_ms: u64,
     distance_mm: u64,
+    /// `GeoJSON` `LineString` of the leg.
+    #[schema(value_type = Object)]
     geometry: Value,
     trace: &'a [rustroute_core::Traversal],
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -90,12 +101,78 @@ struct Leg<'a> {
     lanes: Option<LanePath>,
 }
 
+/// The answer to a trip request.
+#[derive(Serialize, ToSchema)]
+#[schema(as = TripResponse)]
+pub(super) struct Response<'a> {
+    schema: u32,
+    modes: [Mode; 2],
+    source_sha256: String,
+    time_model: &'static str,
+    /// Cost of the whole trip, both legs and the transfer.
+    total: Cost,
+    transfer: TransferOut<'a>,
+    vehicle: Vehicle<'a>,
+    /// Every transfer point with its priced cost or the reason it was not usable.
+    candidates: &'a [Candidate],
+    legs: [Leg<'a>; 2],
+    live: Option<Report>,
+}
+
+/// The chosen transfer point.
+#[derive(Serialize, ToSchema)]
+#[schema(as = TripTransferChosen)]
+struct TransferOut<'a> {
+    id: &'a str,
+    location: [f64; 2],
+    park_s: f64,
+    fee: f64,
+}
+
+/// Where the vehicle is left: this trip does not return for it.
+#[derive(Serialize, ToSchema)]
+#[schema(as = TripVehicle)]
+struct Vehicle<'a> {
+    mode: Mode,
+    left_at: &'a str,
+}
+
 pub(super) fn run(args: &TripArgs) -> Result<()> {
     report(trip(args))
 }
 
 fn trip(args: &TripArgs) -> Result<()> {
-    let mut request: Request = read_json(&args.request)?;
+    let request: Request = read_json(&args.request)?;
+    let graph = Graph::open(&args.graph).context(Failure::GraphError)?;
+    let live = args.live.pinned(&graph, &request.context)?;
+    let (response, plan) = answer(&graph, request, live.as_ref())?;
+    if let Some(path) = &args.geojson {
+        protect(&args.graph, path)?;
+        write_json(fs::File::create(path)?, &plan)?;
+    }
+    (|| {
+        if let Some(output) = &args.output {
+            protect(&args.graph, output)?;
+            protect(&args.request, output)?;
+            let mut file = tempfile::NamedTempFile::new_in(parent(output))?;
+            write_json(&mut file, &response)?;
+            file.persist(output)?;
+            Ok(())
+        } else {
+            write_json(io::stdout().lock(), &response)
+        }
+    })()
+    .context(Failure::OutputError)
+}
+
+/// Answer one schema 1 trip request against an open graph, with an optional pinned live
+/// snapshot. Returns the response and the legs and transfer points as `GeoJSON`. Shared by the
+/// CLI and the server.
+pub(super) fn answer(
+    graph: &Graph,
+    mut request: Request,
+    live: Option<&Arc<Live>>,
+) -> Result<(Value, Value)> {
     ensure!(request.schema == 1, "unsupported request schema");
     ensure!(
         request.modes[0] != Mode::Walk,
@@ -118,17 +195,8 @@ fn trip(args: &TripArgs) -> Result<()> {
         p1.base == request.modes[0] && p2.base == request.modes[1],
         "profile bases must match modes"
     );
-    let graph = Graph::open(&args.graph).context(Failure::GraphError)?;
-    let (first, live) = args.live.attach(
-        &graph,
-        graph.policy(&p1, &request.context)?,
-        &request.context,
-    )?;
-    let (second, _) = args.live.attach(
-        &graph,
-        graph.policy(&p2, &request.context)?,
-        &request.context,
-    )?;
+    let first = attach(graph.policy(&p1, &request.context)?, live);
+    let second = attach(graph.policy(&p2, &request.context)?, live);
     let max = request.max_second_leg_m.map(|m| (m * 1000.).round() as u64);
     let plan = combined(
         &first,
@@ -141,48 +209,46 @@ fn trip(args: &TripArgs) -> Result<()> {
     )
     .context(Failure::SearchError)?;
     let chosen = &request.transfers[plan.chosen];
-    let response = json!({
-        "schema": 1,
-        "modes": request.modes,
-        "source_sha256": graph.source_sha256(),
-        "time_model": "snapshot",
-        "total": plan.total,
-        "transfer": {"id": chosen.id, "location": chosen.location, "park_s": chosen.park_s, "fee": chosen.fee},
+    let response = Response {
+        schema: 1,
+        modes: request.modes,
+        source_sha256: graph.source_sha256(),
+        time_model: "snapshot",
+        total: plan.total,
+        transfer: TransferOut {
+            id: &chosen.id,
+            location: chosen.location,
+            park_s: chosen.park_s,
+            fee: chosen.fee,
+        },
         // Custody: the vehicle stays where it was left; this trip does not return for it.
-        "vehicle": {"mode": request.modes[0], "left_at": chosen.id},
-        "candidates": plan.candidates,
-        "legs": [
+        vehicle: Vehicle {
+            mode: request.modes[0],
+            left_at: &chosen.id,
+        },
+        candidates: &plan.candidates,
+        legs: [
             leg(&plan.legs[0], request.modes[0], &first, &request),
             leg(&plan.legs[1], request.modes[1], &second, &request),
         ],
-        "live": live,
-    });
-    if let Some(path) = &args.geojson {
-        protect(&args.graph, path)?;
-        write_json(
-            fs::File::create(path)?,
-            &geojson(
-                &request,
-                &plan.legs,
-                plan.total,
-                &plan.candidates,
-                plan.chosen,
-            ),
-        )?;
+        live: live.map(|l| l.report().clone()),
+    };
+    let response = serde_json::to_value(&response)?;
+    let plan = geojson(
+        &request,
+        &plan.legs,
+        plan.total,
+        &plan.candidates,
+        plan.chosen,
+    );
+    Ok((response, plan))
+}
+
+fn attach<'g>(policy: Policy<'g>, live: Option<&Arc<Live>>) -> Policy<'g> {
+    match live {
+        Some(l) => policy.with_live(Arc::clone(l)),
+        None => policy,
     }
-    (|| {
-        if let Some(output) = &args.output {
-            protect(&args.graph, output)?;
-            protect(&args.request, output)?;
-            let mut file = tempfile::NamedTempFile::new_in(parent(output))?;
-            write_json(&mut file, &response)?;
-            file.persist(output)?;
-            Ok(())
-        } else {
-            write_json(io::stdout().lock(), &response)
-        }
-    })()
-    .context(Failure::OutputError)
 }
 
 /// Validate transfers and convert parking time and fees into duration and weight.
@@ -209,12 +275,7 @@ fn transfer_points(transfers: &[Transfer], vot: Option<f64>) -> Result<Vec<Trans
     Ok(points)
 }
 
-fn leg<'a>(
-    route: &'a Route,
-    mode: Mode,
-    policy: &rustroute_core::Policy<'_>,
-    request: &Request,
-) -> Leg<'a> {
+fn leg<'a>(route: &'a Route, mode: Mode, policy: &Policy<'_>, request: &Request) -> Leg<'a> {
     Leg {
         mode,
         weight: route.weight,

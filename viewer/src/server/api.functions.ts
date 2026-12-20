@@ -22,6 +22,8 @@ export const getOutput = createServerFn()
     return body.toString('utf8')
   })
 
+export const getOpenApi = createServerFn().handler(async () => JSON.stringify(await rr.openapi()))
+
 export const saveReport = createServerFn({ method: 'POST' })
   .validator((p: { report: string; mode: string; png: string | null }) => p)
   .handler(({ data }) => rr.saveReport(data.report, data.mode, data.png))

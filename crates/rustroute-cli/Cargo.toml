@@ -12,13 +12,16 @@ path = "src/main.rs"
 
 [dependencies]
 jiff.workspace = true
-rustroute-core.workspace = true
+rustroute-core = { workspace = true, features = ["openapi"] }
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 anyhow.workspace = true
 clap.workspace = true
-signal-hook.workspace = true
+axum.workspace = true
+tokio.workspace = true
+utoipa.workspace = true
+utoipa-axum.workspace = true
 mimalloc.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

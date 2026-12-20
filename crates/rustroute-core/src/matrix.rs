@@ -11,6 +11,7 @@ use serde::Serialize;
 
 /// Why a matrix cell has no value. A failed snap is not a proof that no path exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum CellStatus {
     Ok,
@@ -19,6 +20,7 @@ pub enum CellStatus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Cell {
     pub status: CellStatus,
     pub cost: Option<Cost>,
@@ -26,6 +28,7 @@ pub struct Cell {
 
 /// Row-major costs. Each value describes the same chosen least-weight path.
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Matrix {
     pub snaps: Vec<Option<Snap>>,
     pub sources: Vec<usize>,
@@ -106,6 +109,7 @@ impl Policy<'_> {
 /// A search state: the arc just traversed, the longest active restriction prefix and
 /// the destination-access phase. Two states on the same arc can have different futures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct State {
     pub arc: ArcId,
     pub history: u32,
@@ -114,6 +118,7 @@ pub struct State {
 
 /// A legal move onto `arc`, paying its full traversal.
 #[derive(Debug, Clone, Copy, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Transition {
     pub to: State,
     pub length_mm: u32,

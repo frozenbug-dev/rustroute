@@ -17,6 +17,7 @@ use rustroute_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::{io, path::PathBuf, sync::Arc};
+use utoipa::ToSchema;
 
 /// Dense matrices beyond this many cells should be split into row blocks by the caller.
 const MAX_CELLS: usize = 4_000_000;
@@ -36,28 +37,37 @@ pub(super) struct MatrixArgs {
     output: Option<PathBuf>,
 }
 
-#[derive(Deserialize)]
+/// A stop: an identifier echoed in the response and a `[longitude, latitude]` position.
+#[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = MatrixStop)]
 struct Stop {
     id: String,
     location: [f64; 2],
 }
 
-#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Serialize)]
+/// Each leg starts without turn history, as at a service stop where the vehicle may leave in
+/// any legal direction.
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 enum StopBehavior {
     ResetAtService,
 }
 
-#[derive(Deserialize)]
+/// A schema 1 matrix request: costs from every source to every destination.
+#[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = MatrixRequest)]
 pub(super) struct Request {
+    /// Always 1.
     schema: u32,
     mode: Mode,
     stops: Vec<Stop>,
     /// Indices into `stops`. Defaults to all stops.
     sources: Option<Vec<usize>>,
+    /// Indices into `stops`. Defaults to all stops.
     destinations: Option<Vec<usize>>,
+    /// How far a stop may be snapped to the network, in metres. Defaults to 100.
     radius_m: Option<f64>,
     profile: Option<Profile>,
     #[serde(default)]
@@ -68,14 +78,19 @@ pub(super) struct Request {
     horizon_min: Option<u32>,
 }
 
-#[derive(Serialize)]
+/// A stop and where it was snapped, or null when it could not be.
+#[derive(Serialize, ToSchema)]
+#[schema(as = MatrixStopSnap)]
 struct StopOut<'a> {
     id: &'a str,
     snap: Option<Snap>,
 }
 
-#[derive(Serialize)]
-struct Response<'a> {
+/// The answer to a matrix request. Every table has one row per source and one column per
+/// destination; a null cell has no path (see `status`).
+#[derive(Serialize, ToSchema)]
+#[schema(as = MatrixResponse)]
+pub(super) struct Response<'a> {
     schema: u32,
     mode: Mode,
     objective: &'static str,
@@ -90,7 +105,9 @@ struct Response<'a> {
     status: Vec<Vec<CellStatus>>,
 }
 
-#[derive(Serialize)]
+/// What the matrix was computed against.
+#[derive(Serialize, ToSchema)]
+#[schema(as = MatrixSnapshot)]
 struct Snapshot {
     source_sha256: String,
     graph_format: u32,

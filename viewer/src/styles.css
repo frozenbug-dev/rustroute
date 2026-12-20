@@ -134,3 +134,11 @@ h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: v
 .message.ok { background: #ebfbee; }
 .message.warn { background: #fff4e6; }
 .message code { user-select: all; word-break: break-all; }
+
+/* /docs: the API reference */
+.docs { min-height: 100vh; overflow: auto; }
+.docs-bar { display: flex; gap: 16px; align-items: center; padding: 8px 16px; border-bottom: 1px solid var(--line); font-size: 13px; color: var(--soft); }
+.docs-bar a { color: inherit; font-weight: 600; }
+.docs-loading { padding: 24px; color: var(--soft); }
+
+a.btn { text-decoration: none; color: inherit; font-size: 13px; }

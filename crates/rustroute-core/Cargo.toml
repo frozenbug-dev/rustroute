@@ -17,6 +17,11 @@ sha2.workspace = true
 rstar.workspace = true
 serde.workspace = true
 tempfile.workspace = true
+utoipa = { workspace = true, optional = true }
+
+[features]
+# Derive OpenAPI schemas for the request and response types (used by `rustroute serve`).
+openapi = ["dep:utoipa"]
 
 [lints]
 workspace = true

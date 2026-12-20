@@ -16,6 +16,7 @@ use std::{
 // A destination-only network may be traversed as a contiguous prefix and/or
 // suffix. Once a trip re-enters it from a public road it must finish there.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
     Origin,
@@ -34,6 +35,7 @@ impl Phase {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RouteError {
     NoOriginSnap,
@@ -61,6 +63,7 @@ impl std::fmt::Display for RouteError {
 impl std::error::Error for RouteError {}
 
 #[derive(Debug, Default, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Coverage {
     pub unresolved_classes: usize,
     pub unresolved_nodes: usize,
@@ -71,6 +74,7 @@ pub struct Coverage {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Rejection {
     pub arc: ArcId,
     pub way: i64,
@@ -102,7 +106,9 @@ impl Denied {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Explanation {
+    #[cfg_attr(feature = "openapi", schema(value_type = std::collections::BTreeMap<String, String>))]
     pub facts: Facts,
     pub turn: Option<Turn>,
     pub rules: Vec<String>,

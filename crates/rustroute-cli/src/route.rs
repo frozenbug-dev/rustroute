@@ -25,6 +25,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+use utoipa::ToSchema;
 
 // Independent CLI switches, one per optional response section.
 #[allow(clippy::struct_excessive_bools)]
@@ -91,28 +92,39 @@ fn parse_point(raw: &str) -> Result<[f64; 2]> {
     Ok([a.parse()?, b.parse()?])
 }
 
+/// A schema 1 route request between two points.
 // Mirrors the boolean fields of the schema 1 request.
 #[allow(clippy::struct_excessive_bools)]
-#[derive(Deserialize)]
+#[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = RouteRequest)]
 pub(super) struct Request {
+    /// Always 1.
     schema: u32,
     mode: Mode,
+    /// Origin and destination as `[longitude, latitude]` in WGS84 degrees.
     locations: [[f64; 2]; 2],
+    /// How far a point may be snapped to the network, in metres. Defaults to 100.
     radius_m: Option<f64>,
+    /// Custom routing rules. Its `base` must equal `mode`.
     profile: Option<Profile>,
     #[serde(default)]
     context: TripContext,
+    /// Add the rules that applied to every traversal.
     #[serde(default)]
     explain: bool,
+    /// Snap only to arcs in the network's largest connected part.
     #[serde(default)]
     connected: bool,
+    /// Add a leg with turn-by-turn steps, intersections and lane guidance.
     #[serde(default)]
     steps: bool,
+    /// Choose a lane or strip per traversal and return the route drawn in it.
     #[serde(default)]
     lanes: bool,
     /// RFC3339 departure for a time-dependent earliest-arrival route.
     depart_at: Option<String>,
+    /// Minutes after `depart_at` that live observations still apply.
     horizon_min: Option<u32>,
 }
 
@@ -124,8 +136,10 @@ pub(super) fn coordinate([lon, lat]: [f64; 2]) -> Result<Coord> {
     Ok(Coord::from_degrees(lat, lon))
 }
 
-#[derive(Serialize)]
-struct Response<'a> {
+/// The answer to a route request.
+#[derive(Serialize, ToSchema)]
+#[schema(as = RouteResponse)]
+pub(super) struct Response<'a> {
     schema: u32,
     mode: Mode,
     connected: bool,
@@ -155,7 +169,9 @@ struct Response<'a> {
     settled: usize,
 }
 
-#[derive(Serialize)]
+/// The lane chosen on every traversal and the route drawn in those lanes.
+#[derive(Serialize, ToSchema)]
+#[schema(as = RouteLanes)]
 struct Lanes<'a> {
     geometry: LineString<'a>,
     changes: usize,
@@ -163,15 +179,19 @@ struct Lanes<'a> {
     traversals: &'a [LaneChoice],
 }
 
-#[derive(Serialize)]
+/// Turn-by-turn steps for the route.
+#[derive(Serialize, ToSchema)]
+#[schema(as = RouteLeg)]
 struct Leg {
     distance_mm: u64,
     duration_ms: u64,
     steps: Vec<Step>,
 }
 
-#[derive(Serialize)]
+/// A `GeoJSON` `LineString` of `[longitude, latitude]` positions.
+#[derive(Serialize, ToSchema)]
 struct LineString<'a> {
+    /// Always `LineString`.
     #[serde(rename = "type")]
     kind: &'static str,
     coordinates: &'a [[f64; 2]],

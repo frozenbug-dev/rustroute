@@ -64,6 +64,7 @@ fn text(value: &str) -> String {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct TableInfo {
     pub file: &'static str,
     pub rows: u64,
@@ -71,6 +72,7 @@ pub struct TableInfo {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 struct Manifest<'a> {
     schema: u32,
     view: &'static str,
@@ -94,6 +96,7 @@ struct Manifest<'a> {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 struct Units {
     length: &'static str,
     duration: &'static str,

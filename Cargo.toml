@@ -54,7 +54,16 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-signal-hook = { version = "0.3", default-features = false, features = ["iterator"] }
+axum = { version = "0.8", default-features = false, features = [
+  "http1",
+  "json",
+  "query",
+  "tokio",
+  "matched-path",
+] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "signal", "sync", "time", "macros"] }
+utoipa = { version = "6", default-features = false, features = ["macros"] }
+utoipa-axum = "0.3"
 
 [profile.release]
 lto = "thin"

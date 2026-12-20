@@ -10,7 +10,9 @@ use crate::access::Facts;
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "openapi", schema(as = StripDirection))]
 pub enum Direction {
     Forward,
     Backward,
@@ -30,6 +32,7 @@ impl Direction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case", tag = "kind", content = "direction")]
 pub enum Strip {
     Driving(Direction),
@@ -62,6 +65,8 @@ impl Strip {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "openapi", schema(as = StripPart))]
 pub struct Part {
     #[serde(flatten)]
     pub strip: Strip,
@@ -72,6 +77,7 @@ pub struct Part {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct CrossSection {
     pub parts: Vec<Part>,
     /// Metres from the left edge to the OSM line.

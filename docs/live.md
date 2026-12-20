@@ -48,7 +48,7 @@ A feed ([schema](../schemas/live-feed-v1.json), [example](../examples/live/bucha
 
 A store is a directory of numbered, complete revisions (`rev-00000001.json`, …) and a `CURRENT` pointer.
 
-- `live publish` validates the whole feed first; an invalid feed publishes nothing. It merges the feed into the current revision by id (`"delete": true` removes one), drops observations already expired at `issued_at`, writes the next revision, then atomically replaces `CURRENT`.
+- `live publish` (or `POST /live/feeds` on `rustroute serve`, with the API key; see [serving](serve.md#live-updates-over-http)) validates the whole feed first; an invalid feed publishes nothing. It merges the feed into the current revision by id (`"delete": true` removes one), drops observations already expired at `issued_at`, writes the next revision, then atomically replaces `CURRENT`.
 - A query reads `CURRENT` once and compiles that revision. A publication during the query does not affect it. Old revisions stay on disk, so `--live-revision N` replays any of them and `live rollback --to N` is a pointer change.
 - In process, `live::Shared` holds an `Arc<Live>`. Readers `pin()` it for a whole query; `publish()` swaps in the next one. A pinned snapshot is never mutated.
 - `Live::compile` turns a revision into sparse per-arc and per-movement tables for one graph and instant. Attach it with `Policy::with_live`. Closures change connectivity, so a live policy keeps a private component cache for connected snapping.
