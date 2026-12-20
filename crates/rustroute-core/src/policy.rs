@@ -83,6 +83,10 @@ pub struct Rejection {
     pub rules: Vec<String>,
 }
 
+/// Weight added when a car turns back on the same road at a junction or dead end. A
+/// preference, not a delay: OSRM's car profile uses the same 20 s.
+const U_TURN_PENALTY_MS: u64 = 20_000;
+
 #[derive(Debug)]
 pub(super) enum Denied {
     Access,
@@ -91,6 +95,7 @@ pub(super) enum Denied {
     Destination,
     Profile(u64),
     Closed,
+    UTurn,
 }
 
 impl Denied {
@@ -100,6 +105,7 @@ impl Denied {
             Self::Unresolved => "unresolved_condition",
             Self::Restriction => "turn_restriction",
             Self::Destination => "destination_only",
+            Self::UTurn => "u_turn",
             Self::Profile(_) => "profile",
             Self::Closed => "live_closure",
         }
@@ -537,8 +543,39 @@ impl Policy<'_> {
         self.live.as_deref()
     }
 
+    /// A car may not turn back where the road simply continues, such as where OSM splits
+    /// a street into two ways or a tram line crosses it: nobody turns round in the middle
+    /// of a street, and it would let a route dodge a turn restriction at the junction
+    /// before. Turning back at a real junction or a dead end is allowed but penalised.
+    /// Walkers and cyclists turn round anywhere.
+    fn u_turn(&self, arc: ArcId) -> Result<u64, Denied> {
+        if self.mode != Mode::Car {
+            return Ok(0);
+        }
+        let s = self.graph.segment(arc);
+        let tail = s.ends(arc.reverse()).0;
+        let exits = self
+            .graph
+            .outgoing(tail)
+            .iter()
+            .filter(|&&c| c.segment() != arc.segment() && self.usable(None, c))
+            .count();
+        if exits == 1 {
+            Err(Denied::UTurn)
+        } else {
+            Ok(U_TURN_PENALTY_MS)
+        }
+    }
+
+    /// Whether the incoming arc changes what a vertex arrival may do next. Only the car's
+    /// U-turn rule does so while arrivals are merged; see [`Policy::merge_arrivals`].
+    pub(super) fn turns_back_by_rule(&self) -> bool {
+        self.mode == Mode::Car
+    }
+
     /// With no active restriction prefix, only a turn rule or live turn effect
     /// distinguishes two incoming roads. Keep full arc labels for predictions.
+    /// The car's U-turn rule is handled by keeping a second arrival per vertex.
     pub(super) fn merge_arrivals(&self) -> bool {
         self.program.turns == [0; 4]
             && self.prediction.is_none()
@@ -662,11 +699,16 @@ impl Policy<'_> {
         if base == 0 {
             return Err(Denied::Access);
         }
+        let u_turn = match approach.junction() {
+            Some(prev) if prev.segment() == arc.segment() && prev != arc => self.u_turn(arc)?,
+            _ => 0,
+        };
         let mask = mask | self.program.dynamic(self.graph, incoming, arc);
         let mut metric = self
             .program
             .apply(mask, base)
             .ok_or(Denied::Profile(mask))?;
+        metric.penalty += u_turn;
         if pushing {
             if !incoming.is_some_and(|p| self.pushes(p)) {
                 metric.penalty += self.push.map_or(0, |p| u64::from(p.dismount_ms));

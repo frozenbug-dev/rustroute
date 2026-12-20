@@ -5,7 +5,7 @@ mod potential;
 mod targets;
 
 pub(super) use labels::Lean;
-use labels::{Backtrack, Bounded, Key, Labels};
+use labels::{Backtrack, Bounded, Key, Labels, Settle};
 pub(super) use targets::Targets;
 
 pub(super) use potential::Bounds;
@@ -179,12 +179,13 @@ impl<L: Backtrack> Search<L> {
     /// Backtracking visits the last traversal first. In a bounded search the
     /// distance identifies which nondominated label was used at each state.
     fn path(&self, policy: &Policy<'_>) -> Vec<(State, Step)> {
-        let mut label = self.labels.label(Key::Exact(State::Goal(0)), self.limit_mm);
+        let goal = State::Goal(0);
+        let mut label = self.labels.label(Key::Exact(goal), goal, self.limit_mm);
         let mut steps = Vec::new();
         loop {
             let before = label.previous;
             let mm = label.cost.mm - label.span.map_or(0, |(_, a, b)| u64::from(a.abs_diff(b)));
-            let prev = self.labels.label(policy.key(before), mm);
+            let prev = self.labels.label(policy.key(before), before, mm);
             if let Some((arc, start, end)) = label.span {
                 steps.push((
                     before,
@@ -469,9 +470,11 @@ impl Policy<'_> {
         })) = search.queue.pop()
         {
             let cost = Cost { weight, ms, mm };
-            if !search.labels.settle(self.key(state), state, cost) {
-                continue;
-            }
+            let only = match search.labels.settle(self.key(state), state, cost) {
+                Settle::Skip => continue,
+                Settle::All => None,
+                Settle::Only(arc) => Some(arc),
+            };
             if let State::Goal(_) = state {
                 found += 1;
                 if found == targets.len() {
@@ -500,7 +503,8 @@ impl Policy<'_> {
             while search.vias.get(usize::from(via)) == Some(&position) {
                 via += 1;
             }
-            if usize::from(via) == search.vias.len()
+            if only.is_none()
+                && usize::from(via) == search.vias.len()
                 && let Some(i) = targets.at(position)
             {
                 search.relax(self, state, State::Goal(i), cost, None)?;
@@ -525,7 +529,9 @@ impl Policy<'_> {
                 via,
             };
             for &arc in arcs {
-                if matches!(state, State::TurnBack(prev, ..) if prev == arc) {
+                if matches!(state, State::TurnBack(prev, ..) if prev == arc)
+                    || only.is_some_and(|only| only != arc)
+                {
                     continue;
                 }
                 self.expand(search, targets, visit, arc)?;

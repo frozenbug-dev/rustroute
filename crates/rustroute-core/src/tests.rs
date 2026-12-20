@@ -620,3 +620,135 @@ fn pushing_preserves_destination_access_and_imported_ramp_tags() {
     let steps = p.route_vertices(v[3], v[4], true).unwrap();
     assert_eq!(steps.trace[0].explanation.as_ref().unwrap().base_kph, 3);
 }
+
+fn street(b: &mut GraphBuilder, from: VertexId, to: VertexId, way: i64) -> ArcId {
+    let span = Span {
+        way,
+        first: 0,
+        last: 1,
+    };
+    b.segment(from, to, span, &[], [[40; 3], [40; 3]])
+        .unwrap()
+        .arc(false)
+}
+
+/// Review report: a `no_left_turn` from a dual carriageway into the median crossing.
+/// Turning back 25 m up the side street, where OSM merely splits it into two ways, once
+/// dodged the restriction for free. `west` adds the legal turn round at the next median
+/// opening; without it the car has to turn at the side street's dead end.
+fn median(west: bool) -> (Graph, VertexId, VertexId) {
+    let mut b = GraphBuilder::default();
+    let j = vertex(&mut b, 1, 0, 0);
+    let e = vertex(&mut b, 2, 4500, 0);
+    let j2 = vertex(&mut b, 3, 0, -1000);
+    let e2 = vertex(&mut b, 4, 4500, -1000);
+    let m = vertex(&mut b, 5, 0, 2250);
+    let n = vertex(&mut b, 6, 0, 4500);
+    let ej = link(&mut b, e, j, 1, 40);
+    let crossing = street(&mut b, j, j2, 3);
+    link(&mut b, j2, e2, 4, 40);
+    street(&mut b, j, m, 5);
+    street(&mut b, m, n, 6);
+    if west {
+        let w = vertex(&mut b, 7, -4500, 0);
+        let w2 = vertex(&mut b, 8, -4500, -1000);
+        link(&mut b, j, w, 2, 40);
+        link(&mut b, w, w2, 8, 40);
+        link(&mut b, w2, j2, 9, 40);
+    }
+    let mut graph = b.build().unwrap();
+    graph
+        .set_restrictions(vec![Restriction {
+            condition: None,
+            relation: 17_907_153,
+            only: false,
+            modes: Mode::Car.bit(),
+            arcs: vec![ej, crossing],
+        }])
+        .unwrap();
+    (graph, e, e2)
+}
+
+#[test]
+fn cars_turn_back_only_at_junctions_and_dead_ends() {
+    let ways = |r: &Route| r.trace.iter().map(|t| t.span.way).collect::<Vec<_>>();
+    let (graph, e, e2) = median(true);
+    let r = graph.route_vertices(e, e2, Mode::Car).unwrap();
+    assert_eq!(ways(&r), [1, 2, 8, 9, 4]);
+    assert_eq!(r.weight, r.duration_ms);
+    // Walkers and cyclists may still turn round where the street is split.
+    let bike = graph.route_vertices(e, e2, Mode::Bike).unwrap();
+    assert_eq!(ways(&bike), [1, 3, 4]);
+
+    let (graph, e, e2) = median(false);
+    let r = graph.route_vertices(e, e2, Mode::Car).unwrap();
+    assert_eq!(ways(&r), [1, 5, 6, 6, 5, 3, 4]);
+    assert_eq!(r.weight - r.duration_ms, 20_000);
+    let turn = graph
+        .default_policy(Mode::Car)
+        .route_vertices(e, e2, true)
+        .unwrap();
+    let rejected = &turn.trace[2].explanation.as_ref().unwrap().rejected;
+    assert!(rejected.iter().any(|x| x.reason == "u_turn" && x.way == 5));
+}
+
+/// Merged vertex labels must stay exact under the car's U-turn rule. The only way to `d`
+/// arrives at `v` on its most expensive approach, round the one-way block, and then goes
+/// back along the road the cheapest arrival came by.
+#[test]
+fn turning_back_round_the_block_matches_unmerged_labels() {
+    let mut b = GraphBuilder::default();
+    let s = vertex(&mut b, 1, -9000, 0);
+    let u = vertex(&mut b, 2, 0, 0);
+    let v = vertex(&mut b, 3, 9000, 0);
+    let w = vertex(&mut b, 4, 13_500, 4500);
+    let x = vertex(&mut b, 5, 13_500, -4500);
+    let d = vertex(&mut b, 6, 0, -9000);
+    let su = link(&mut b, s, u, 1, 40);
+    street(&mut b, u, v, 2);
+    link(&mut b, v, w, 3, 40);
+    link(&mut b, w, x, 4, 40);
+    link(&mut b, x, v, 5, 40);
+    let ud = street(&mut b, u, d, 6);
+    let mut graph = b.build().unwrap();
+    graph
+        .set_restrictions(vec![Restriction {
+            condition: None,
+            relation: 1,
+            only: false,
+            modes: Mode::Car.bit(),
+            arcs: vec![su, ud],
+        }])
+        .unwrap();
+    // A turn rule that changes no cost turns merging off.
+    let unmerged: Profile = serde_json::from_value(serde_json::json!({"schema":1,"base":"car",
+        "rules":[{"when":{"field":"turn","eq":"straight"},"penalty_ms":0}]}))
+    .unwrap();
+    let unmerged = graph.policy(&unmerged, &TripContext::default()).unwrap();
+    let merged = graph.default_policy(Mode::Car);
+    assert!(merged.merge_arrivals() && !unmerged.merge_arrivals());
+    let r = merged.route_vertices(s, d, false).unwrap();
+    let ways: Vec<_> = r.trace.iter().map(|t| t.span.way).collect();
+    assert_eq!(ways, [1, 2, 3, 4, 5, 2, 6]);
+    let reference = unmerged.route_vertices(s, d, false).unwrap();
+    assert_eq!(
+        (r.weight, r.duration_ms, r.distance_mm),
+        (
+            reference.weight,
+            reference.duration_ms,
+            reference.distance_mm
+        )
+    );
+    let coords: Vec<Coord> = graph.vertices().iter().map(|p| p.coord).collect();
+    let all: Vec<usize> = (0..coords.len()).collect();
+    let (a, b) = (
+        merged.matrix(&coords, &all, &all, 0.).unwrap(),
+        unmerged.matrix(&coords, &all, &all, 0.).unwrap(),
+    );
+    for (i, (ra, rb)) in a.cells.iter().zip(&b.cells).enumerate() {
+        for (j, (ca, cb)) in ra.iter().zip(rb).enumerate() {
+            assert_eq!(ca.cost, cb.cost, "{i}->{j}");
+        }
+    }
+    assert_eq!(a.cells[0][5].cost.unwrap().weight, r.weight);
+}
