@@ -8,7 +8,8 @@
     "schema": {"const": 1},
     "mode": {"$ref": "#/$defs/mode"},
     "locations": {
-      "type": "array", "minItems": 2, "maxItems": 2,
+      "type": "array", "minItems": 2, "maxItems": 25,
+      "description": "Origin, via points in order, and destination. Each pair of consecutive points is routed as its own leg",
       "items": {"$ref": "#/$defs/position"}
     },
     "radius_m": {"type": "number", "minimum": 0, "default": 100},
@@ -24,7 +25,8 @@
   "$defs": {
     "mode": {"enum": ["car", "bike", "walk"]},
     "position": {
-      "type": "array", "minItems": 2, "maxItems": 2,
+      "type": "array", "minItems": 2, "maxItems": 25,
+      "description": "Origin, via points in order, and destination. Each pair of consecutive points is routed as its own leg",
       "prefixItems": [
         {"type": "number", "minimum": -180, "maximum": 180},
         {"type": "number", "minimum": -90, "maximum": 90}

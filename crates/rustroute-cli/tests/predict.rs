@@ -281,3 +281,48 @@ fn departure_requests_are_validated() {
     );
     assert!(message.contains("speed_factor"), "{message}");
 }
+
+#[test]
+fn a_leg_after_a_via_point_departs_when_the_previous_leg_arrives() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = graph(dir.path());
+    let g = g.to_str().unwrap();
+    let t = typical(dir.path());
+    let route = |from: &str, via: Option<&str>, to: &str, at: &str| {
+        let mut args = vec!["route", g, "--from", from, "--to", to, "--mode", "bike"];
+        args.extend([
+            "--radius-m",
+            "5",
+            "--steps",
+            "--depart-at",
+            at,
+            "--typical",
+            &t,
+        ]);
+        if let Some(via) = via {
+            args.extend(["--via", via]);
+        }
+        let (ok, out) = run(&args);
+        assert!(ok, "{args:?}: {out}");
+        out
+    };
+    let ms = |v: &Value| v["duration_ms"].as_u64().unwrap();
+    // Leave just early enough that the outward leg arrives as the 08:00 local jam on way 11
+    // starts, so only the return leg runs into it.
+    let jam: jiff::Timestamp = "2026-12-16T06:00:00Z".parse().unwrap();
+    let out = route("0,0", None, "0.002,0", "2026-12-16T05:00:00Z");
+    let depart = jam - jiff::SignedDuration::from_millis(ms(&out) as i64);
+    let both = route("0,0", Some("0.002,0"), "0,0", &depart.to_string());
+    let legs = both["legs"].as_array().unwrap();
+    assert_eq!(ms(&legs[0]), ms(&out));
+    let late = route("0.002,0", None, "0,0", &jam.to_string());
+    let early = route("0.002,0", None, "0,0", "2026-12-16T05:00:00Z");
+    assert_ne!(ms(&late), ms(&early), "the jam must matter for this test");
+    assert_eq!(ms(&legs[1]), ms(&late));
+    assert_eq!(ms(&both), ms(&out) + ms(&late));
+    let arrive: jiff::Timestamp = both["arrive_at"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        (arrive - depart).total(jiff::Unit::Millisecond).unwrap() as u64,
+        ms(&both)
+    );
+}

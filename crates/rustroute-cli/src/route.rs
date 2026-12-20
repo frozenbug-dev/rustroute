@@ -10,8 +10,8 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use rustroute_core::{
-    Cancel, Coord, Coverage, Diagnostics, Graph, Mode, Profile, RouteError, Snap, Traversal,
-    TripContext,
+    Cancel, Coord, Coverage, Diagnostics, Graph, Mode, Policy, Profile, Route, RouteError, Snap,
+    Traversal, TripContext,
     guidance::Step,
     lanes::{LaneChoice, LanePath},
     live::{Live, Report},
@@ -33,7 +33,7 @@ use utoipa::ToSchema;
 pub(super) struct RouteArgs {
     graph: PathBuf,
     /// Read a schema 1 trip in JSON.
-    #[arg(long, conflicts_with_all = ["from", "to", "mode", "radius_m", "connected", "profile", "context", "steps", "lanes", "depart_at", "horizon_min"])]
+    #[arg(long, conflicts_with_all = ["from", "to", "via", "mode", "radius_m", "connected", "profile", "context", "steps", "lanes", "depart_at", "horizon_min"])]
     request: Option<PathBuf>,
     #[arg(
         long, value_name = "LON,LAT", value_parser = parse_point,
@@ -45,6 +45,9 @@ pub(super) struct RouteArgs {
         allow_hyphen_values = true, required_unless_present = "request"
     )]
     to: Option<[f64; 2]>,
+    /// Pass through this point between origin and destination. Repeat for more, in order.
+    #[arg(long, value_name = "LON,LAT", value_parser = parse_point, allow_hyphen_values = true)]
+    via: Vec<[f64; 2]>,
     #[arg(long, value_parser = ["car", "bike", "walk"])]
     mode: Option<String>,
     /// Maximum distance from each point to the network. Defaults to 100 m.
@@ -92,7 +95,10 @@ fn parse_point(raw: &str) -> Result<[f64; 2]> {
     Ok([a.parse()?, b.parse()?])
 }
 
-/// A schema 1 route request between two points.
+/// Most points one route request may visit, origin and destination included.
+const MAX_LOCATIONS: usize = 25;
+
+/// A schema 1 route request from an origin through optional via points to a destination.
 // Mirrors the boolean fields of the schema 1 request.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Deserialize, ToSchema)]
@@ -102,8 +108,10 @@ pub(super) struct Request {
     /// Always 1.
     schema: u32,
     mode: Mode,
-    /// Origin and destination as `[longitude, latitude]` in WGS84 degrees.
-    locations: [[f64; 2]; 2],
+    /// Origin, via points in order, and destination as `[longitude, latitude]` in WGS84 degrees:
+    /// 2 to 25 points. Each pair is routed as its own leg.
+    #[schema(min_items = 2, max_items = 25)]
+    locations: Vec<[f64; 2]>,
     /// How far a point may be snapped to the network, in metres. Defaults to 100.
     radius_m: Option<f64>,
     /// Custom routing rules. Its `base` must equal `mode`.
@@ -158,10 +166,12 @@ pub(super) struct Response<'a> {
     duration_ms: u64,
     weight: u64,
     geometry: LineString<'a>,
-    snaps: Option<[Snap; 2]>,
+    /// Where each location was snapped, in request order.
+    snaps: Option<Vec<Snap>>,
     trace: &'a [Traversal],
+    /// One per pair of consecutive locations, each from its departure to its arrival.
     #[serde(skip_serializing_if = "Option::is_none")]
-    legs: Option<[Leg; 1]>,
+    legs: Option<Vec<Leg>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     lanes: Option<Lanes<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -179,7 +189,7 @@ struct Lanes<'a> {
     traversals: &'a [LaneChoice],
 }
 
-/// Turn-by-turn steps for the route.
+/// Turn-by-turn steps for one leg of the route. Geometry indices count in the whole route.
 #[derive(Serialize, ToSchema)]
 #[schema(as = RouteLeg)]
 struct Leg {
@@ -221,10 +231,10 @@ fn request(args: &RouteArgs) -> Result<Request> {
         schema: 1,
         mode,
         profile,
-        locations: [
-            args.from.context("missing origin")?,
-            args.to.context("missing destination")?,
-        ],
+        locations: std::iter::once(args.from.context("missing origin")?)
+            .chain(args.via.iter().copied())
+            .chain([args.to.context("missing destination")?])
+            .collect(),
         radius_m: args.radius_m,
         connected: args.connected,
         context: args
@@ -345,12 +355,18 @@ pub(super) fn answer(
         &mut request.context,
         &options.sources,
     )?;
-    let profile = request
-        .profile
-        .unwrap_or_else(|| Profile::new(request.mode));
+    let mode = request.mode;
+    let profile = request.profile.take().unwrap_or_else(|| Profile::new(mode));
     ensure!(profile.base == request.mode, "profile base must match mode");
-    let [a, b] = request.locations;
-    let (from, to) = (coordinate(a)?, coordinate(b)?);
+    ensure!(
+        (2..=MAX_LOCATIONS).contains(&request.locations.len()),
+        "locations must hold 2 to {MAX_LOCATIONS} points"
+    );
+    let points = request
+        .locations
+        .iter()
+        .map(|&p| coordinate(p))
+        .collect::<Result<Vec<_>>>()?;
     let radius = request.radius_m.unwrap_or(100.);
     ensure!(radius.is_finite() && radius >= 0., "invalid snap radius");
     // A prebuilt policy serves requests with the built-in profile and default context.
@@ -364,19 +380,18 @@ pub(super) fn answer(
         }
     };
     let report = policy.live().map(|l| l.report().clone());
-    let result = policy
-        .route_until(
-            from,
-            to,
-            radius,
-            request.connected,
-            options.explain || request.explain,
-            &options.cancel,
-        )
-        .context(Failure::SearchError)?;
-    let lane_path: Option<LanePath> = request.lanes.then(|| policy.lane_path(&result));
+    let legs = route_legs(
+        graph,
+        policy,
+        &profile,
+        &request,
+        &points,
+        prediction.is_some(),
+        options,
+    )?;
+    let joined = join(legs);
     let response = Response {
-        lanes: lane_path.as_ref().map(|p| Lanes {
+        lanes: joined.lanes.as_ref().map(|p| Lanes {
             geometry: LineString {
                 kind: "LineString",
                 coordinates: &p.geometry,
@@ -390,7 +405,7 @@ pub(super) fn answer(
         prediction: prediction.as_ref().map(|p| p.report()),
         arrive_at: prediction.as_ref().and_then(|p| {
             p.depart()
-                .checked_add(jiff::SignedDuration::from_millis(result.duration_ms as i64))
+                .checked_add(jiff::SignedDuration::from_millis(joined.duration_ms as i64))
                 .ok()
                 .map(|t| t.to_string())
         }),
@@ -398,30 +413,183 @@ pub(super) fn answer(
         profile_sha256: profile.digest(),
         coverage: policy.coverage(),
         schema: 1,
-        mode: result.mode,
+        mode: request.mode,
         connected: request.connected,
         source_sha256: graph.source_sha256(),
         diagnostics: graph.diagnostics(),
-        distance_mm: result.distance_mm,
-        duration_ms: result.duration_ms,
-        weight: result.weight,
+        distance_mm: joined.distance_mm,
+        duration_ms: joined.duration_ms,
+        weight: joined.weight,
         geometry: LineString {
             kind: "LineString",
-            coordinates: &result.geometry,
+            coordinates: &joined.geometry,
         },
-        snaps: result.snaps,
-        trace: &result.trace,
-        legs: request.steps.then(|| {
-            [Leg {
-                distance_mm: result.distance_mm,
-                duration_ms: result.duration_ms,
-                steps: policy.directions(&result),
-            }]
-        }),
+        snaps: joined.snaps,
+        trace: &joined.trace,
+        legs: joined.legs,
         live: report,
-        settled: result.settled,
+        settled: joined.settled,
     };
     Ok(serde_json::to_value(&response)?)
+}
+
+/// Routes each pair of consecutive points as its own leg. With `timed` (a departure-time
+/// request) each leg leaves when the previous one arrived.
+fn route_legs(
+    graph: &Graph,
+    policy: &Policy<'_>,
+    profile: &Profile,
+    request: &Request,
+    points: &[Coord],
+    timed: bool,
+    options: &Options,
+) -> Result<Vec<Routed>> {
+    let radius = request.radius_m.unwrap_or(100.);
+    let mut legs = Vec::with_capacity(points.len() - 1);
+    for (i, pair) in points.windows(2).enumerate() {
+        let shifted;
+        let leg_policy = if timed && i > 0 {
+            let elapsed_ms = legs.iter().map(|l: &Routed| l.route.duration_ms).sum();
+            shifted = later_policy(graph, profile, request, elapsed_ms, options)?;
+            &shifted
+        } else {
+            policy
+        };
+        let route = leg_policy
+            .route_until(
+                pair[0],
+                pair[1],
+                radius,
+                request.connected,
+                options.explain || request.explain,
+                &options.cancel,
+            )
+            .context(Failure::SearchError)?;
+        legs.push(Routed {
+            lanes: request.lanes.then(|| leg_policy.lane_path(&route)),
+            steps: request.steps.then(|| leg_policy.directions(&route)),
+            route,
+        });
+    }
+    Ok(legs)
+}
+
+/// The policy for a departure-time leg that starts `elapsed_ms` after the request's departure.
+/// Live observations still stop at the request's own horizon.
+fn later_policy<'g>(
+    graph: &'g Graph,
+    profile: &Profile,
+    request: &Request,
+    elapsed_ms: u64,
+    options: &Options,
+) -> Result<Policy<'g>> {
+    let at = request.depart_at.as_deref().context("missing depart_at")?;
+    let (depart, horizon_ms) = rustroute_core::predict::departure(at, request.horizon_min)?;
+    let leave = depart.checked_add(jiff::SignedDuration::from_millis(elapsed_ms as i64))?;
+    let horizon_min = (horizon_ms.saturating_sub(elapsed_ms) / 60_000) as u32;
+    let mut context = request.context.clone();
+    context.instant = None;
+    let prediction = prepare(
+        graph,
+        request.mode,
+        (Some(&leave.to_string()), Some(horizon_min)),
+        &mut context,
+        &options.sources,
+    )?;
+    Ok(
+        own_policy(graph, profile, &context, prediction.as_ref(), None)?
+            .with_acceleration(options.astar),
+    )
+}
+
+/// One leg as routed, with its lanes and steps when asked for.
+struct Routed {
+    route: Route,
+    lanes: Option<LanePath>,
+    steps: Option<Vec<Step>>,
+}
+
+/// The legs of a route put end to end.
+struct Joined {
+    distance_mm: u64,
+    duration_ms: u64,
+    weight: u64,
+    settled: usize,
+    geometry: Vec<[f64; 2]>,
+    trace: Vec<Traversal>,
+    snaps: Option<Vec<Snap>>,
+    lanes: Option<LanePath>,
+    legs: Option<Vec<Leg>>,
+}
+
+/// Joins legs into one route. A leg starts where the previous one ended, so that shared point is
+/// kept once, and each leg's step geometry indices move to count in the joined geometry.
+fn join(legs: Vec<Routed>) -> Joined {
+    let mut out = Joined {
+        distance_mm: 0,
+        duration_ms: 0,
+        weight: 0,
+        settled: 0,
+        geometry: Vec::new(),
+        trace: Vec::new(),
+        snaps: Some(Vec::with_capacity(legs.len() + 1)),
+        lanes: None,
+        legs: None,
+    };
+    for (i, leg) in legs.into_iter().enumerate() {
+        let route = leg.route;
+        let skip = usize::from(
+            out.geometry.last().is_some() && out.geometry.last() == route.geometry.first(),
+        );
+        let offset = out.geometry.len() - skip;
+        out.geometry
+            .extend_from_slice(&route.geometry[skip.min(route.geometry.len())..]);
+        out.trace.extend(route.trace);
+        out.distance_mm += route.distance_mm;
+        out.duration_ms += route.duration_ms;
+        out.weight += route.weight;
+        out.settled += route.settled;
+        out.snaps = match (out.snaps.take(), route.snaps) {
+            (Some(mut all), Some([a, b])) => {
+                if i == 0 {
+                    all.push(a);
+                }
+                all.push(b);
+                Some(all)
+            }
+            _ => None,
+        };
+        if let Some(lanes) = leg.lanes {
+            let all = out.lanes.get_or_insert_with(|| LanePath {
+                traversals: Vec::new(),
+                geometry: Vec::new(),
+                changes: 0,
+                conflicts: 0,
+            });
+            let skip = usize::from(
+                all.geometry.last().is_some() && all.geometry.last() == lanes.geometry.first(),
+            );
+            all.geometry
+                .extend_from_slice(&lanes.geometry[skip.min(lanes.geometry.len())..]);
+            all.traversals.extend(lanes.traversals);
+            all.changes += lanes.changes;
+            all.conflicts += lanes.conflicts;
+        }
+        if let Some(mut steps) = leg.steps {
+            for step in &mut steps {
+                step.geometry_range = step.geometry_range.map(|g| g + offset);
+                for x in &mut step.intersections {
+                    x.geometry_index += offset;
+                }
+            }
+            out.legs.get_or_insert_with(Vec::new).push(Leg {
+                distance_mm: route.distance_mm,
+                duration_ms: route.duration_ms,
+                steps,
+            });
+        }
+    }
+    out
 }
 
 fn publish(args: &RouteArgs, response: &Value) -> Result<()> {

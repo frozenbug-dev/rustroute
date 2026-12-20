@@ -72,7 +72,7 @@ The server speaks JSON over HTTP. Every request and response carries `"schema": 
 
 | Endpoint | What it does |
 |---|---|
-| `POST /route` | A route between two points |
+| `POST /route` | A route between two points, optionally through via points |
 | `POST /matrix` | Costs between many stops |
 | `POST /trip` | Drive or ride to a transfer point, then walk |
 | `GET /live` | The live traffic revisions and the one in use |
@@ -108,6 +108,7 @@ curl -s localhost:8091/route -d '{
 ```
 
 - `mode` is `car`, `bike` or `walk`.
+- `locations` holds the origin, up to 23 via points in order, and the destination (2 to 25 points; `--via LON,LAT`, repeatable, on the command line). Each pair is routed as its own leg, so `legs` and `snaps` have one entry per leg and per point.
 - `connected: true` only snaps to roads connected to the main network, which avoids "no path" from a point placed on an isolated road.
 - `steps: true` adds turn-by-turn directions; `lanes: true` adds the lane for every part of the route and the line drawn in it.
 - `profile` sets custom rules (see [routing policies](docs/policies.md)) and `depart_at` asks for the earliest arrival when leaving at that time.

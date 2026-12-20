@@ -196,6 +196,57 @@ fn cli_contract_and_strict_failure_is_atomic() {
 }
 
 #[test]
+fn via_points_split_a_route_into_legs() {
+    let dir = tempfile::tempdir().unwrap();
+    let graph = dir.path().join("graph.rr");
+    let built = cli()
+        .arg("build")
+        .args([INPUT, "--output", graph.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{:?}", built.stderr);
+    // A via point on the direct path changes nothing but splits it into two legs.
+    let via = |args: &[&str]| -> Value {
+        let out = cli()
+            .arg("route")
+            .arg(&graph)
+            .args(["--mode", "bike", "--steps", "--lanes"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out.stderr);
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let direct = via(&["--from", "0,0", "--to", "0.003,0"]);
+    let split = via(&["--from", "0,0", "--via", "0.002,0", "--to", "0.003,0"]);
+    assert_eq!(split["distance_mm"], direct["distance_mm"]);
+    assert_eq!(split["snaps"].as_array().unwrap().len(), 3);
+    let legs = split["legs"].as_array().unwrap();
+    assert_eq!(legs.len(), 2);
+    let leg_mm: u64 = legs
+        .iter()
+        .map(|l| l["distance_mm"].as_u64().unwrap())
+        .sum();
+    assert_eq!(leg_mm, split["distance_mm"].as_u64().unwrap());
+    // Step geometry indices count in the joined geometry, so the second leg starts where the
+    // first one arrives.
+    let points = split["geometry"]["coordinates"].as_array().unwrap();
+    let arrive = &legs[0]["steps"].as_array().unwrap().last().unwrap()["geometry_range"];
+    let depart = &legs[1]["steps"][0]["geometry_range"];
+    assert_eq!(arrive[1], depart[0]);
+    assert_eq!(
+        points[depart[0].as_u64().unwrap() as usize],
+        split["snaps"][1]["location"]
+    );
+    // Out and back: the via point is visited and the route returns.
+    let back = via(&["--from", "0,0", "--via", "0.003,0", "--to", "0,0"]);
+    assert_eq!(
+        back["distance_mm"].as_u64().unwrap(),
+        2 * direct["distance_mm"].as_u64().unwrap()
+    );
+}
+
+#[test]
 fn checked_reader_rejects_bad_graphs() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("graph.rr");
