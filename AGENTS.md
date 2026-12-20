@@ -6,7 +6,7 @@ Open work is tracked in local, git-ignored plan files under `.agents/plans/`. Th
 
 ## What rustroute is
 
-rustroute finds routes on OpenStreetMap (OSM) data, by car, by bike or on foot. It is a single Rust binary:
+rustroute is a routing engine written in Rust, in the same family as OSRM, GraphHopper or Valhalla. It works on OpenStreetMap (OSM) data and finds routes by car, by bike or on foot. It ships as one library (`rustroute-core`) and one binary (`rustroute`), and it is used like this:
 
 1. You give it an OSM extract (a `.osm.pbf` file, e.g. Romania from Geofabrik).
 2. It **builds** a routing graph from it once and saves it as an `.rr` file.
