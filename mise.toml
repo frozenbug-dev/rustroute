@@ -88,6 +88,21 @@ dir = "viewer"
 env = { RUSTROUTE_SERVE = "romania=http://127.0.0.1:8091" }
 run = ["npm ci --no-fund --no-audit", "npm run dev"]
 
+[tasks.tiles]
+description = "Serve the viewer's rustile street tiles with Martin on :3001 (build them first with tiles:build)"
+run = "docker compose up -d martin"
+
+[tasks."tiles:build"]
+description = "Build data/out/streets.mbtiles with the latest rustile Docker image (TILES_REGION, default romania), then restart Martin"
+run = """
+region=${TILES_REGION:-romania}
+test -f data/in/$region.osm.pbf || mise run data:$region
+docker compose pull -q rustile
+docker compose run --rm --user "$(id -u):$(id -g)" rustile \
+  build --osm /data/in/$region.osm.pbf --streets -o /data/out/streets.mbtiles
+docker compose restart martin 2>/dev/null || true
+"""
+
 [tasks."example:ortools"]
 description = "Solve a two-van Monaco delivery problem with OR-Tools on a rustroute matrix, then replay it"
 depends = ["data:monaco"]

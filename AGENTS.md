@@ -14,7 +14,7 @@ rustroute is a routing engine written in Rust, in the same family as OSRM, Graph
 
 A route comes back as JSON: the line to draw, distance, time, turn-by-turn steps and, optionally, which lane to be in at every point.
 
-rustroute is the sister project of [rustile](../rustile), which turns the same OSM data into map tiles. rustile draws the map, including every lane of every street; rustroute finds the way and draws the route *inside the right lane* of that map. Both projects share the same workspace layout, lints and tooling, and they parse street lanes with the same code (`section.rs` here mirrors rustile's parser).
+rustroute is the sister project of [rustile](https://github.com/frozenbug-dev/rustile), which turns the same OSM data into map tiles. rustile draws the map, including every lane of every street; rustroute finds the way and draws the route *inside the right lane* of that map. Both projects share the same workspace layout, lints and tooling, and they parse street lanes with the same code (`section.rs` here mirrors rustile's parser).
 
 What matters most, in order:
 
@@ -49,7 +49,8 @@ target/release/rustroute build data/in/romania.osm.pbf -o data/out/romania.rr --
 To **see** routes, run the viewer and the tile server:
 
 ```sh
-docker compose up -d martin       # serves rustile's street tiles on :3001 (needs ../rustile/data/out/streets.mbtiles)
+mise run tiles:build              # build data/out/streets.mbtiles with the rustile Docker image (about 25 s for Romania)
+mise run tiles                    # serve them with Martin on :3001
 mise run viewer                   # the route viewer on http://127.0.0.1:8090
 ```
 
@@ -206,7 +207,8 @@ Most changes happen here. The modules, grouped by what they are for:
   - `src/routes/docs.tsx` renders the server's OpenAPI document with Scalar at `/docs`.
   - `shoot.mjs` takes Playwright screenshots (into `docs/screenshots/` by default).
   - `mise run viewer` serves it on `:8090`; `mise run viewer:check` typechecks and builds it (not part of `mise run check`).
-- **`compose.yaml`** runs Martin on `:3001`, serving `../rustile`'s street tiles, styles and sprites as the viewer's base map.
+- **`compose.yaml`**: the `rustile` service (the published rustile image, `RUSTILE_IMAGE` to override) builds `data/out/streets.mbtiles`, and `martin` serves it on `:3001` as the viewer's base map.
+- **`tiles/`**: the Martin config and rustile's street style (`streets.json`) and sprites (`arrows/`, `patterns/`), copied from rustile's `viewer/`. Copy them again when rustile's style changes.
 - **`docs/`**: `policies.md` (profiles and rules), `directions.md` (steps), `lanes.md` (lane choice), `live.md`, `prediction.md`, `trips.md`, `serve.md`, `optimizer.md`, `scale.md` (measured memory and time, and the limits for bigger extracts).
 - **`schemas/`**: the schema 1 contracts for route, matrix and trip requests, errors, live feeds and typical speeds.
 - **`bench/`**: `measure.py` times builds and routes and asserts basic sanity, `astar_check.py` checks that A\* and Dijkstra agree, `export_check.py` checks exports against matrices.
@@ -353,5 +355,5 @@ Read the section for the part you are changing.
 ## Working with rustile
 
 - The viewer's map is rustile's street tiles (`rustile build --streets`). If the **map** draws lanes wrongly (for example bus lanes that should continue through junctions), fix it in rustile's `rustile-streets`. If the **route** picks the wrong lane, fix it here.
-- To refresh the map: build the street tiles into a new file, swap it into `../rustile/data/out/streets.mbtiles`, then run `docker compose restart martin` here.
+- The map needs no rustile checkout: `mise run tiles:build` runs the published image (`quay.io/frozenbug/rustile`, built from rustile's `master`) and restarts Martin. A street change in rustile reaches the map once it is merged to `master` and its Docker workflow has published the image; then rebuild (`tiles:build` pulls the latest image first). The style in `tiles/` is a copy, so bring over `viewer/streets.json` and the sprites when they change.
 - rustile's default branch is `master`, but street work may be on another branch. Check which branch is checked out before committing there, and follow rustile's own AGENTS.md.

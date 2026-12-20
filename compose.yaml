@@ -1,13 +1,21 @@
-# Martin serving rustile's street tiles, styles and sprites for the route viewer.
-# Expects a rustile checkout next to this one (override with RUSTILE_DIR) that has built
-# data/out/streets.mbtiles with `--streets`. The viewer's "rustile" base reads it on :3001.
+# The viewer's "rustile" base map: street tiles built with the rustile image, served by Martin.
+# Nothing outside this repository is needed. `mise run tiles:build` builds
+# data/out/streets.mbtiles from data/in/<region>.osm.pbf; `mise run tiles` serves it on :3001
+# with the style and sprites in tiles/.
 services:
+  rustile:
+    # One-shot: `docker compose run --rm rustile build ...` (see the tiles:build task).
+    image: ${RUSTILE_IMAGE:-quay.io/frozenbug/rustile:latest}
+    profiles: ["build"]
+    volumes:
+      - ./data:/data
+
   martin:
     image: ghcr.io/maplibre/martin:2.1.0-full
     restart: unless-stopped
     ports:
       - "127.0.0.1:3001:3000"
     volumes:
-      - ${RUSTILE_DIR:-../rustile}/viewer:/styles:ro
-      - ${RUSTILE_DIR:-../rustile}/data/out:/data:ro
+      - ./tiles:/styles:ro
+      - ./data/out:/data:ro
     command: ["--config", "/styles/martin.yaml"]

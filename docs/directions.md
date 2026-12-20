@@ -53,7 +53,8 @@ The [viewer](../viewer/) requests steps for every route. The panel lists the ste
 The `rustile` base draws rustile's z15 street detail, including lane markings, sidewalks and crossings, on top of positron. It needs a rustile checkout next to this one, with `data/out/streets.mbtiles` built using `--streets`:
 
 ```sh
-docker compose up -d    # Martin on 127.0.0.1:3001 serving ../rustile (RUSTILE_DIR to override)
+mise run tiles:build    # street tiles with the rustile Docker image
+mise run tiles          # Martin on 127.0.0.1:3001
 mise run viewer         # open http://127.0.0.1:8090/?base=rustile
 ```
 

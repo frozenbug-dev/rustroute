@@ -48,6 +48,6 @@ export async function loadStyle(name: string, martin: string): Promise<{ style: 
   try {
     return { style: await rustileStyle(martin) }
   } catch (err) {
-    return { style: BASES.positron, warning: `rustile base: ${(err as Error).message}. Start Martin with \`docker compose up -d\`.` }
+    return { style: BASES.positron, warning: `rustile base: ${(err as Error).message}. Build and serve the street tiles with \`mise run tiles:build\` and \`mise run tiles\`.` }
   }
 }

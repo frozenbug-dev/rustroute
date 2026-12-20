@@ -1,0 +1,14 @@
+# Martin config for the viewer's "rustile" base (see compose.yaml). Mount tiles/ at /styles
+# and data/out/ (holding streets.mbtiles, built by `mise run tiles:build`) at /data.
+web_ui: enable-for-all
+mbtiles:
+  paths:
+    - /data/streets.mbtiles
+styles:
+  paths:
+    - /styles/streets.json
+  rendering: true
+sprites:
+  paths:
+    - /styles/arrows
+    - /styles/patterns
