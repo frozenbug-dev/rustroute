@@ -209,7 +209,7 @@ Most changes happen here. The modules, grouped by what they are for:
   - `src/routes/docs.tsx` renders the server's OpenAPI document with Scalar at `/docs`.
   - `shoot.mjs` takes Playwright screenshots (into `docs/screenshots/` by default).
   - `mise run viewer` serves it on `:8090` (start a server first); `mise run viewer:check` typechecks and builds it (not part of `mise run check`).
-  - `Dockerfile` builds `quay.io/frozenbug/rustroute-viewer`: `npm start` (srvx) serving `dist/`. The production server bundles its dependencies (`ssr.noExternal` in `vite.config.ts`), so the image carries no `node_modules`. `.github/workflows/docker-viewer.yml` builds, tests and pushes it.
+  - `Dockerfile` builds `quay.io/frozenbug/rustroute-viewer`. The production build uses Nitro (`nitro/vite` in `vite.config.ts`, as TanStack Start's hosting guide prescribes for Node), which writes a self-contained server to `.output/`; `npm start` runs it, and the image carries no `node_modules`. `.github/workflows/docker-viewer.yml` builds, tests and pushes it.
 - **`compose.yaml`**: the `rustile` service (the published rustile image, `RUSTILE_IMAGE` to override) builds `data/out/streets.mbtiles`, and `martin` serves it on `:3001` as the viewer's base map.
 - **`tiles/`**: the Martin config and rustile's street style (`streets.json`) and sprites (`arrows/`, `patterns/`), copied from rustile's `viewer/`. Copy them again when rustile's style changes.
 - **`docs/`**: `policies.md` (profiles and rules), `directions.md` (steps), `lanes.md` (lane choice), `live.md`, `prediction.md`, `trips.md`, `serve.md`, `optimizer.md`, `scale.md` (measured memory and time, and the limits for bigger extracts).
