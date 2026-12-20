@@ -74,9 +74,11 @@ Then open e.g. `http://127.0.0.1:8090/?graph=romania&mode=car&a=21.2809,46.1691&
 - **Segment.** A piece of road between two vertices, with its shape (the points it passes through).
 - **Arc.** A segment in one direction. Every segment has two possible arcs, forward and reverse; a one-way street only has one usable arc.
 - **Facts.** The subset of a way's tags that rustroute keeps in the graph (`Tags::facts()`) for guidance and lanes: names, refs, lane and sidewalk tags, etc. A tag not kept here is invisible after the build.
+- **Access.** Whether a mode may use an arc or make a turn, from access tags, one-way tags, barriers, turn restrictions and live closures.
+- **Costing.** How much an allowed arc or turn costs: its duration from speeds, plus the weight the search minimises, which adds profile penalties and preferences.
 - **Profile.** User-adjustable routing rules for one mode, e.g. "avoid motorways" or "prefer cycleways" (schema 1 JSON).
-- **Policy.** Everything one query needs to decide what is allowed and what it costs: the mode, the profile, the trip context (time, vehicle), live data. Built once per query, or shared between queries in `serve`.
-- **Transition.** One step of the search: from one arc to the next. `Policy::transition` decides whether it is legal and what it costs. Routes, matrices and exports all use it.
+- **Policy.** The access and costing rules for one query, built from the mode, the profile, the trip context (time, vehicle) and live data. It answers which arcs and turns are legal and what each costs. Built once per query, or shared between queries in `serve`.
+- **Transition.** One step of the search: from one arc to the next. `Policy::transition` checks its access and returns its cost. Routes, matrices and exports all use it.
 - **State.** What the search remembers at each step: the arc it arrived on, how far into a turn restriction it is, and whether it is allowed to be in a restricted destination area. Two visits to the same arc can be different states.
 - **Weight, duration, distance.** Weight is what the search minimises (by default equal to duration, but profiles add penalties). Duration is the estimated travel time in milliseconds, distance the length in millimetres.
 - **A\* and Dijkstra.** The search algorithms. Routes use A\*, which is guided toward the destination by a **potential** (an estimate of the remaining cost). The estimate must never be too high (it must be **admissible**), otherwise A\* can return a wrong route. Matrices use plain Dijkstra.
@@ -103,7 +105,7 @@ Then open e.g. `http://127.0.0.1:8090/?graph=romania&mode=car&a=21.2809,46.1691&
 
 **2. Load.** The RR file is read into memory as fixed-width tables. Derived structures (adjacency lists, the spatial index for snapping, the turn restriction automaton) are rebuilt on open.
 
-**3. Prepare the query.** A `Policy` is made from the mode, profile, trip context and live data. It decides, for any arc, whether this mode may use it and how fast, and, for any turn, whether it is legal and what it costs.
+**3. Prepare the query.** A `Policy` is made from the mode, profile, trip context and live data. It answers access (may this mode use this arc, make this turn?) and costing (how long does it take, how much does it weigh?).
 
 **4. Snap.** The start and end points are moved onto the nearest usable arcs.
 
@@ -136,20 +138,46 @@ rustroute/
 
 Most changes happen here. The modules, grouped by what they are for:
 
-- **The graph itself.** `lib.rs` defines `Graph` and `GraphBuilder` and the basic types: `Coord` (longitude and latitude as integers in 1e-7 degrees, "E7"), `Mode`, `VertexId`, `SegmentId`, `ArcId`, table `Limits` and `Capacity`. `storage.rs` reads and writes RR files.
-- **What is allowed and what it costs.** `access.rs` reads OSM access tags, barriers and `Facts`. `profile.rs` parses user profiles. `condition.rs` evaluates conditional tags (`access:conditional`, …) for one moment and vehicle. `turns.rs` holds turn restrictions. `policy.rs` combines all of these into `Policy`; this is the place for speeds, weights and preferences, such as bikes preferring cycleways or pedestrians preferring sidewalks.
-- **Finding routes.** `spatial.rs` snaps points to roads. `search.rs` is the A\* route search. `matrix.rs` is the many-target Dijkstra used by matrices and exports.
-- **Describing routes.** `guidance.rs` produces steps. `section.rs` reads cross-sections (kept in sync with rustile). `lanes.rs` chooses lanes and draws the route in them.
-- **Extras.** `live.rs` (live data), `predict.rs` (departure-time routing), `trip.rs` (park and walk), `export.rs` (CSV exports for external optimizers).
-- **Tests.** Unit tests sit at the bottom of each module. `tests.rs` holds larger core tests, including an independent turn restriction interpreter used as a reference.
+- **Graph and storage**: the data structure everything else reads.
+  - `lib.rs`: `Graph` and `GraphBuilder`, plus the basic types: `Coord` (longitude and latitude as integers in 1e-7 degrees, "E7"), `Mode`, `VertexId`, `SegmentId`, `ArcId`, and the table `Limits` and `Capacity`.
+  - `storage.rs`: reads and writes RR files (v2, plus the old v1 reader).
+- **Access and costing**: *access* decides which arcs and turns a mode may use; *costing* decides how long each takes and how much it weighs in the search.
+  - `access.rs`: OSM access tags (`access::hierarchy`), barriers such as gates and kerbs, and `Tags::facts()`, the tags kept in the graph.
+  - `condition.rs`: conditional tags (`access:conditional`, …) evaluated for one moment and one vehicle.
+  - `profile.rs`: user profiles (schema 1 JSON) and their rules.
+  - `turns.rs`: turn restrictions.
+  - `policy.rs`: combines all of the above into `Policy`. Speeds, weights and preferences live here, such as bikes preferring cycleways (`bias`) or pedestrians preferring sidewalks (`walk_bias`).
+- **Search**: finding the best path.
+  - `spatial.rs`: snapping points to the nearest usable road.
+  - `search.rs`: the A\* route search, `Route` and `Cost`.
+  - `matrix.rs`: the many-target Dijkstra behind matrices and exports, and the search `State`.
+- **Guidance and lane geometry**: describing a route that has already been found.
+  - `guidance.rs`: turn-by-turn steps and lane hints.
+  - `section.rs`: street cross-sections from tags, kept in sync with rustile's parser.
+  - `lanes.rs`: picks a lane for every traversal and draws the route inside it.
+- **Time-dependent data**: costs that change over time.
+  - `live.rs`: live traffic, closures, turn delays and weather.
+  - `predict.rs`: departure-time routing with typical speeds.
+- **Multi-modal and export**
+  - `trip.rs`: combined trips (drive, park, walk).
+  - `export.rs`: CSV exports for external optimizers.
+- **Tests**
+  - Unit tests sit at the bottom of each module.
+  - `tests.rs`: larger core tests, including an independent turn restriction interpreter used as a reference.
 
 ### `rustroute-osm`: from PBF to graph
 
-`build.rs` runs the build passes, `spill.rs` is the external sort, `restriction.rs` resolves turn restriction relations, `survey.rs` and `lib.rs` back the `inspect` command.
+- `build.rs`: the build passes and `BuildOptions`.
+- `spill.rs`: the external sort, spilling sorted chunks to disk when they exceed `--sort-mib`.
+- `restriction.rs`: matches turn restriction relations to segments.
+- `survey.rs`, `lib.rs`: element counts and surveys for the `inspect` command.
 
 ### `rustroute-cli`: the binary
 
-`main.rs` defines the commands with clap: `inspect`, `build`, `validate`, `route`, `matrix`, `export`, `live`, `trip`, `serve`. Each larger command has its own file (`route.rs`, `matrix.rs`, `trip.rs`, `live.rs`, `predict.rs`, `serve.rs`). `serve.rs` is a small HTTP server written with the standard library only. Integration tests in `tests/` run the binary against a synthetic PBF in `tests/fixtures/`, generated by `generate.py`.
+- `main.rs`: the commands, defined with clap: `inspect`, `build`, `validate`, `route`, `matrix`, `export`, `live`, `trip`, `serve`.
+- `route.rs`, `matrix.rs`, `trip.rs`, `live.rs`, `predict.rs`: one file per larger command.
+- `serve.rs`: a small HTTP server written with the standard library only.
+- `tests/`: integration tests that run the binary against a synthetic PBF in `tests/fixtures/`, generated by `generate.py`.
 
 ### Outside the crates
 
