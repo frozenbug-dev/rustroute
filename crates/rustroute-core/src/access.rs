@@ -378,9 +378,11 @@ impl<'a> Tags<'a> {
                 GRANTED_KPH[m]
             };
             if mode == Mode::Car {
+                // `maxspeed:type` names the zone when no limit is tagged, e.g. `RO:urban`.
                 let cap = self
                     .get(["maxspeed:forward", "maxspeed:backward"][i])
                     .or_else(|| self.get("maxspeed"))
+                    .or_else(|| self.get("maxspeed:type"))
                     .and_then(limit);
                 if let Some(cap) = cap {
                     speed = speed.min(cap);
@@ -455,6 +457,9 @@ fn limit(value: &str) -> Option<u8> {
     if value == "walk" {
         return Some(5);
     }
+    if let Some(kmh) = zone_limit(value) {
+        return Some(kmh);
+    }
     let kmh = if let Some(mph) = value.strip_suffix("mph") {
         mph.trim().parse::<f64>().ok()? * 1.609_344
     } else {
@@ -463,10 +468,73 @@ fn limit(value: &str) -> Option<u8> {
     (kmh.is_finite() && kmh >= 0.).then_some(kmh as u8)
 }
 
+/// Statutory car limits in km/h for OSM zone codes such as `RO:urban`, for Romania and its
+/// neighbours and the countries of the other extracts we route on. A code missing here, or one
+/// without a general limit such as `DE:motorway`, leaves the class speed uncapped.
+fn zone_limit(code: &str) -> Option<u8> {
+    let (country, zone) = code.split_once(':')?;
+    let kmh = match (country, zone) {
+        (_, "living_street") => 20,
+        (_, "urban") => 50,
+        ("RO" | "HU" | "BG" | "MD" | "UA" | "IT", "rural") => 90,
+        ("RS" | "FR", "rural") => 80,
+        ("DE" | "AT", "rural") | ("RO" | "RS", "trunk") => 100,
+        ("HU" | "IT", "trunk") => 110,
+        ("RO" | "RS" | "HU" | "UA" | "AT" | "FR" | "IT", "motorway") => 130,
+        ("BG", "motorway") => 140,
+        _ => return None,
+    };
+    Some(kmh)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::TripContext;
+
+    #[test]
+    fn zone_codes_cap_car_speeds() {
+        let car = |tags: &[(&str, &str)]| Tags(tags).speeds().map(|s| s[0][0]);
+        assert_eq!(
+            car(&[("highway", "primary"), ("maxspeed", "RO:urban")]),
+            Some(50)
+        );
+        assert_eq!(
+            car(&[("highway", "trunk"), ("maxspeed", "RO:urban")]),
+            Some(50)
+        );
+        assert_eq!(
+            car(&[("highway", "trunk"), ("maxspeed", "RO:trunk")]),
+            Some(80)
+        );
+        assert_eq!(
+            car(&[("highway", "motorway"), ("maxspeed", "BG:motorway")]),
+            Some(130)
+        );
+        assert_eq!(
+            car(&[("highway", "primary"), ("maxspeed:type", "RO:urban")]),
+            Some(50)
+        );
+        // A tagged number wins over the zone.
+        let tagged = [
+            ("highway", "primary"),
+            ("maxspeed", "60"),
+            ("maxspeed:type", "RO:urban"),
+        ];
+        assert_eq!(car(&tagged), Some(60));
+        assert_eq!(
+            car(&[("highway", "motorway"), ("maxspeed", "DE:motorway")]),
+            Some(130)
+        );
+        assert_eq!(
+            car(&[("highway", "primary"), ("maxspeed", "XX:urban")]),
+            Some(50)
+        );
+        assert_eq!(
+            car(&[("highway", "primary"), ("maxspeed", "XX:rural")]),
+            Some(65)
+        );
+    }
 
     #[test]
     fn specificity_direction_and_speed() {
