@@ -116,7 +116,12 @@ impl<'a> Tags<'a> {
     fn relevant(key: &str, mode: Mode) -> bool {
         let mut keys = key.split(':');
         match keys.next() {
-            Some("maxspeed") => mode == Mode::Car,
+            // Only the general limit binds a car; `maxspeed:hgv`, `maxspeed:advisory` and the
+            // like are for other vehicles or are not limits.
+            Some("maxspeed") => {
+                mode == Mode::Car
+                    && matches!(key, "maxspeed" | "maxspeed:forward" | "maxspeed:backward")
+            }
             Some("oneway") => keys
                 .next()
                 .map_or(mode != Mode::Walk, |k| modes(k) & mode.bit() != 0),
@@ -157,12 +162,17 @@ impl<'a> Tags<'a> {
                 {
                     return Err(());
                 }
-                if let Some(value) = snapshot.select(v, self.get("timezone"))? {
-                    if !supported_value(dir, value) {
-                        return Err(());
+                match snapshot.select(v, self.get("timezone")) {
+                    Ok(Some(value)) if supported_value(dir, value) => {
+                        updated.retain(|(k, _)| *k != key);
+                        updated.push((key, value));
                     }
-                    updated.retain(|(k, _)| *k != key);
-                    updated.push((key, value));
+                    Ok(None) => (),
+                    // A speed limit only changes how fast a road is driven, never whether it is
+                    // open, so an unknown condition keeps the unconditional limit. Closing the
+                    // road instead shut 1,460 km of Romanian motorway tagged `80 @ wet`.
+                    _ if dir == "maxspeed" => (),
+                    _ => return Err(()),
                 }
             }
             Tags(&updated)
@@ -455,6 +465,7 @@ fn limit(value: &str) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TripContext;
 
     #[test]
     fn specificity_direction_and_speed() {
@@ -532,6 +543,38 @@ mod tests {
             Mode::Bike.bit() | Mode::Walk.bit()
         );
     }
+    #[test]
+    fn unknown_speed_conditions_keep_the_road_open_at_its_usual_limit() {
+        let trunk = |k: &'static str, v: &'static str| {
+            [
+                ("highway", "trunk"),
+                ("oneway", "yes"),
+                ("maxspeed", "70"),
+                (k, v),
+            ]
+        };
+        let wet = TripContext {
+            wet: Some(true),
+            ..TripContext::default()
+        };
+        let wet = wet.snapshot().unwrap();
+        let unknown = Snapshot::default();
+        let car = |tags: &[(&str, &str)], snapshot: &Snapshot| {
+            let access = Tags(tags).resolve(Mode::Car, snapshot, false);
+            (access.speed, access.unresolved)
+        };
+        let limit = trunk("maxspeed:conditional", "50 @ wet");
+        assert_eq!(car(&limit, &unknown), ([70, 0], [false; 2]));
+        assert_eq!(car(&limit, &wet), ([50, 0], [false; 2]));
+        let snow = trunk("maxspeed:conditional", "40 @ snow");
+        assert_eq!(car(&snow, &wet), ([70, 0], [false; 2]));
+        let truck = trunk("maxspeed:hgv:conditional", "30 @ (maxweightrating>7.5)");
+        assert_eq!(car(&truck, &unknown), ([70, 0], [false; 2]));
+        // Access conditions stay conservative: unknown still closes.
+        let access = trunk("access:conditional", "no @ wet");
+        assert_eq!(car(&access, &unknown), ([0, 0], [true; 2]));
+    }
+
     #[test]
     fn unresolved_direction_keeps_the_other_direction_and_modes_open() {
         let tags = Tags(&[
