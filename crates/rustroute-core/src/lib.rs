@@ -382,7 +382,7 @@ impl GraphBuilder {
             sorted_ways,
             defaults: Default::default(),
             groups: policy_groups::group(&self.classes, &mut self.segments),
-            bounds: search::Bounds::build(&self.segments),
+            bounds: search::Bounds::build(&self.segments, &self.classes),
             data: self,
             offsets,
             arcs,

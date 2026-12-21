@@ -1,7 +1,8 @@
 //! Lower bounds for A*, including rounding on short segments and ordered waypoints.
 
 use super::{Coord, Graph, Policy, Position, State, VertexId};
-use crate::access::GRANTED_KPH;
+use crate::Speeds;
+use crate::access::{self, Facts, GRANTED_KPH, Tags};
 
 /// A short segment may cost less than the straight-line estimate after rounding.
 /// Store just the sum of those deficits per mode, shared by every policy.
@@ -15,7 +16,27 @@ pub(crate) struct Bounds {
 const SCALE_PERCENT: u64 = 98;
 
 impl Bounds {
-    pub(crate) fn build(segments: &[crate::Segment]) -> [Self; 3] {
+    pub(crate) fn build(segments: &[crate::Segment], classes: &[(Facts, Speeds)]) -> [Self; 3] {
+        // Speed rows are fixed when the graph is built, but policies read speeds from the tags
+        // with the current rules. Take the faster of both, so a graph built before a speed was
+        // raised still gets an admissible potential.
+        let classes: Vec<[u8; 3]> = classes
+            .iter()
+            .map(|(facts, stored)| {
+                let now = Tags(&access::pairs(facts)).potential().unwrap_or_default();
+                std::array::from_fn(|m| {
+                    stored[0][m].max(stored[1][m]).max(now[0][m]).max(now[1][m])
+                })
+            })
+            .collect();
+        let fastest = |s: &crate::Segment, m: usize| {
+            let class = (s.class as usize)
+                .checked_sub(1)
+                .and_then(|c| classes.get(c));
+            s.speeds[0][m]
+                .max(s.speeds[1][m])
+                .max(class.map_or(0, |c| c[m]))
+        };
         // Include explicit grants on otherwise closed road classes and the fastest
         // permitted push. Conditional rows already include the uncapped class speed.
         let mut bounds = GRANTED_KPH.map(|top_kph| Self {
@@ -24,7 +45,7 @@ impl Bounds {
         });
         for s in segments {
             for (m, b) in bounds.iter_mut().enumerate() {
-                b.top_kph = b.top_kph.max(s.speeds[0][m]).max(s.speeds[1][m]);
+                b.top_kph = b.top_kph.max(fastest(s, m));
             }
         }
         for s in segments {
@@ -32,7 +53,7 @@ impl Bounds {
             let length = u64::from(s.length_mm);
             let upper = (length + u64::from(s.span.last - s.span.first)) * SCALE_PERCENT;
             for (m, b) in bounds.iter_mut().enumerate() {
-                let speed = s.speeds[0][m].max(s.speeds[1][m]).max(GRANTED_KPH[m]);
+                let speed = fastest(s, m).max(GRANTED_KPH[m]);
                 let min_ms = length * 36 / (10 * u64::from(speed));
                 let paid = min_ms * u64::from(b.top_kph) * 1000 / 36;
                 b.deficit_mm += upper.saturating_sub(paid).div_ceil(100);

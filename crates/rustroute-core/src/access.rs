@@ -326,7 +326,8 @@ impl<'a> Tags<'a> {
             return None;
         }
         let mut defaults = match highway {
-            "motorway" => [105, 0, 0],
+            // The usual European motorway limit. A lower `maxspeed` caps it per road.
+            "motorway" => [130, 0, 0],
             "motorway_link" => [50, 0, 0],
             "trunk" => [80, 16, 5],
             "primary" => [65, 16, 5],
@@ -511,7 +512,7 @@ mod tests {
         assert_eq!(tags.speeds(), Some([[30, 16, 5], [0, 16, 5]]));
         assert_eq!(
             Tags(&[("highway", "motorway")]).speeds(),
-            Some([[105, 0, 0], [0; 3]])
+            Some([[130, 0, 0], [0; 3]])
         );
     }
 
