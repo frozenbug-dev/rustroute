@@ -10,6 +10,8 @@
 //   RUSTROUTE_TILES       Martin's URL as the browser reaches it (default: this host on :3001)
 //   RUSTROUTE_BASE        the default base map: rustile, positron or liberty (default rustile)
 //   RUSTROUTE_OUT         where review reports are written and overlays read (default ../data/out)
+//   RUSTROUTE_SEARCH      the open-geocode server the browser asks for addresses (default
+//                         https://search.frozenbug.dev; empty turns address search off)
 import { existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
@@ -26,9 +28,11 @@ const SERVE = list(process.env.RUSTROUTE_SERVE || 'http://127.0.0.1:8091').map((
   return { name: named?.[1] ?? null, url, public: (PUBLIC[i] ?? url).replace(/\/$/, '') }
 })
 
-/** What the page needs to know at runtime: where the browser finds the tiles, and the default base. */
+const SEARCH = (process.env.RUSTROUTE_SEARCH ?? 'https://search.frozenbug.dev').trim().replace(/\/$/, '')
+
+/** What the page needs to know at runtime: where the browser finds the tiles and the geocoder, and the default base. */
 export function config() {
-  return { tiles: process.env.RUSTROUTE_TILES?.replace(/\/$/, '') || null, base: process.env.RUSTROUTE_BASE || null }
+  return { tiles: process.env.RUSTROUTE_TILES?.replace(/\/$/, '') || null, base: process.env.RUSTROUTE_BASE || null, search: SEARCH || null }
 }
 const COORD = /^-?\d+(\.\d+)?,-?\d+(\.\d+)?$/
 const INSTANT = /^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d)?Z$/

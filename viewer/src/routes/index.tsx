@@ -2,9 +2,10 @@ import { keepPreviousData, useMutation, useQuery } from '@tanstack/react-query'
 import { createFileRoute, Link, useNavigate } from '@tanstack/react-router'
 import type { MapRef } from '@vis.gl/react-maplibre'
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
-import { Disclosure, DisclosurePanel, DropZone, Heading, Input, Menu, MenuItem, TextField } from 'react-aria-components'
+import { Disclosure, DisclosurePanel, DropZone, Heading, Menu, MenuItem } from 'react-aria-components'
 import type { DropItem, FileDropItem } from 'react-aria-components'
 
+import { PointField } from '../components/PointField'
 import { ReviewPanel } from '../components/ReviewPanel'
 import { RouteInfo } from '../components/RouteInfo'
 import { Icon, PATHS } from '../components/icons'
@@ -80,6 +81,11 @@ function Viewer() {
   const via = useMemo(() => points(search.via), [search.via])
   const reviewing = search.review === true
   const config = useQuery({ queryKey: ['config'], queryFn: () => getConfig(), staleTime: Infinity })
+  const geocoder = config.data?.search ?? null
+  const near = useCallback((): LngLat | null => {
+    const c = mapRef.current?.getCenter()
+    return c ? [c.lng, c.lat] : null
+  }, [])
   const martin = search.martin ?? config.data?.tiles ?? `${location.protocol}//${location.hostname}:3001`
   const fallback = config.data?.base && BASES[config.data.base] ? config.data.base : 'rustile'
   const base = search.style ? 'custom' : (search.base && BASES[search.base] ? search.base : fallback)
@@ -378,12 +384,12 @@ function Viewer() {
           <>
             <div className="points">
               <div className="point-fields">
-                <PointField label="A" value={search.a} picking={picking === 'a'} onPick={() => setPicking('a')} onCommit={(p) => { setPicking(null); place('a', p) }} />
+                <PointField label="A" value={search.a} search={geocoder} near={near} picking={picking === 'a'} onPick={() => setPicking('a')} onCommit={(p) => { setPicking(null); place('a', p) }} />
                 {via.map((v, i) => (
-                  <PointField key={i} label={String(i + 1)} via value={fmtPoint(v)} picking={picking === i} onPick={() => setPicking(i)}
+                  <PointField key={i} label={String(i + 1)} via value={fmtPoint(v)} search={geocoder} near={near} picking={picking === i} onPick={() => setPicking(i)}
                     onCommit={(p) => { setPicking(null); place(i, p) }} onRemove={() => { setPicking(null); place(i, null) }} />
                 ))}
-                <PointField label="B" value={search.b} picking={picking === 'b'} onPick={() => setPicking('b')} onCommit={(p) => { setPicking(null); place('b', p) }} />
+                <PointField label="B" value={search.b} search={geocoder} near={near} picking={picking === 'b'} onPick={() => setPicking('b')} onCommit={(p) => { setPicking(null); place('b', p) }} />
               </div>
               <Button className="btn icon" aria-label="Swap A and B" onPress={() => setSearch({ a: search.b, b: search.a, via: fmtPoints([...via].reverse()), step: undefined })}>
                 <Icon d={PATHS.swap} />
@@ -413,7 +419,7 @@ function Viewer() {
             <>
               {!route && !routeQuery.isFetching && (
                 <p className="hint">
-                  Click the map to place <b>A</b>, then <b>B</b>. To move a point, click its field and then the map, or drag its pin.
+                  Search for an address, or click the map to place <b>A</b>, then <b>B</b>. To move a point, click its field and then the map, or drag its pin.
                   Right-click the map to route from or to a place, or to add a via point. Drop a route JSON on the map to show it.
                 </p>
               )}
@@ -469,35 +475,3 @@ function Viewer() {
  * A route point as "lon,lat": shows the pin's coordinates, and moves the pin when a new pair is
  * typed. Clicking it also arms the map, so the next map click sets this point.
  */
-function PointField({ label, value, via = false, picking, onPick, onCommit, onRemove }: {
-  label: string
-  value?: string
-  via?: boolean
-  picking: boolean
-  onPick: () => void
-  onCommit: (p: LngLat | null) => void
-  onRemove?: () => void
-}) {
-  const [text, setText] = useState(value ?? '')
-  useEffect(() => setText(value ?? ''), [value])
-  const name = via ? `via point ${label}` : label
-  const commit = () => {
-    const t = text.trim()
-    if (t === (value ?? '')) return
-    if (!t) return onCommit(null)
-    const p = point(t.replace(/\s+/g, ''))
-    if (p) onCommit(p)
-    else setText(value ?? '')
-  }
-  return (
-    <TextField className={`point${picking ? ' picking' : ''}`} value={text} onChange={setText} aria-label={`Point ${name}, longitude,latitude`}>
-      <span className={`pin-mark${via ? ' via' : ''}`} aria-hidden="true">{label}</span>
-      <Input className="point-input" placeholder={picking ? `Click the map to set ${name}` : 'Click here, then the map, or type lon,lat'}
-        onFocus={onPick} onBlur={commit} onKeyDown={(e) => {
-          if (e.key === 'Enter') commit()
-          if (e.key === 'Escape') e.currentTarget.blur()
-        }} />
-      {onRemove && <Button className="point-remove" aria-label={`Remove ${name}`} onPress={onRemove}><Icon d={PATHS.close} size={12} width={2.4} /></Button>}
-    </TextField>
-  )
-}
