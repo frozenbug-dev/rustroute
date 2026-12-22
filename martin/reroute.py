@@ -12,8 +12,8 @@ KIND = ["get", "kind"]
 # the route and transit stops, with a separate cyan scale for depth in metres.
 PALETTE = {
     "route": ("#265AFF", "#467BFF"),
-    "ground": ("#FFFCF1", "#182339"),
-    "residential": ("#F4F7FA", "#182339"),
+    "ground": ("#E4FAE2", "#182339"),
+    "residential": ("#F4F9FC", "#182339"),
     "building": ("#CED8E2", "#24324B"),
     "roof_edge": ("#BBCAD9", "#2D3F5C"),
     "road": ("#A6B7CC", "#354561"),
@@ -25,7 +25,7 @@ PALETTE = {
     "park": ("#A0E6BB", "#13483F"),
     "path": ("#CBF4D6", "#25665A"),
     "grass": ("#BCECCC", "#1C433E"),
-    "field": ("#FAF7E5", "#1D333A"),
+    "field": ("#E3FAD7", "#1D333A"),
     "wetland": ("#A6DDD2", "#17434B"),
     "sand": ("#F4E9CD", "#453F3C"),
     "rock": ("#F5F1E2", "#333848"),
