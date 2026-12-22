@@ -247,6 +247,42 @@ fn via_points_split_a_route_into_legs() {
 }
 
 #[test]
+fn speed_limits_cover_a_car_route_across_via_points() {
+    let dir = tempfile::tempdir().unwrap();
+    let graph = dir.path().join("graph.rr");
+    import(dir.path(), 4096).save(&graph).unwrap();
+    let route = |mode: &str| -> Value {
+        // The road's only limit is `maxspeed:conditional=10 @ (wet)`.
+        let request = dir.path().join("request.json");
+        let body = serde_json::json!({"schema": 1, "mode": mode, "context": {"wet": true},
+            "locations": [[0.111, 0.0], [0.1115, 0.0], [0.112, 0.0]]});
+        fs::write(&request, body.to_string()).unwrap();
+        let out = cli()
+            .arg("route")
+            .arg(&graph)
+            .arg("--request")
+            .arg(&request)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let car = route("car");
+    let last = car["geometry"]["coordinates"].as_array().unwrap().len() - 1;
+    assert_eq!(last, 2);
+    // One stretch, although the via point splits the road into two legs.
+    assert_eq!(
+        car["speed_limits"],
+        serde_json::json!([{"geometry_range": [0, last], "kph": 10}])
+    );
+    assert!(route("bike").get("speed_limits").is_none());
+}
+
+#[test]
 fn checked_reader_rejects_bad_graphs() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("graph.rr");

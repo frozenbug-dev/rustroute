@@ -31,6 +31,8 @@ pub(crate) struct Access {
     pub speed: [u8; 2],
     pub destination: [bool; 2],
     pub unresolved: [bool; 2],
+    /// The posted limit for a car in km/h, 0 when unknown. Always 0 for other modes.
+    pub limit: [u8; 2],
 }
 
 pub(crate) fn pairs(facts: &Facts) -> Vec<(&str, &str)> {
@@ -249,6 +251,7 @@ impl<'a> Tags<'a> {
             result.speed[1] = other.speed[1];
             result.destination[1] = other.destination[1];
             result.unresolved[1] = other.unresolved[1];
+            result.limit[1] = other.limit[1];
         }
         result
     }
@@ -448,6 +451,7 @@ impl<'a> Tags<'a> {
                     .and_then(limit);
                 if let Some(cap) = cap {
                     speed = speed.min(cruise(cap));
+                    access.limit[i] = cap;
                 }
                 speed = speed.min(ROUGH_KPH[self.roughness()]);
             }
@@ -762,6 +766,46 @@ mod tests {
         // Access conditions stay conservative: unknown still closes.
         let access = trunk("access:conditional", "no @ wet");
         assert_eq!(car(&access, &unknown), ([0, 0], [true; 2]));
+    }
+
+    #[test]
+    fn posted_limits_follow_direction_zone_and_condition() {
+        let limit = |tags: &[(&str, &str)], mode, snapshot: &Snapshot| {
+            Tags(tags).resolve(mode, snapshot, false).limit
+        };
+        let unknown = Snapshot::default();
+        let car = |tags: &[(&str, &str)]| limit(tags, Mode::Car, &unknown);
+        let road = ("highway", "primary");
+        assert_eq!(car(&[road, ("maxspeed", "50")]), [50; 2]);
+        assert_eq!(car(&[road, ("maxspeed", "RO:urban")]), [50; 2]);
+        assert_eq!(car(&[road, ("maxspeed:type", "RO:rural")]), [90; 2]);
+        let split = [road, ("maxspeed", "50"), ("maxspeed:backward", "30")];
+        assert_eq!(car(&split), [50, 30]);
+        // Unknown stays unknown instead of falling back to the class speed.
+        assert_eq!(car(&[road]), [0; 2]);
+        assert_eq!(car(&[road, ("maxspeed", "signals")]), [0; 2]);
+        assert_eq!(car(&[road, ("maxspeed", "DE:motorway")]), [0; 2]);
+        // A rough surface slows the car but does not change the sign.
+        let rough = [road, ("maxspeed", "90"), ("surface", "dirt")];
+        assert_eq!(car(&rough), [90; 2]);
+        assert_eq!(
+            limit(&[road, ("maxspeed", "50")], Mode::Bike, &unknown),
+            [0; 2]
+        );
+        let wet = TripContext {
+            wet: Some(true),
+            ..TripContext::default()
+        };
+        let backward = [
+            road,
+            ("maxspeed", "90"),
+            ("maxspeed:backward:conditional", "60 @ wet"),
+        ];
+        assert_eq!(car(&backward), [90; 2]);
+        assert_eq!(
+            limit(&backward, Mode::Car, &wet.snapshot().unwrap()),
+            [90, 60]
+        );
     }
 
     #[test]

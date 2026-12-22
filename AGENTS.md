@@ -162,6 +162,7 @@ Most changes happen here. The modules, grouped by what they are for:
   - `matrix.rs`: the many-target Dijkstra behind matrices and exports, and the search `State`.
 - **Guidance and lane geometry**: describing a route that has already been found.
   - `guidance.rs`: turn-by-turn steps and lane hints.
+  - `speed_limits.rs`: the posted limits along a car route. They come from the policy's resolved tags (`Access::limit`), never from the expected driving speed.
   - `section.rs`: street cross-sections from tags, kept in sync with rustile's parser.
   - `lanes.rs`: picks a lane for every traversal and draws the route inside it.
 - **Time-dependent data**: costs that change over time.

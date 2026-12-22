@@ -814,6 +814,15 @@ impl Policy<'_> {
         }
     }
 
+    /// The posted limit in km/h, for a car only. `None` where the tags give none, and on
+    /// legacy graphs, which keep no tags.
+    pub(super) fn posted_limit(&self, arc: ArcId) -> Option<u8> {
+        let group = self.graph.segment(arc).group as usize;
+        let class = &self.classes[group.checked_sub(1)?];
+        let limit = class.access.limit[usize::from(arc.reverse())];
+        (limit != 0).then_some(limit)
+    }
+
     /// Whether this mode may take `arc` after `incoming`, ignoring turn restrictions.
     pub(crate) fn usable(&self, incoming: Option<ArcId>, arc: ArcId) -> bool {
         self.movement(incoming.map_or(Approach::Start, Approach::Junction), arc)

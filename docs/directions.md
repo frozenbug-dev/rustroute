@@ -33,6 +33,19 @@ target/release/rustroute route data/out/romania.rr --from 26.0707,44.4700 --to 2
 - Unnamed roads are described by kind: "the service road", "the footway", "the ramp".
 - A cleanup pass removes noise from dual carriageways and squares. A step shorter than 35 m that is followed by a turn back onto the same road, or onto the road before it, becomes one maneuver with the combined angle. A U-turn through a median opening reads "Make a U-turn onto …". A short name change just before a roundabout is folded away.
 
+## Speed limits
+
+Every car route carries `speed_limits`, with or without `steps`, and so does a car leg of a [trip](trips.md). Bike and walking routes have no such field.
+
+```json
+"speed_limits": [{"geometry_range": [0, 41], "kph": 50}, {"geometry_range": [41, 58], "kph": 30}]
+```
+
+- `kph` is the posted limit for a car in the direction of travel, from `maxspeed:forward|backward`, `maxspeed` or `maxspeed:type`. Zone codes such as `RO:urban` become numbers and mph become km/h. It is not the speed the route expects to drive, which is lower ([policies](policies.md)).
+- `geometry_range` gives inclusive indices into the route `geometry` (the whole route, also with via points), not into the line drawn in the lanes. Neighbouring stretches with the same limit are one entry.
+- A stretch without a known limit is left out, so show no sign there. That covers roads without a tag, `maxspeed=signals` and roads without a general limit such as `DE:motorway`.
+- Conditional limits apply when the request's `context` (`instant` with `timezone`, `wet`) or `depart_at` settles the condition. Otherwise the general limit is returned.
+
 ## Intersections
 
 Each step lists the junctions it passes. `bearings` are the outward bearings of every road at the junction. `entry` says whether this mode may legally leave along each one from the incoming arc. `in` and `out` index into `bearings`. Legality comes from replaying the route's search states through `Policy::transition`, so turn restrictions, access and oneway rules match the router exactly.

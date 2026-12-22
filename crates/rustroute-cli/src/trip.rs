@@ -8,7 +8,7 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use rustroute_core::{
-    Cancel, Cost, Graph, Mode, Policy, Profile, Route, TripContext,
+    Cancel, Cost, Graph, Mode, Policy, Profile, Route, SpeedLimit, TripContext,
     guidance::Step,
     lanes::LanePath,
     live::{Live, Report},
@@ -95,6 +95,9 @@ struct Leg<'a> {
     #[schema(value_type = Object)]
     geometry: Value,
     trace: &'a [rustroute_core::Traversal],
+    /// Posted limits along `geometry`, on a car leg only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speed_limits: Option<Vec<SpeedLimit>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     steps: Option<Vec<Step>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -290,6 +293,7 @@ fn leg<'a>(route: &'a Route, mode: Mode, policy: &Policy<'_>, request: &Request)
         distance_mm: route.distance_mm,
         geometry: json!({"type": "LineString", "coordinates": route.geometry}),
         trace: &route.trace,
+        speed_limits: policy.speed_limits(route),
         steps: request.steps.then(|| policy.directions(route)),
         lanes: request.lanes.then(|| policy.lane_path(route)),
     }

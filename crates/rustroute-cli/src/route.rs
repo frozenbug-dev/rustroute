@@ -10,8 +10,8 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use rustroute_core::{
-    Cancel, Coord, Coverage, Diagnostics, Graph, Mode, Profile, Route, RouteError, Snap, Traversal,
-    TripContext,
+    Cancel, Coord, Coverage, Diagnostics, Graph, Mode, Profile, Route, RouteError, Snap,
+    SpeedLimit, Traversal, TripContext,
     guidance::Step,
     lanes::{LaneChoice, LanePath},
     live::{Live, Report},
@@ -169,6 +169,10 @@ pub(super) struct Response<'a> {
     /// Where each location was snapped, in request order.
     snaps: Option<Vec<Snap>>,
     trace: &'a [Traversal],
+    /// Posted limits along `geometry`, for a car only. Stretches without a known limit are
+    /// left out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speed_limits: Option<Vec<SpeedLimit>>,
     /// One per pair of consecutive locations, each from its departure to its arrival.
     #[serde(skip_serializing_if = "Option::is_none")]
     legs: Option<Vec<Leg>>,
@@ -393,6 +397,7 @@ pub(super) fn answer(
         .map(|route| Routed {
             lanes: request.lanes.then(|| policy.lane_path(&route)),
             steps: request.steps.then(|| policy.directions(&route)),
+            speed_limits: policy.speed_limits(&route),
             route,
         })
         .collect();
@@ -433,6 +438,7 @@ pub(super) fn answer(
         },
         snaps: joined.snaps,
         trace: &joined.trace,
+        speed_limits: joined.speed_limits,
         legs: joined.legs,
         live: report,
         settled: joined.settled,
@@ -440,11 +446,12 @@ pub(super) fn answer(
     Ok(serde_json::to_value(&response)?)
 }
 
-/// One leg as routed, with its lanes and steps when asked for.
+/// One leg as routed, with its lanes and steps when asked for and a car's speed limits.
 struct Routed {
     route: Route,
     lanes: Option<LanePath>,
     steps: Option<Vec<Step>>,
+    speed_limits: Option<Vec<SpeedLimit>>,
 }
 
 /// The legs of a route put end to end.
@@ -455,13 +462,14 @@ struct Joined {
     settled: usize,
     geometry: Vec<[f64; 2]>,
     trace: Vec<Traversal>,
+    speed_limits: Option<Vec<SpeedLimit>>,
     snaps: Option<Vec<Snap>>,
     lanes: Option<LanePath>,
     legs: Option<Vec<Leg>>,
 }
 
 /// Joins legs into one route. A leg starts where the previous one ended, so that shared point is
-/// kept once, and each leg's step geometry indices move to count in the joined geometry.
+/// kept once, and each leg's geometry indices move to count in the joined geometry.
 fn join(legs: Vec<Routed>) -> Joined {
     let stationary = legs.iter().all(|l| l.route.trace.is_empty());
     let mut out = Joined {
@@ -471,6 +479,7 @@ fn join(legs: Vec<Routed>) -> Joined {
         settled: 0,
         geometry: Vec::new(),
         trace: Vec::new(),
+        speed_limits: None,
         snaps: Some(Vec::with_capacity(legs.len() + 1)),
         lanes: None,
         legs: None,
@@ -484,6 +493,13 @@ fn join(legs: Vec<Routed>) -> Joined {
         out.geometry
             .extend_from_slice(&route.geometry[skip.min(route.geometry.len())..]);
         out.trace.extend(route.trace);
+        if let Some(limits) = leg.speed_limits {
+            let all = out.speed_limits.get_or_insert_with(Vec::new);
+            for mut limit in limits {
+                limit.geometry_range = limit.geometry_range.map(|g| g + offset);
+                limit.append_to(all);
+            }
+        }
         out.distance_mm += route.distance_mm;
         out.duration_ms += route.duration_ms;
         out.weight += route.weight;

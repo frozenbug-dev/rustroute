@@ -278,6 +278,7 @@ The router projects each point onto the nearest eligible road within `radius_m` 
 | `distance_mm`, `duration_ms`, `weight` | On-network length, travel time and the objective the router minimises (by default the travel time). Snap distances are excluded. |
 | `snaps` | Projected coordinates, distance from the input in metres, segment ID and station in millimetres |
 | `trace` | The directed pieces of road in order: OSM way, reference indices, stations, and each one's duration, weight and optional explanation |
+| `speed_limits` | For a car, the posted limit in km/h along `geometry`; stretches with an unknown limit are left out |
 | `legs`, `lanes` | Turn-by-turn steps (`steps`) and lane choices (`lanes`), when asked for |
 | `source_sha256`, `diagnostics` | Fingerprint of the input PBF and import diagnostics. Internal IDs are scoped to one graph. |
 | `context`, `time_model`, `profile_sha256`, `graph_format` | Effective trip context, time model, profile digest and graph format version |

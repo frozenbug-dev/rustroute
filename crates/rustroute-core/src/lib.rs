@@ -13,6 +13,7 @@ mod profile;
 mod search;
 pub mod section;
 mod spatial;
+mod speed_limits;
 mod storage;
 #[cfg(test)]
 mod tests;
@@ -29,6 +30,7 @@ use rayon::prelude::*;
 pub use search::{Cost, Route, Traversal};
 use serde::{Deserialize, Serialize};
 pub use spatial::Snap;
+pub use speed_limits::SpeedLimit;
 pub use turns::{Restriction, TurnCondition};
 
 /// Fixed-point WGS84 degrees at OSM resolution.
