@@ -4,8 +4,8 @@ import argparse
 import json
 from pathlib import Path
 
-HERE = Path(__file__).parent
-STREETS = json.loads((HERE / "streets.json").read_text())
+STYLES = Path(__file__).parent / "styles"
+STREETS = json.loads((STYLES / "streets.json").read_text())
 KIND = ["get", "kind"]
 
 # Light and dark share a layer stack. Reserve the saturated navigation blue for
@@ -343,7 +343,7 @@ if __name__ == "__main__":
     parser.add_argument("--check", action="store_true", help="fail if the committed styles are stale")
     args = parser.parse_args()
     for theme in ("light", "dark"):
-        path = HERE / f"reroute-{theme}.json"
+        path = STYLES / f"reroute-{theme}.json"
         data = style(theme)
         if args.check:
             spec = json.loads(data)
@@ -355,6 +355,6 @@ if __name__ == "__main__":
             if any(not url.startswith("/") or url.startswith("//") for url in assets):
                 raise SystemExit(f"{path.name} must load all map resources from Martin")
             if path.read_text() != data:
-                raise SystemExit(f"Run python3 tiles/reroute.py to update {path.name}")
+                raise SystemExit(f"Run python3 martin/reroute.py to update {path.name}")
         else:
             path.write_text(data)

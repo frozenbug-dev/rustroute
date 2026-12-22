@@ -51,7 +51,7 @@ Each step lists the junctions it passes. `bearings` are the outward bearings of 
 
 The [viewer](../viewer/) requests steps for every route. The panel lists the steps with arrows, and clicking one zooms to its maneuver and shows the lanes (valid lanes filled, recommended ones highlighted). The search parameter `step=N` opens a step and `view=z/lat/lon` pins the camera.
 
-The `rustile` base draws rustile's z15 street detail, including lane markings, sidewalks and crossings, on top of positron. It needs `data/out/streets.mbtiles`, built by rustile's Docker image with `--streets`, and a running server:
+The `rustile` base draws rustile's z15 street detail, including lane markings, sidewalks and crossings, on top of positron. It needs `martin/data/streets.mbtiles`, built by rustile's Docker image with `--streets`, and a running server:
 
 ```sh
 mise run serve:romania  # the server the viewer asks for routes

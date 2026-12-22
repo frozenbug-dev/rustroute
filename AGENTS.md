@@ -50,7 +50,7 @@ To **see** routes, run the server, the viewer and the tile server:
 
 ```sh
 mise run serve:romania            # rustroute serve on :8091; the viewer asks it for everything
-mise run tiles:build              # build data/out/streets.mbtiles with the rustile Docker image (about 25 s for Romania)
+mise run tiles:build              # build martin/data/streets.mbtiles with the rustile Docker image (about 25 s for Romania)
 mise run tiles                    # serve them with Martin on :3001
 mise run viewer                   # the route viewer on http://127.0.0.1:8090
 ```
@@ -143,6 +143,7 @@ rustroute/
 ├── bench/                  benchmark and cross-check scripts
 ├── examples/               sample requests, live feeds, typical speeds, optimizer demos
 ├── compose.yaml            Martin tile server for the viewer's map
+├── martin/                 configuration, styles, sprites and local tile archives and fonts
 └── data/                   git-ignored: in/ for downloads, out/ for graphs, results, reports
 ```
 
@@ -211,8 +212,8 @@ Most changes happen here. The modules, grouped by what they are for:
   - `shoot.mjs` takes Playwright screenshots (into `docs/screenshots/` by default).
   - `mise run viewer` serves it on `:8090` (start a server first); `mise run viewer:check` typechecks and builds it (not part of `mise run check`).
   - `Dockerfile` builds `quay.io/frozenbug/rustroute-viewer`. The production build uses Nitro (`nitro/vite` in `vite.config.ts`, as TanStack Start's hosting guide prescribes for Node), which writes a self-contained server to `.output/`; `npm start` runs it, and the image carries no `node_modules`. `.github/workflows/docker-viewer.yml` builds, tests and pushes it.
-- **`compose.yaml`**: the `rustile` service (the published rustile image, `RUSTILE_IMAGE` to override) builds `data/out/streets.mbtiles`, and `martin` serves it on `:3001` as the viewer's base map.
-- **`tiles/`**: the Martin config and rustile's street style (`streets.json`) and sprites (`arrows/`, `patterns/`), copied from rustile's `viewer/`. Copy them again when rustile's style changes.
+- **`compose.yaml`**: the `rustile` service (the published rustile image, `RUSTILE_IMAGE` to override) builds `martin/data/streets.mbtiles`, and `martin` serves it on `:3001` as the viewer's base map.
+- **`martin/`** holds `martin.yaml`, MapLibre styles in `styles/`, SVGs in `sprites/` and local archives and fonts in the git-ignored `data/` subdirectory. Run `python3 martin/reroute.py` to regenerate the two Reroute styles.
 - **`docs/`**: `policies.md` (profiles and rules), `directions.md` (steps), `lanes.md` (lane choice), `live.md`, `prediction.md`, `trips.md`, `serve.md`, `optimizer.md`, `scale.md` (measured memory and time, and the limits for bigger extracts).
 - **`schemas/`**: the schema 1 contracts for route, matrix and trip requests, errors, live feeds and typical speeds.
 - **`bench/`**: `measure.py` times builds and routes and asserts basic sanity, `astar_check.py` checks that A\* and Dijkstra agree, `export_check.py` checks exports against matrices.
@@ -360,5 +361,5 @@ Read the section for the part you are changing.
 ## Working with rustile
 
 - The viewer's map is rustile's street tiles (`rustile build --streets`). If the **map** draws lanes wrongly (for example bus lanes that should continue through junctions), fix it in rustile's `rustile-streets`. If the **route** picks the wrong lane, fix it here.
-- The map needs no rustile checkout: `mise run tiles:build` runs the published image (`quay.io/frozenbug/rustile`, built from rustile's `master`) and restarts Martin. A street change in rustile reaches the map once it is merged to `master` and its Docker workflow has published the image; then rebuild (`tiles:build` pulls the latest image first). The style in `tiles/` is a copy, so bring over `viewer/streets.json` and the sprites when they change.
+- The map needs no rustile checkout: `mise run tiles:build` runs the published image (`quay.io/frozenbug/rustile`, built from rustile's `master`) and restarts Martin. A street change in rustile reaches the map once it is merged to `master` and its Docker workflow has published the image; then rebuild (`tiles:build` pulls the latest image first). When rustile’s style changes, update `martin/styles/streets.json` and `martin/sprites/` from its `viewer/`, keeping the local Martin glyph URL and font names.
 - rustile's default branch is `master`, but street work may be on another branch. Check which branch is checked out before committing there, and follow rustile's own AGENTS.md.

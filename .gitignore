@@ -1,5 +1,6 @@
 /target
 /data/
+/martin/data/
 /.agents/
 __pycache__/
 # Local environment (compose reads .env; it may hold RUSTROUTE_API_KEY) and editor/OS leftovers.

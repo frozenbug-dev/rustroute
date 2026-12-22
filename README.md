@@ -265,7 +265,7 @@ mise run tiles           # prepare land cover and fonts (about 4.5 GB once), ser
 mise run viewer          # http://127.0.0.1:8090/
 ```
 
-The same variables apply here, with `RUSTROUTE_OUT` defaulting to `data/out`. Try [Reroute light](http://127.0.0.1:8090/?base=reroute-light) or [Reroute dark](http://127.0.0.1:8090/?base=reroute-dark). See [base maps](docs/maps.md) for MapLibre style URLs, coverage and how to change the palettes.
+The same variables apply here, with `RUSTROUTE_OUT` defaulting to `data/out`. Try [Reroute light](http://127.0.0.1:8090/?base=reroute-light) or [Reroute dark](http://127.0.0.1:8090/?base=reroute-dark). Martin reads its configuration, styles, sprites, tile archives and fonts from [`martin/`](martin/). See [base maps](docs/maps.md) for how to reuse existing data, MapLibre style URLs, coverage and palette changes.
 
 ## Reference
 

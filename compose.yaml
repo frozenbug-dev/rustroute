@@ -6,7 +6,8 @@ services:
     image: ${RUSTILE_IMAGE:-quay.io/frozenbug/rustile:latest}
     profiles: ["build"]
     volumes:
-      - ./data:/data
+      - ./data/in:/data/in:ro
+      - ./martin/data:/output
 
   martin:
     image: ghcr.io/maplibre/martin:2.1.0-full
@@ -14,6 +15,5 @@ services:
     ports:
       - "127.0.0.1:3001:3000"
     volumes:
-      - ./tiles:/styles:ro
-      - ./data/out:/data:ro
-    command: ["--config", "/styles/martin.yaml"]
+      - ./martin:/martin:ro
+    command: ["--config", "/martin/martin.yaml"]

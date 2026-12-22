@@ -37,7 +37,7 @@ run = ["cargo clippy --workspace --all-targets --fix --allow-dirty --allow-stage
 [tasks.check]
 description = "Lint and test"
 depends = ["lint"]
-run = ["python3 tiles/reroute.py --check", "cargo test --workspace"]
+run = ["python3 martin/reroute.py --check", "cargo test --workspace"]
 
 [tasks."smoke:monaco"]
 description = "Compare spilled and in-memory builds, route in all modes, cross-check exports with matrices and A* with Dijkstra"
@@ -64,7 +64,7 @@ description = "Validate the MapLibre styles, typecheck and build the viewer"
 dir = "viewer"
 run = [
   "npm ci --no-fund --no-audit",
-  "node_modules/.bin/gl-style-validate ../tiles/reroute-*.json",
+  "node_modules/.bin/gl-style-validate ../martin/styles/reroute-*.json",
   "npm run typecheck",
   "npm run build",
 ]
@@ -94,11 +94,11 @@ run = "docker compose up -d martin"
 
 [tasks."tiles:assets"]
 description = "Prepare local land cover and fonts for Martin (about 4.5 GB downloaded once)"
-run = "sh tiles/assets.sh"
+run = "sh martin/assets.sh"
 
 [tasks."tiles:data"]
 description = "Download Natural Earth and both resolutions of OSM ocean polygons for tiles:build (about 1 GB)"
-run = "sh tiles/data.sh"
+run = "sh martin/data.sh"
 
 [tasks."tiles:build"]
 description = "Build Shortbread and lanes with optional tiles:data inputs (TILES_REGION, default romania), then restart Martin"
@@ -115,10 +115,11 @@ fi
 if test -d data/in/simplified-water-polygons-split-3857; then
   set -- "$@" --simplified-water-polygons /data/in/simplified-water-polygons-split-3857
 fi
+mkdir -p martin/data
 docker compose pull -q rustile
 docker compose run --rm --user "$(id -u):$(id -g)" rustile \
-  build --osm /data/in/$region.osm.pbf --streets "$@" -o /data/out/streets-next.mbtiles
-mv data/out/streets-next.mbtiles data/out/streets.mbtiles
+  build --osm /data/in/$region.osm.pbf --streets "$@" -o /output/streets-next.mbtiles
+mv martin/data/streets-next.mbtiles martin/data/streets.mbtiles
 docker compose restart martin 2>/dev/null || true
 """
 

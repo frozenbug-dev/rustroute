@@ -1,0 +1,22 @@
+# Compose mounts the entire martin/ directory read-only at /martin.
+web_ui: enable-for-all
+mbtiles:
+  paths:
+    - /martin/data/streets.mbtiles
+pmtiles:
+  paths:
+    - /martin/data/world-cover.pmtiles
+    - /martin/data/regional.pmtiles
+fonts:
+  paths:
+    - /martin/data/fonts
+styles:
+  paths:
+    - /martin/styles/streets.json
+    - /martin/styles/reroute-light.json
+    - /martin/styles/reroute-dark.json
+  rendering: true
+sprites:
+  paths:
+    - /martin/sprites/arrows
+    - /martin/sprites/patterns
