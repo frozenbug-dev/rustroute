@@ -80,11 +80,10 @@ def run(args, work):
                 f"bad {mode} timing")
         require(sum(abs(t["end_mm"] - t["start_mm"]) for t in trace) == trip["distance_mm"],
                 f"bad {mode} distance")
-        # A bike's default weight adds its preference for cycle infrastructure, a
-        # pedestrian's its preference for sidewalks.
+        # Default weights add a car's preference for main roads, a bike's for cycleways and a
+        # pedestrian's for sidewalks.
         require(sum(t["weight"] for t in trace) == trip["weight"]
-                and (trip["weight"] >= trip["duration_ms"] if mode != "car"
-                     else trip["weight"] == trip["duration_ms"]),
+                and trip["weight"] >= trip["duration_ms"],
                 f"bad default {mode} weight")
         coords = trip["geometry"]["coordinates"]
         require([coords[0], coords[-1]] == [s["location"] for s in trip["snaps"]],

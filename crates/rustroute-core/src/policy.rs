@@ -189,15 +189,32 @@ fn bias(mode: Mode, facts: &Facts) -> u64 {
 /// Weight factors for a car by [`Tags::roughness`], on top of the slower speed.
 const ROUGH_CAR_FACTOR: [f64; 4] = [1., 1.5, 2., 3.];
 
-/// A car keeps off tracks and unpaved roads wherever a paved road serves: each second on a
-/// track weighs 5 (2 on a paved or `grade1` track), and each second on a rough road up to 3.
+/// Weight factor for a car on a tertiary road. In town every road has the same limit, so by
+/// time alone a side street without lights beats the main road beside it. Drivers stay on the
+/// main road unless leaving it saves real time.
+const TERTIARY_CAR_FACTOR: f64 = 1.2;
+/// Weight factor for a car on residential streets and other roads that only serve what is on
+/// them. Above [`TERTIARY_CAR_FACTOR`], so that a trip leaves them by the nearest bigger road.
+const LOCAL_CAR_FACTOR: f64 = 1.3;
+
+/// A car keeps to main roads, so each second on a smaller road weighs a little more. It
+/// also keeps off tracks and unpaved roads wherever a paved road serves: each second on a
+/// track weighs 5 (2 on a paved or `grade1` track), and each second on a rough road up to 3,
+/// on top of the factor for its class.
 /// They stay usable, so a trip can still start or end on one, or use one when nothing else
 /// connects.
 fn car_bias(facts: &Facts) -> f64 {
     let tags = Tags(&access::pairs(facts));
     let rough = ROUGH_CAR_FACTOR[tags.roughness()];
+    let class = match tags.get("highway") {
+        Some("tertiary" | "tertiary_link") => TERTIARY_CAR_FACTOR,
+        Some("residential" | "unclassified" | "road" | "living_street" | "service" | "track") => {
+            LOCAL_CAR_FACTOR
+        }
+        _ => 1.,
+    };
     if tags.get("highway") != Some("track") {
-        return rough;
+        return rough * class;
     }
     let paved = tags.get("tracktype") == Some("grade1")
         || tags.get("surface").is_some_and(|s| {
@@ -207,7 +224,7 @@ fn car_bias(facts: &Facts) -> f64 {
                     "asphalt" | "paved" | "paving_stones" | "sett" | "cobblestone"
                 )
         });
-    rough.max(if paved { 2. } else { 5. })
+    rough.max(if paved { 2. } else { 5. }) * class
 }
 
 /// A pedestrian keeps to sidewalks and footways: a road whose sidewalk is mapped as its

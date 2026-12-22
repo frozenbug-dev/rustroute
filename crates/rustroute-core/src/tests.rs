@@ -786,6 +786,46 @@ fn cars_keep_off_tracks_where_a_paved_road_serves() {
     assert_eq!(ways(&g, Mode::Car, s, e), [1]);
 }
 
+/// A main road with a light against a side road beside it at the same speed. The light alone
+/// must not send a car round, but a side road that saves enough time still wins.
+#[test]
+fn cars_keep_to_the_main_road() {
+    let light = access::LIGHT[0] | access::LIGHT[1];
+    let ways = |main_y: i32, side: &str| -> Vec<i64> {
+        let mut b = GraphBuilder::default();
+        let at = |x, y| Coord {
+            lat_e7: y,
+            lon_e7: x,
+        };
+        let s = b.vertex(1, at(0, 0), ALL).unwrap();
+        let main = b.vertex(2, at(50_000, main_y), ALL | light).unwrap();
+        let quiet = b.vertex(3, at(50_000, -5000), ALL).unwrap();
+        let e = b.vertex(4, at(100_000, 0), ALL).unwrap();
+        for (way, from, to, highway) in [
+            (1, s, main, "primary"),
+            (2, main, e, "primary"),
+            (3, s, quiet, side),
+            (4, quiet, e, side),
+        ] {
+            let facts =
+                [("highway", highway), ("maxspeed", "50")].map(|(k, v)| (k.into(), v.into()));
+            let class = b.add_class(facts.into()).unwrap();
+            let span = Span {
+                way,
+                first: 0,
+                last: 1,
+            };
+            b.classified_segment(from, to, span, &[], class).unwrap();
+        }
+        let g = b.build().unwrap();
+        let car = g.route_vertices(s, e, Mode::Car).unwrap();
+        car.trace.iter().map(|t| t.span.way).collect()
+    };
+    assert_eq!(ways(5000, "tertiary"), [1, 2]);
+    assert_eq!(ways(5000, "secondary"), [3, 4], "the light still counts");
+    assert_eq!(ways(60_000, "tertiary"), [3, 4], "a long way round");
+}
+
 /// Two 111 m roads end to end, with `controls` on the vertex between them and the second
 /// road leaving towards (`x`, `y`). Returns the car's time lost there, in ms.
 fn lost(controls: u8, x: i32, y: i32, back: bool) -> u64 {
