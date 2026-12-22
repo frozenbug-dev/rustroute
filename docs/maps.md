@@ -1,6 +1,6 @@
 # Reroute base maps
 
-Choose `reroute-light` or `reroute-dark` in the viewer's base map picker. Both use the same local tiles. The car route uses the navigation blue from the matching icon. Bike and walk keep their mode colours. The viewer starts with `reroute-light`. Both Reroute maps work without internet access after setup. The optional `rustile`, `positron` and `liberty` bases use hosted tiles. Address lookup is off unless you set `RUSTROUTE_SEARCH` to a geocoder URL.
+Choose `reroute-light` or `reroute-dark` in the viewer's base map picker. Both use the same local tiles. The car route uses the navigation blue from the matching icon. Bike and walk keep their mode colours. The viewer starts with `reroute-light`. Both Reroute maps work without internet access after setup. The optional `rustile`, `positron` and `liberty` bases use hosted tiles. Address search and reverse geocoding use `https://search.frozenbug.dev` by default, independently of Martin. Set `RUSTROUTE_SEARCH` to another geocoder URL or leave it explicitly empty to disable lookup.
 
 ## Build and serve
 

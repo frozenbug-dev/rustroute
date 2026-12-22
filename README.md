@@ -216,7 +216,7 @@ Feeds are merged into numbered revisions, published atomically and can be rolled
 
 ## See routes on a map
 
-The [route viewer](viewer/) is a web app for looking at routes. Click to place A and B or type coordinates, drag the pins to reroute and switch between car, bike and walk. Address search is optional. The panel shows distance, time, the steps and the OSM ways on the route; from zoom 16 the route is drawn in its lane over rustile's street detail. **Review route** lets you flag wrong parts of a route and export a report, and `/docs` shows the API reference, where you can try every endpoint.
+The [route viewer](viewer/) is a web app for looking at routes. Search for addresses or click to place A and B, drag the pins to reroute and switch between car, bike and walk. The panel shows distance, time, the steps and the OSM ways on the route; from zoom 16 the route is drawn in its lane over rustile's street detail. **Review route** lets you flag wrong parts of a route and export a report, and `/docs` shows the API reference, where you can try every endpoint.
 
 The viewer runs no routing itself: it asks one or more running `rustroute serve` instances for everything, so start a server first.
 
@@ -230,7 +230,7 @@ The viewer runs no routing itself: it asks one or more running `rustroute serve`
 | `RUSTROUTE_PUBLIC_API` | The same servers as the browser reaches them, in the same order. Only the API docs page uses it, to send requests from the browser | `RUSTROUTE_SERVE` |
 | `RUSTROUTE_TILES` | A [Martin](https://martin.maplibre.org/) serving rustile street tiles, as the browser reaches it | the viewer's host on port 3001 |
 | `RUSTROUTE_BASE` | The initial base map. Martin serves [`reroute-light` and `reroute-dark`](docs/maps.md) and supplies street detail for `rustile`. The other options are `positron` and `liberty` | `reroute-light` |
-| `RUSTROUTE_SEARCH` | An [open-geocode](https://search.frozenbug.dev/openapi.json) server for the point fields' address search and the names of clicked points, as the browser reaches it. Set this to a local URL for offline search | off |
+| `RUSTROUTE_SEARCH` | An [open-geocode](https://search.frozenbug.dev/openapi.json) server for the point fields' address search and the names of clicked points, as the browser reaches it. Empty turns search off | `https://search.frozenbug.dev` |
 | `RUSTROUTE_OUT` | Where review reports are written (`reports/`) and overlay files are read; mount a volume here to keep them | `/data` |
 | `PORT` | The port it listens on | `8090` |
 
