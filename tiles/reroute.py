@@ -29,6 +29,7 @@ PALETTE = {
     "wetland": ("#A6DDD2", "#17434B"),
     "sand": ("#F4E9CD", "#453F3C"),
     "rock": ("#D6D5D4", "#333848"),
+    "bare": ("#EEDFC6", "#443B39"),
     "site": ("#DBE2EC", "#202E46"),
     "water": ("#87CEF4", "#11436B"),
     "shelf": ("#72BEEB", "#103B60"),
@@ -85,8 +86,37 @@ def line(name, source, color, width, *, dash=None, opacity=1, **options):
     return layer(name, source, "line", paint, layout={"line-join": "round"}, **options)
 
 
+def overview(c):
+    # WorldCover combines exposed rock and sand into a single bare-ground class.
+    # At regional scale OSM can distinguish the two, including beach and scree.
+    yield {
+        "id": "world-cover", "type": "fill", "source": "world-cover", "source-layer": "landcover",
+        "maxzoom": 9,
+        "paint": {
+            "fill-color": ["match", KIND, "forest", c["forest"],
+                           ["grassland", "heath", "scrub"], c["grass"],
+                           ["marsh", "swamp"], c["wetland"], "bare_rock", c["bare"],
+                           "glacier", c["crossing"], "water", c["water"],
+                           "farmland", c["field"], "transparent"],
+            "fill-opacity": zoom(0, 0.65, 5, 0.8, 8, 0.65, 9, 0),
+            "fill-antialias": False,
+        },
+    }
+    yield {
+        "id": "regional-cover", "type": "fill", "source": "regional-cover", "source-layer": "landcover",
+        "minzoom": 8, "maxzoom": 11,
+        "paint": {
+            "fill-color": ["match", ["get", "class"], "wood", c["forest"], "grass", c["grass"],
+                           "wetland", c["wetland"], "sand", c["sand"], "rock", c["rock"],
+                           "ice", c["crossing"], "transparent"],
+            "fill-opacity": zoom(8, 0, 9, 1),
+        },
+    }
+
+
 def geography(c):
     yield {"id": "background", "type": "background", "paint": {"background-color": c["ground"]}}
+    yield from overview(c)
     # Draw parks above larger residential polygons regardless of source order.
     yield fill("residential", "land", c["residential"], start=10, where=kinds("residential"))
     yield fill("districts", "land", c["site"], start=10,
@@ -282,7 +312,18 @@ def style(theme):
         "metadata": {"reroute:route-color": c["route"]},
         "center": [26.0969, 44.4469], "zoom": 16,
         "sprite": STREETS["sprite"], "glyphs": STREETS["glyphs"],
-        "sources": {"streets": source},
+        "sources": {
+            "streets": source,
+            "world-cover": {
+                "type": "vector",
+                "tiles": ["https://tiles.versatiles.org/tiles/landcover-vector/{z}/{x}/{y}"],
+                "minzoom": 0, "maxzoom": 10,
+                "attribution": '<a href="https://versatiles.org/">VersaTiles</a> · '
+                               '<a href="https://esa-worldcover.org/en/data-access">© ESA WorldCover 2021</a> '
+                               '(<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>)',
+            },
+            "regional-cover": {"type": "vector", "url": "https://tiles.openfreemap.org/planet"},
+        },
     }
     layers = [*geography(c), *roads(c), *details(c), *labels(c)]
     # One layer per line keeps generated diffs local to the changed rules.

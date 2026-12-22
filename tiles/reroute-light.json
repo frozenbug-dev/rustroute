@@ -21,10 +21,25 @@
       "maxzoom": 15,
       "attribution": "© OpenStreetMap contributors · Natural Earth",
       "encoding": "mlt"
+    },
+    "world-cover": {
+      "type": "vector",
+      "tiles": [
+        "https://tiles.versatiles.org/tiles/landcover-vector/{z}/{x}/{y}"
+      ],
+      "minzoom": 0,
+      "maxzoom": 10,
+      "attribution": "<a href=\"https://versatiles.org/\">VersaTiles</a> · <a href=\"https://esa-worldcover.org/en/data-access\">© ESA WorldCover 2021</a> (<a href=\"https://creativecommons.org/licenses/by/4.0/\">CC BY 4.0</a>)"
+    },
+    "regional-cover": {
+      "type": "vector",
+      "url": "https://tiles.openfreemap.org/planet"
     }
   },
   "layers": [
     {"id": "background", "type": "background", "paint": {"background-color": "#E7EBF0"}},
+    {"id": "world-cover", "type": "fill", "source": "world-cover", "source-layer": "landcover", "maxzoom": 9, "paint": {"fill-color": ["match", ["get", "kind"], "forest", "#90E1B1", ["grassland", "heath", "scrub"], "#BCECCC", ["marsh", "swamp"], "#A6DDD2", "bare_rock", "#EEDFC6", "glacier", "#F9FCFF", "water", "#87CEF4", "farmland", "#DCE9DB", "transparent"], "fill-opacity": ["interpolate", ["linear"], ["zoom"], 0, 0.65, 5, 0.8, 8, 0.65, 9, 0], "fill-antialias": false}},
+    {"id": "regional-cover", "type": "fill", "source": "regional-cover", "source-layer": "landcover", "minzoom": 8, "maxzoom": 11, "paint": {"fill-color": ["match", ["get", "class"], "wood", "#90E1B1", "grass", "#BCECCC", "wetland", "#A6DDD2", "sand", "#F4E9CD", "rock", "#D6D5D4", "ice", "#F9FCFF", "transparent"], "fill-opacity": ["interpolate", ["linear"], ["zoom"], 8, 0, 9, 1]}},
     {"id": "residential", "type": "fill", "source": "streets", "source-layer": "land", "minzoom": 10, "filter": ["in", ["get", "kind"], ["literal", ["residential"]]], "paint": {"fill-color": "#F4F7FA"}},
     {"id": "districts", "type": "fill", "source": "streets", "source-layer": "land", "minzoom": 10, "filter": ["in", ["get", "kind"], ["literal", ["industrial", "railway", "commercial", "retail", "garages", "quarry"]]], "paint": {"fill-color": "#DBE2EC"}},
     {"id": "fields", "type": "fill", "source": "streets", "source-layer": "land", "minzoom": 10, "filter": ["in", ["get", "kind"], ["literal", ["farmland", "farmyard", "allotments", "vineyard", "orchard", "plant_nursery"]]], "paint": {"fill-color": "#DCE9DB"}},
