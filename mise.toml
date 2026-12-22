@@ -89,7 +89,12 @@ run = [
 
 [tasks.tiles]
 description = "Serve rustile tiles and the street and Reroute styles with Martin on :3001"
+depends = ["tiles:assets"]
 run = "docker compose up -d martin"
+
+[tasks."tiles:assets"]
+description = "Prepare local land cover and fonts for Martin (about 4.5 GB downloaded once)"
+run = "sh tiles/assets.sh"
 
 [tasks."tiles:data"]
 description = "Download Natural Earth and both resolutions of OSM ocean polygons for tiles:build (about 1 GB)"

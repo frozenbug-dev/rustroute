@@ -54,6 +54,8 @@ export async function loadStyle(name: string, martin: string): Promise<{ style: 
   try {
     return { style: await (name === 'rustile' ? rustileStyle(martin) : martinStyle(martin, name)) }
   } catch (err) {
-    return { style: BASES.positron, warning: `${name} base: ${(err as Error).message}. Build and serve the street tiles with \`mise run tiles:build\` and \`mise run tiles\`.` }
+    // A failed local request must not send the map position to a hosted tile service.
+    const style: StyleSpecification = { version: 8, sources: {}, layers: [] }
+    return { style: name === 'rustile' ? BASES.positron : style, warning: `${name} base: ${(err as Error).message}. Build and serve the street tiles with \`mise run tiles:build\` and \`mise run tiles\`.` }
   }
 }

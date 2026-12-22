@@ -87,7 +87,7 @@ function Viewer() {
     return c ? [c.lng, c.lat] : null
   }, [])
   const martin = search.martin ?? config.data?.tiles ?? `${location.protocol}//${location.hostname}:3001`
-  const fallback = config.data?.base && BASES[config.data.base] ? config.data.base : 'rustile'
+  const fallback = config.data?.base && BASES[config.data.base] ? config.data.base : 'reroute-light'
   const base = search.style ? 'custom' : (search.base && BASES[search.base] ? search.base : fallback)
 
   const graphs = useQuery({ queryKey: ['graphs'], queryFn: () => getGraphs(), staleTime: 60_000 })

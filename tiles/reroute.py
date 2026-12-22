@@ -12,7 +12,7 @@ KIND = ["get", "kind"]
 # the route and transit stops, with a separate cyan scale for depth in metres.
 PALETTE = {
     "route": ("#265AFF", "#467BFF"),
-    "ground": ("#E7EBF0", "#182339"),
+    "ground": ("#FFFCF1", "#182339"),
     "residential": ("#F4F7FA", "#182339"),
     "building": ("#CED8E2", "#24324B"),
     "roof_edge": ("#BBCAD9", "#2D3F5C"),
@@ -25,10 +25,10 @@ PALETTE = {
     "park": ("#A0E6BB", "#13483F"),
     "path": ("#CBF4D6", "#25665A"),
     "grass": ("#BCECCC", "#1C433E"),
-    "field": ("#DCE9DB", "#1D333A"),
+    "field": ("#FAF7E5", "#1D333A"),
     "wetland": ("#A6DDD2", "#17434B"),
     "sand": ("#F4E9CD", "#453F3C"),
-    "rock": ("#D6D5D4", "#333848"),
+    "rock": ("#F5F1E2", "#333848"),
     "bare": ("#EEDFC6", "#443B39"),
     "site": ("#DBE2EC", "#202E46"),
     "water": ("#87CEF4", "#11436B"),
@@ -245,7 +245,7 @@ def labels(c):
     def text(name, source, size, color="ink", *, field="name", bold=False, along=False,
              layout=None, **options):
         placement = {"text-field": ["get", field], "text-size": size, "text-padding": 4,
-                     "text-font": ["noto_sans_bold" if bold else "noto_sans_regular"]}
+                     "text-font": ["Noto Sans Bold" if bold else "Noto Sans Regular"]}
         if along:
             placement.update({"symbol-placement": "line", "symbol-spacing": 350})
         placement.update(layout or {})
@@ -316,13 +316,20 @@ def style(theme):
             "streets": source,
             "world-cover": {
                 "type": "vector",
-                "tiles": ["https://tiles.versatiles.org/tiles/landcover-vector/{z}/{x}/{y}"],
-                "minzoom": 0, "maxzoom": 10,
+                "tiles": ["/world-cover/{z}/{x}/{y}"],
+                "minzoom": 0, "maxzoom": 8,
                 "attribution": '<a href="https://versatiles.org/">VersaTiles</a> · '
                                '<a href="https://esa-worldcover.org/en/data-access">© ESA WorldCover 2021</a> '
                                '(<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>)',
             },
-            "regional-cover": {"type": "vector", "url": "https://tiles.openfreemap.org/planet"},
+            "regional-cover": {
+                "type": "vector",
+                "tiles": ["/regional/{z}/{x}/{y}"],
+                "minzoom": 8, "maxzoom": 10,
+                "attribution": '<a href="https://openfreemap.org/">OpenFreeMap</a> · '
+                               '<a href="https://openmaptiles.org/">OpenMapTiles</a> · '
+                               '<a href="https://www.openstreetmap.org/copyright">© OpenStreetMap contributors</a>',
+            },
         },
     }
     layers = [*geography(c), *roads(c), *details(c), *labels(c)]
@@ -339,6 +346,14 @@ if __name__ == "__main__":
         path = HERE / f"reroute-{theme}.json"
         data = style(theme)
         if args.check:
+            spec = json.loads(data)
+            assets = [spec["glyphs"], spec["sprite"]]
+            for source in spec["sources"].values():
+                if "url" in source:
+                    assets.append(source["url"])
+                assets.extend(source.get("tiles", []))
+            if any(not url.startswith("/") or url.startswith("//") for url in assets):
+                raise SystemExit(f"{path.name} must load all map resources from Martin")
             if path.read_text() != data:
                 raise SystemExit(f"Run python3 tiles/reroute.py to update {path.name}")
         else:

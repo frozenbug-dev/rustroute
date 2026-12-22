@@ -1,6 +1,6 @@
 # Reroute base maps
 
-Choose `reroute-light` or `reroute-dark` in the viewer's base map picker. Both use the same local tiles. The car route uses the navigation blue from the matching icon. Bike and walk keep their mode colours. The default `rustile` base still overlays detailed streets on Positron.
+Choose `reroute-light` or `reroute-dark` in the viewer's base map picker. Both use the same local tiles. The car route uses the navigation blue from the matching icon. Bike and walk keep their mode colours. The viewer starts with `reroute-light`. Both Reroute maps work without internet access after setup. The optional `rustile`, `positron` and `liberty` bases use hosted tiles. Address lookup is off unless you set `RUSTROUTE_SEARCH` to a geocoder URL.
 
 ## Build and serve
 
@@ -16,17 +16,23 @@ The first command downloads about 1 GB of [Natural Earth](https://www.naturalear
 
 The build uses Romania by default. Set `TILES_REGION=monaco` for Monaco or supply `data/in/<region>.osm.pbf` and set `TILES_REGION=<region>`. Each build replaces the same `data/out/streets.mbtiles` and restarts Martin if it is running. The routing graph is separate.
 
+The first `mise run tiles` runs `tiles:assets` to prepare two PMTiles archives and Noto Sans. It uses mise to run VersaTiles and go-pmtiles against the [VersaTiles](https://download.versatiles.org/landcover-vector/) and [OpenFreeMap](https://btrfs.openfreemap.com/files.txt) bulk downloads. Allow about 4.5 GB of downloads and 6 GB of free space during preparation. The finished assets take about 1.5 GB in addition to the street tiles. Subsequent starts reuse them.
+
+For an offline host with the Martin image installed, copy `data/out/streets.mbtiles`, `data/out/world-cover.pmtiles`, `data/out/regional.pmtiles` and `data/out/fonts/` into the same paths in the checkout. Run `docker compose up -d martin`. To refresh an archive, remove its PMTiles file, run `mise run tiles:assets` and restart Martin.
+
 ## Use in MapLibre
 
-Pass [reroute-light](http://127.0.0.1:3001/style/reroute-light) or [reroute-dark](http://127.0.0.1:3001/style/reroute-dark) as the style URL to MapLibre GL JS 6. Martin resolves the local MLT tile and sprite URLs relative to its own host. Both styles fetch Noto Sans glyphs from tiles.versatiles.org and use external land cover at lower zooms. The style metadata key `reroute:route-color` gives the suggested colour for a route overlay.
+Pass [reroute-light](http://127.0.0.1:3001/style/reroute-light) or [reroute-dark](http://127.0.0.1:3001/style/reroute-dark) as the style URL to MapLibre GL JS 6. Martin resolves tile, sprite and glyph URLs relative to its own host. It serves the MLT street tiles, both vector land-cover archives and the Noto Sans glyphs. The viewer bundles its own interface fonts. The style metadata key `reroute:route-color` gives the suggested colour for a route overlay.
+
+Keep Docker’s normal bridge networking for static PNGs. Martin’s renderer needs a local network route to load its own sprites, even when the host has no internet access. With `--network none`, the renderer reports that connectivity is disabled.
 
 The [Martin catalog](http://127.0.0.1:3001/catalog) lists the available styles. You can also inspect [ocean depths](http://127.0.0.1:3001/style/reroute-dark/static/-30,35,2.1/960x540.png) or [Bucharest lanes](http://127.0.0.1:3001/style/reroute-light/static/26.0969,44.4469,18.5/960x540.png) without running the viewer.
 
 ## Coverage
 
 - With Natural Earth, the local map covers the world at zooms 0–5. Higher zooms cover the selected extract. OSM ocean polygons supply the coastline from zoom 6 onward.
-- At zooms 0–8, [VersaTiles](https://tiles.versatiles.org/tiles/landcover-vector/tiles.json) supplies global land cover from [ESA WorldCover 2021](https://esa-worldcover.org/en/data-access) and OpenStreetMap. Sand and exposed rock share a warm bare-ground colour at this scale. © ESA WorldCover project 2021 / Contains modified Copernicus Sentinel data (2021) processed by ESA WorldCover consortium, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
-- Between zooms 8 and 9 the map fades to [OpenFreeMap](https://openfreemap.org/) land cover. This separates sand from rock and scree. At zoom 11 the local Shortbread layer takes over completely. The renderer requests overview tiles directly from these services for the visible area. If they are unavailable, the local archive still supplies forest from zoom 7, sand from zoom 10 and other detailed land cover from zoom 11.
+- At zooms 0–8, [VersaTiles](https://download.versatiles.org/landcover-vector/) supplies global land cover from [ESA WorldCover 2021](https://esa-worldcover.org/en/data-access) and OpenStreetMap. Sand and exposed rock share a warm bare-ground colour at this scale. © ESA WorldCover project 2021 / Contains modified Copernicus Sentinel data (2021) processed by ESA WorldCover consortium, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+- Between zooms 8 and 9 the map fades to [OpenFreeMap](https://openfreemap.org/) land cover. This separates sand from rock and scree. At zoom 11 the local Shortbread layer takes over completely. In the light style, the land background, farmland and exposed rock use shades of ivory. Sand and desert areas use deeper tans.
 - Natural Earth supplies depth bands from 200 to 10,000 metres through zoom 8. Physical labels include mountain ranges, deserts, islands and seas. Each label has its own zoom range. The tiles contain no elevation model or hillshade.
 - Shortbread supplies local land cover, including forests, parks, wetlands, sand, bare rock and scree, plus buildings, roads, rail, transit, boundaries and labels.
 - From zoom 15.5 to 16 the road lines fade into rustile's detailed surfaces. Overzooming the zoom 15 tiles reveals lane markings, crossings, sidewalks, parking, cycle and bus lanes, turn arrows and signals.

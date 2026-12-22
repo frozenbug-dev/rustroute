@@ -1,7 +1,5 @@
-# The viewer's local base maps use one rustile archive served by Martin.
-# Nothing outside this repository is needed. `mise run tiles:build` builds
-# data/out/streets.mbtiles from data/in/<region>.osm.pbf; `mise run tiles` serves it on :3001
-# with the style and sprites in tiles/.
+# Martin serves the rustile archive from tiles:build alongside the land cover
+# and fonts from tiles:assets. Run mise run tiles to prepare the assets and serve.
 services:
   rustile:
     # One-shot: `docker compose run --rm rustile build ...` (see the tiles:build task).

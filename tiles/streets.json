@@ -6,7 +6,7 @@
     44.45248
   ],
   "zoom": 18,
-  "glyphs": "https://tiles.versatiles.org/assets/glyphs/{fontstack}/{range}.pbf",
+  "glyphs": "/font/{fontstack}/{range}",
   "sprite": "/sprite/arrows,patterns",
   "sources": {
     "streets": {
@@ -685,7 +685,7 @@
       "source-layer": "street_labels",
       "minzoom": 15,
       "filter": ["all", ["has", "name"], ["in", ["get", "kind"], ["literal", ["motorway", "trunk", "primary", "secondary", "tertiary", "unclassified", "residential", "living_street", "busway", "service", "pedestrian", "track", "footway", "steps", "path", "cycleway"]]]],
-      "layout": {"symbol-placement": "line", "symbol-spacing": 350, "text-field": ["get", "name"], "text-font": ["noto_sans_regular"], "text-size": ["interpolate", ["linear"], ["zoom"], 15, 11, 19, 16]},
+      "layout": {"symbol-placement": "line", "symbol-spacing": 350, "text-field": ["get", "name"], "text-font": ["Noto Sans Regular"], "text-size": ["interpolate", ["linear"], ["zoom"], 15, 11, 19, 16]},
       "paint": {"text-color": "#333344", "text-halo-color": "#ffffff", "text-halo-width": 2, "text-halo-blur": 0.5}
     }
   ]

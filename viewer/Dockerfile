@@ -7,8 +7,8 @@
 #   RUSTROUTE_SERVE       rustroute serve URLs the viewer asks, comma separated (URL or NAME=URL)
 #   RUSTROUTE_PUBLIC_API  the same servers as the browser reaches them, for the API docs page
 #   RUSTROUTE_TILES       Martin's URL as the browser reaches it, for the local base maps
-#   RUSTROUTE_BASE        rustile (default), reroute-light, reroute-dark, positron or liberty
-#   RUSTROUTE_SEARCH      the open-geocode server the browser asks for addresses (empty: off)
+#   RUSTROUTE_BASE        reroute-light (default), reroute-dark, rustile, positron or liberty
+#   RUSTROUTE_SEARCH      the open-geocode server the browser asks for addresses (off by default)
 #   RUSTROUTE_OUT         where review reports are written and overlays read (default /data)
 #   PORT                  the port to listen on (default 8090)
 #

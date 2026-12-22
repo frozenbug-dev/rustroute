@@ -4,6 +4,13 @@ web_ui: enable-for-all
 mbtiles:
   paths:
     - /data/streets.mbtiles
+pmtiles:
+  paths:
+    - /data/world-cover.pmtiles
+    - /data/regional.pmtiles
+fonts:
+  paths:
+    - /data/fonts
 styles:
   paths:
     - /styles/streets.json
