@@ -148,6 +148,8 @@ pub(crate) struct Class {
 fn bias(mode: Mode, facts: &Facts) -> u64 {
     let factor = if mode == Mode::Walk {
         walk_bias(facts)
+    } else if mode == Mode::Car {
+        car_bias(facts)
     } else if mode != Mode::Bike || facts.get("bicycle").is_some_and(|v| v == "designated") {
         1.
     } else {
@@ -162,6 +164,30 @@ fn bias(mode: Mode, facts: &Facts) -> u64 {
         }
     };
     (factor * profile::SCALE as f64).round() as u64
+}
+
+/// Weight factors for a car by [`Tags::roughness`], on top of the slower speed.
+const ROUGH_CAR_FACTOR: [f64; 4] = [1., 1.5, 2., 3.];
+
+/// A car keeps off tracks and unpaved roads wherever a paved road serves: each second on a
+/// track weighs 5 (2 on a paved or `grade1` track), and each second on a rough road up to 3.
+/// They stay usable, so a trip can still start or end on one, or use one when nothing else
+/// connects.
+fn car_bias(facts: &Facts) -> f64 {
+    let tags = Tags(&access::pairs(facts));
+    let rough = ROUGH_CAR_FACTOR[tags.roughness()];
+    if tags.get("highway") != Some("track") {
+        return rough;
+    }
+    let paved = tags.get("tracktype") == Some("grade1")
+        || tags.get("surface").is_some_and(|s| {
+            s.starts_with("concrete")
+                || matches!(
+                    s,
+                    "asphalt" | "paved" | "paving_stones" | "sett" | "cobblestone"
+                )
+        });
+    rough.max(if paved { 2. } else { 5. })
 }
 
 /// A pedestrian keeps to sidewalks and footways: a road whose sidewalk is mapped as its

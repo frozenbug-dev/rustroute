@@ -752,3 +752,44 @@ fn turning_back_round_the_block_matches_unmerged_labels() {
     }
     assert_eq!(a.cells[0][5].cost.unwrap().weight, r.weight);
 }
+
+/// A track saves time here, but a car takes the paved road round unless nothing else connects.
+#[test]
+fn cars_keep_off_tracks_where_a_paved_road_serves() {
+    let graph = |detour: bool| {
+        let mut b = GraphBuilder::default();
+        let s = vertex(&mut b, 1, 0, 0);
+        let e = vertex(&mut b, 2, 20_000, 0);
+        let m = vertex(&mut b, 3, 10_000, 40_000);
+        let mut road = |from, to, way: i64, tags: &[(&str, &str)]| {
+            let class = b.add_class(access::Tags(tags).facts()).unwrap();
+            let span = Span {
+                way,
+                first: 0,
+                last: 1,
+            };
+            b.classified_segment(from, to, span, &[], class).unwrap();
+        };
+        road(s, e, 1, &[("highway", "track")]);
+        if detour {
+            let paved = [("highway", "residential"), ("surface", "asphalt")];
+            road(s, m, 2, &paved);
+            road(m, e, 3, &paved);
+        }
+        (b.build().unwrap(), s, e)
+    };
+    let ways = |g: &Graph, mode, s, e| -> Vec<i64> {
+        let r = g.default_policy(mode).route_vertices(s, e, false).unwrap();
+        r.trace.iter().map(|t| t.span.way).collect()
+    };
+    let (g, s, e) = graph(true);
+    let car = g
+        .default_policy(Mode::Car)
+        .route_vertices(s, e, false)
+        .unwrap();
+    assert_eq!(ways(&g, Mode::Car, s, e), [2, 3]);
+    assert!(car.duration_ms > 70_000, "the track would have been faster");
+    assert_eq!(ways(&g, Mode::Bike, s, e), [1]);
+    let (g, s, e) = graph(false);
+    assert_eq!(ways(&g, Mode::Car, s, e), [1]);
+}

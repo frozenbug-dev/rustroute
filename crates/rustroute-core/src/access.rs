@@ -7,6 +7,10 @@ pub(crate) const GRANTED_KPH: [u8; 3] = [10, 10, 5];
 
 pub type Facts = BTreeMap<String, String>;
 
+/// Car speed caps in km/h by [`Tags::roughness`]: nobody drives a gravel road at the speed of
+/// its class.
+const ROUGH_KPH: [u8; 4] = [u8::MAX, 50, 40, 25];
+
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct Access {
     pub speed: [u8; 2],
@@ -48,6 +52,32 @@ pub(crate) fn hierarchy(mode: Mode) -> &'static [&'static str] {
 impl<'a> Tags<'a> {
     pub fn get(self, key: &str) -> Option<&'a str> {
         self.0.iter().find(|t| t.0 == key).map(|t| t.1)
+    }
+
+    /// How rough the road is to drive, from 0 (paved or unknown) through 1 (firm: compacted,
+    /// `tracktype=grade2`, `smoothness=bad`) and 2 (loose: gravel, `grade3`, `very_bad`) to 3
+    /// (soft: dirt, ground, grass, `grade4` and `grade5`, `horrible` and worse). The worst of
+    /// the three tags counts.
+    pub(crate) fn roughness(self) -> usize {
+        let surface = match self.get("surface") {
+            Some("compacted" | "fine_gravel") => 1,
+            Some("gravel" | "unpaved" | "pebblestone") => 2,
+            Some("dirt" | "earth" | "ground" | "grass" | "mud" | "sand" | "woodchips") => 3,
+            _ => 0,
+        };
+        let grade = match self.get("tracktype") {
+            Some("grade2") => 1,
+            Some("grade3") => 2,
+            Some("grade4" | "grade5") => 3,
+            _ => 0,
+        };
+        let smoothness = match self.get("smoothness") {
+            Some("bad") => 1,
+            Some("very_bad") => 2,
+            Some("horrible" | "very_horrible" | "impassable") => 3,
+            _ => 0,
+        };
+        surface.max(grade).max(smoothness)
     }
 
     pub fn conditional(self) -> bool {
@@ -387,6 +417,7 @@ impl<'a> Tags<'a> {
                 if let Some(cap) = cap {
                     speed = speed.min(cap);
                 }
+                speed = speed.min(ROUGH_KPH[self.roughness()]);
             }
             access.speed[i] = speed;
         }
@@ -491,6 +522,37 @@ fn zone_limit(code: &str) -> Option<u8> {
 mod tests {
     use super::*;
     use crate::TripContext;
+
+    #[test]
+    fn rough_roads_are_driven_slower() {
+        let car = |tags: &[(&str, &str)]| Tags(tags).speeds().map(|s| s[0][0]);
+        assert_eq!(
+            car(&[("highway", "secondary"), ("surface", "asphalt")]),
+            Some(55)
+        );
+        assert_eq!(
+            car(&[("highway", "secondary"), ("surface", "compacted")]),
+            Some(50)
+        );
+        assert_eq!(
+            car(&[("highway", "secondary"), ("surface", "gravel")]),
+            Some(40)
+        );
+        assert_eq!(
+            car(&[("highway", "secondary"), ("surface", "dirt")]),
+            Some(25)
+        );
+        assert_eq!(
+            car(&[("highway", "secondary"), ("smoothness", "horrible")]),
+            Some(25)
+        );
+        assert_eq!(
+            car(&[("highway", "track"), ("tracktype", "grade1")]),
+            Some(12)
+        );
+        let bike = Tags(&[("highway", "secondary"), ("surface", "dirt")]).speeds();
+        assert_eq!(bike.map(|s| s[0][1]), Some(16));
+    }
 
     #[test]
     fn zone_codes_cap_car_speeds() {
