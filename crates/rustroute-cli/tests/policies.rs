@@ -203,7 +203,7 @@ fn conditional_grant_closure_direction_speed_and_turn() {
     assert!(route(24., 25., wet.clone()).get("error").is_some());
     let reverse = route(112., 111., wet.clone());
     assert_eq!(reverse["trace"][0]["reverse"], true);
-    assert_eq!(reverse["trace"][0]["explanation"]["base_kph"], 10);
+    assert_eq!(reverse["trace"][0]["explanation"]["base_kph"], 8); // 80 % of 10
     assert!(route(112., 111., dry.clone()).get("error").is_some());
     assert_eq!(ways(&route(112., 114., dry.clone())), [112, 112]);
     assert_eq!(route(112., 114., wet.clone())["error"]["code"], "no_path");

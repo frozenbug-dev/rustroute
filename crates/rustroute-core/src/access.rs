@@ -7,6 +7,16 @@ pub(crate) const GRANTED_KPH: [u8; 3] = [10, 10, 5];
 
 pub type Facts = BTreeMap<String, String>;
 
+/// The share of the speed limit a car averages, in percent. Bends, slower vehicles, junctions
+/// and lights keep the average below the limit; driving exactly at it made long trips 10-21 %
+/// too short against OSRM (which uses the same share) and Valhalla.
+const LIMIT_PERCENT: u32 = 80;
+
+/// The average speed in km/h on a road with this limit.
+fn cruise(limit: u8) -> u8 {
+    ((u32::from(limit) * LIMIT_PERCENT + 50) / 100) as u8
+}
+
 /// Car speed caps in km/h by [`Tags::roughness`]: nobody drives a gravel road at the speed of
 /// its class.
 const ROUGH_KPH: [u8; 4] = [u8::MAX, 50, 40, 25];
@@ -356,8 +366,8 @@ impl<'a> Tags<'a> {
             return None;
         }
         let mut defaults = match highway {
-            // The usual European motorway limit. A lower `maxspeed` caps it per road.
-            "motorway" => [130, 0, 0],
+            // The usual European limit of 130 km/h at `LIMIT_PERCENT`.
+            "motorway" => [104, 0, 0],
             "motorway_link" => [50, 0, 0],
             "trunk" => [80, 16, 5],
             "primary" => [65, 16, 5],
@@ -415,7 +425,7 @@ impl<'a> Tags<'a> {
                     .or_else(|| self.get("maxspeed:type"))
                     .and_then(limit);
                 if let Some(cap) = cap {
-                    speed = speed.min(cap);
+                    speed = speed.min(cruise(cap));
                 }
                 speed = speed.min(ROUGH_KPH[self.roughness()]);
             }
@@ -555,15 +565,30 @@ mod tests {
     }
 
     #[test]
+    fn cars_average_a_share_of_the_limit() {
+        let car = |highway, limit| {
+            let tags = [("highway", highway), ("maxspeed", limit)];
+            Tags(&tags).speeds().map(|s| s[0][0])
+        };
+        assert_eq!(car("motorway", "130"), Some(104));
+        assert_eq!(car("motorway", "100"), Some(80));
+        assert_eq!(car("primary", "50"), Some(40));
+        // The class speed is already an average, so a high limit does not lower it.
+        assert_eq!(car("primary", "90"), Some(65));
+        // A tiny limit slows a road without closing it.
+        assert_eq!(car("service", "1"), Some(1));
+    }
+
+    #[test]
     fn zone_codes_cap_car_speeds() {
         let car = |tags: &[(&str, &str)]| Tags(tags).speeds().map(|s| s[0][0]);
         assert_eq!(
             car(&[("highway", "primary"), ("maxspeed", "RO:urban")]),
-            Some(50)
+            Some(40)
         );
         assert_eq!(
             car(&[("highway", "trunk"), ("maxspeed", "RO:urban")]),
-            Some(50)
+            Some(40)
         );
         assert_eq!(
             car(&[("highway", "trunk"), ("maxspeed", "RO:trunk")]),
@@ -571,11 +596,11 @@ mod tests {
         );
         assert_eq!(
             car(&[("highway", "motorway"), ("maxspeed", "BG:motorway")]),
-            Some(130)
+            Some(104)
         );
         assert_eq!(
             car(&[("highway", "primary"), ("maxspeed:type", "RO:urban")]),
-            Some(50)
+            Some(40)
         );
         // A tagged number wins over the zone.
         let tagged = [
@@ -583,14 +608,14 @@ mod tests {
             ("maxspeed", "60"),
             ("maxspeed:type", "RO:urban"),
         ];
-        assert_eq!(car(&tagged), Some(60));
+        assert_eq!(car(&tagged), Some(48));
         assert_eq!(
             car(&[("highway", "motorway"), ("maxspeed", "DE:motorway")]),
-            Some(130)
+            Some(104)
         );
         assert_eq!(
             car(&[("highway", "primary"), ("maxspeed", "XX:urban")]),
-            Some(50)
+            Some(40)
         );
         assert_eq!(
             car(&[("highway", "primary"), ("maxspeed", "XX:rural")]),
@@ -610,7 +635,7 @@ mod tests {
             ("maxspeed", "50"),
             ("maxspeed:forward", "20 mph"),
         ]);
-        assert_eq!(tags.speeds(), Some([[32, 16, 0], [50, 0, 0]]));
+        assert_eq!(tags.speeds(), Some([[26, 16, 0], [40, 0, 0]]));
         assert_eq!(
             Tags(&[("highway", "steps"), ("bicycle", "dismount")]).speeds(),
             Some([[0, 0, 3]; 2])
@@ -642,7 +667,7 @@ mod tests {
         assert_eq!(tags.speeds(), Some([[30, 16, 5], [0, 16, 5]]));
         assert_eq!(
             Tags(&[("highway", "motorway")]).speeds(),
-            Some([[130, 0, 0], [0; 3]])
+            Some([[104, 0, 0], [0; 3]])
         );
     }
 
@@ -695,12 +720,12 @@ mod tests {
             (access.speed, access.unresolved)
         };
         let limit = trunk("maxspeed:conditional", "50 @ wet");
-        assert_eq!(car(&limit, &unknown), ([70, 0], [false; 2]));
-        assert_eq!(car(&limit, &wet), ([50, 0], [false; 2]));
+        assert_eq!(car(&limit, &unknown), ([56, 0], [false; 2]));
+        assert_eq!(car(&limit, &wet), ([40, 0], [false; 2]));
         let snow = trunk("maxspeed:conditional", "40 @ snow");
-        assert_eq!(car(&snow, &wet), ([70, 0], [false; 2]));
+        assert_eq!(car(&snow, &wet), ([56, 0], [false; 2]));
         let truck = trunk("maxspeed:hgv:conditional", "30 @ (maxweightrating>7.5)");
-        assert_eq!(car(&truck, &unknown), ([70, 0], [false; 2]));
+        assert_eq!(car(&truck, &unknown), ([56, 0], [false; 2]));
         // Access conditions stay conservative: unknown still closes.
         let access = trunk("access:conditional", "no @ wet");
         assert_eq!(car(&access, &unknown), ([0, 0], [true; 2]));
