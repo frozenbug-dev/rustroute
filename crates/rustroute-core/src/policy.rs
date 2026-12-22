@@ -8,6 +8,7 @@ use crate::{
     turns::Turns,
 };
 use anyhow::{Result, ensure};
+use rayon::prelude::*;
 use serde::Serialize;
 use std::{
     borrow::Cow,
@@ -88,11 +89,13 @@ pub struct Rejection {
 /// preference, not a delay: OSRM's car profile uses the same 20 s.
 const U_TURN_PENALTY_MS: u64 = 20_000;
 
-/// Average wait of a car at a traffic light, counting the times it is green.
-const LIGHT_MS: u64 = 15_000;
+/// Average wait of a car at a traffic light, counting the times it is green. Main roads have
+/// the most lights and also the most green, so a longer wait sends cars round them through
+/// side streets.
+const LIGHT_MS: u64 = 8_000;
 /// A light this soon after another belongs to the same junction, usually the far side of a
 /// dual carriageway, and is crossed on the same green.
-const SAME_LIGHT_MM: u32 = 60_000;
+const SAME_LIGHT_MM: u32 = 70_000;
 /// Stopping at a stop sign, looking and setting off again.
 const STOP_MS: u64 = 8_000;
 /// Slowing down for a right turn.
@@ -384,6 +387,67 @@ impl Class {
 }
 
 impl Graph {
+    /// Whether the end of `arc` has this control, `access::LIGHT` or `access::STOP`, for
+    /// traffic arriving on it.
+    fn faces(&self, arc: ArcId, control: [u8; 2]) -> bool {
+        let head = self.segment(arc).ends(arc.reverse()).1;
+        self.vertices()[head.0 as usize].pass & control[usize::from(arc.reverse())] != 0
+    }
+
+    /// The arcs ending at a light that a car meets within [`SAME_LIGHT_MM`] of another one,
+    /// sorted. Side roads often join between the two, so this follows the roads on from every
+    /// light over as many arcs as it takes. Done once on open: the graph keeps no incoming
+    /// arcs, so a query cannot look back along a one-way road.
+    pub(super) fn find_repeated_lights(&self) -> Vec<ArcId> {
+        let mut arcs: Vec<ArcId> = (0..self.segments().len() as u32)
+            .into_par_iter()
+            .flat_map_iter(|i| [false, true].map(|reverse| SegmentId(i).arc(reverse)))
+            .filter(|&arc| self.drivable(arc) && self.faces(arc, access::LIGHT))
+            .flat_map_iter(|arc| self.next_lights(arc))
+            .collect();
+        arcs.par_sort_unstable();
+        arcs.dedup();
+        arcs
+    }
+
+    /// The arcs ending at the first light on each way on from the light at the end of `light`,
+    /// within [`SAME_LIGHT_MM`].
+    fn next_lights(&self, light: ArcId) -> Vec<ArcId> {
+        let mut found = vec![];
+        // Shortest distance in mm from the light to the end of each arc reached. An arc is
+        // followed again only when reached by a shorter way, so loops end.
+        let mut reached: Vec<(ArcId, u32)> = vec![];
+        let mut open = vec![(light, 0)];
+        while let Some((prev, distance)) = open.pop() {
+            let head = self.segment(prev).ends(prev.reverse()).1;
+            for &arc in self.outgoing(head) {
+                let distance = self.segment(arc).length_mm.saturating_add(distance);
+                if arc.segment() == prev.segment()
+                    || distance > SAME_LIGHT_MM
+                    || !self.drivable(arc)
+                {
+                    continue;
+                }
+                match reached.iter_mut().find(|(a, _)| *a == arc) {
+                    Some((_, best)) if *best <= distance => continue,
+                    Some((_, best)) => *best = distance,
+                    None => reached.push((arc, distance)),
+                }
+                if self.faces(arc, access::LIGHT) {
+                    found.push(arc);
+                } else {
+                    open.push((arc, distance));
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether some car could use this arc, whatever the trip.
+    fn drivable(&self, arc: ArcId) -> bool {
+        self.segment(arc).speeds[usize::from(arc.reverse())][Mode::Car as usize] != 0
+    }
+
     /// Resolve default access once per mode. A different trip context only
     /// affects schedules and delivery access. Profile predicates stay private.
     fn policy_classes(
@@ -623,14 +687,10 @@ impl Policy<'_> {
             _ if angle.abs() >= TURN_ANGLE => LEFT_TURN_MS,
             _ => 0,
         };
-        let (tail, head) = from.ends(prev.reverse());
-        let faces = |v: VertexId, sign: [u8; 2]| {
-            self.graph.vertices()[v.0 as usize].pass & sign[usize::from(prev.reverse())] != 0
-        };
-        let control = if faces(head, access::LIGHT) {
-            let same = from.length_mm < SAME_LIGHT_MM && faces(tail, access::LIGHT);
-            if same { 0 } else { LIGHT_MS }
-        } else if faces(head, access::STOP) {
+        let control = if self.graph.faces(prev, access::LIGHT) {
+            let repeated = self.graph.repeated_lights.binary_search(&prev).is_ok();
+            if repeated { 0 } else { LIGHT_MS }
+        } else if self.graph.faces(prev, access::STOP) {
             STOP_MS
         } else {
             0

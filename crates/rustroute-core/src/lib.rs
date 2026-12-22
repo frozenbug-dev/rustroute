@@ -426,7 +426,7 @@ impl GraphBuilder {
             .windows(2)
             .position(|p| p[0].node > p[1].node)
             .map_or(self.vertices.len(), |i| i + 1);
-        Ok(Graph {
+        let mut graph = Graph {
             sorted_nodes,
             sorted_ways,
             defaults: Default::default(),
@@ -439,7 +439,10 @@ impl GraphBuilder {
             rules: vec![],
             spatial: std::sync::OnceLock::new(),
             components: Default::default(),
-        })
+            repeated_lights: vec![],
+        };
+        graph.repeated_lights = graph.find_repeated_lights();
+        Ok(graph)
     }
 }
 
@@ -457,6 +460,9 @@ pub struct Graph {
     rules: Vec<Restriction>,
     spatial: std::sync::OnceLock<spatial::Index>,
     components: [std::sync::OnceLock<Vec<u32>>; 3],
+    // Sorted arcs ending at a light of the same junction as the light before it, which costs
+    // a car no second wait. Derived on open.
+    repeated_lights: Vec<ArcId>,
 }
 
 impl Graph {

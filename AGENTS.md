@@ -316,7 +316,7 @@ Read the section for the part you are changing.
 - A search state holds the incoming arc, the longest active turn restriction prefix and the destination-access phase. Minimise weight, then duration, then distance. Suffix links keep overlapping restrictions correct.
 - Routes, matrices and exports all go through `Policy::transition`. Matrices use `Policy::explore` with many targets. Keep a single search implementation so matrix cells equal routes.
 - Routes run A\* (`search.rs`, `Potential`). The potential uses the policy's top speed, the profile's largest speed factor and smallest weight factor. The bike's facility bias and the pedestrian's walk bias (`policy.rs`, `bias`, `walk_bias`) must never go below 1. Matrices stay on Dijkstra.
-- Turn times, lights and stop signs are charged in `Policy::junction_delay`, for cars only. They depend on the incoming arc, so `merge_arrivals` must stay off for cars.
+- Turn times, lights and stop signs are charged in `Policy::junction_delay`, for cars only. They depend on the incoming arc, so `merge_arrivals` must stay off for cars. Lights that follow another within 70 m are free; `Graph::find_repeated_lights` lists them on open, because a query cannot look back along a one-way road.
 - Every search takes a `Cancel` (a deadline and a flag) and checks it every 4,096 settled states.
 - Keep the schema 1 contracts in `schemas/` in line with the CLI and the integration tests.
 

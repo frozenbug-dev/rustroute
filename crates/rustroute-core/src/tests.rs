@@ -817,16 +817,16 @@ fn turns_lights_and_stop_signs_take_time() {
     assert_eq!(lost(0, 0, 10_000, false), 6000, "left");
     assert_eq!(lost(0, 0, 10_000, true), 3000, "the same left, back");
     let both = LIGHT[0] | LIGHT[1];
-    assert_eq!(lost(both, 10_000, 0, false), 15_000);
-    assert_eq!(lost(both, 0, 10_000, false), 21_000, "left at a light");
+    assert_eq!(lost(both, 10_000, 0, false), 8000);
+    assert_eq!(lost(both, 0, 10_000, false), 14_000, "left at a light");
     // Facing one way only.
     assert_eq!(lost(STOP[0], 10_000, 0, false), 8000);
     assert_eq!(lost(STOP[0], 10_000, 0, true), 0);
     assert_eq!(lost(STOP[1], 10_000, 0, true), 8000);
 }
 
-/// Both carriageways of a boulevard have a light. Crossing them is one wait; the next
-/// junction down the road is another.
+/// Both carriageways of a boulevard have a light, 67 m apart with a side road joining between
+/// them. Crossing them is one wait; the light 78 m further on is another.
 #[test]
 fn lights_of_one_junction_count_once_and_survive_saving() {
     let light = access::LIGHT[0] | access::LIGHT[1];
@@ -839,10 +839,11 @@ fn lights_of_one_junction_count_once_and_survive_saving() {
         b.vertex(id, coord, pass).unwrap()
     };
     let near = v(2, 10_000, ALL | light);
-    let far = v(3, 12_000, ALL | light);
-    let next = v(4, 30_000, ALL | light);
+    let joins = v(6, 13_000, ALL);
+    let far = v(3, 16_000, ALL | light);
+    let next = v(4, 23_000, ALL | light);
     let (a, z) = (v(1, 0, ALL), v(5, 40_000, ALL));
-    for (way, pair) in [a, near, far, next, z].windows(2).enumerate() {
+    for (way, pair) in [a, near, joins, far, next, z].windows(2).enumerate() {
         street(&mut b, pair[0], pair[1], way as i64 + 1);
     }
     let lost = |g: &Graph| {
@@ -850,12 +851,12 @@ fn lights_of_one_junction_count_once_and_survive_saving() {
         ms(Mode::Car) - ms(Mode::Bike)
     };
     let mut g = b.build().unwrap();
-    assert_eq!(lost(&g), 30_000);
+    assert_eq!(lost(&g), 16_000);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("lights.rr");
     g.save(&path).unwrap();
     let saved = Graph::open(&path).unwrap();
-    assert_eq!((saved.format_version(), lost(&saved)), (3, 30_000));
+    assert_eq!((saved.format_version(), lost(&saved)), (3, 16_000));
     // RR v2 has the same layout, so graphs built before lights were kept still open.
     g.data.uncontrolled = true;
     g.save(&path).unwrap();
