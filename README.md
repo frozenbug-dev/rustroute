@@ -249,23 +249,20 @@ docker run -d --name viewer --network rustroute -p 8090:8090 -v viewer-reports:/
 
 With a server already running on your machine, reach it through `host.docker.internal`, as in the [quick start](#quick-start-with-docker). The server must listen on an address the container can reach (`--listen 0.0.0.0:8091`, or a port published from its own container). On Linux, `--network host` is shorter: the viewer then sees `http://127.0.0.1:8091`, its default.
 
-To draw routes lane by lane, serve rustile street tiles with Martin (the repository's `compose.yaml` and `mise run tiles:build` make them) and point the viewer at it with `RUSTROUTE_TILES=http://localhost:3001` and `RUSTROUTE_BASE=reroute-light`, `reroute-dark` or `rustile`. Both Reroute styles use only Martin and show a warning if it is unavailable. The optional `rustile`, `positron` and `liberty` bases use OpenFreeMap online.
+To draw routes lane by lane, serve rustile street tiles with Martin ([reroute-styles](https://github.com/frozenbug-dev/reroute-styles) builds and serves them) and point the viewer at it with `RUSTROUTE_TILES=http://localhost:3001` and `RUSTROUTE_BASE=reroute-light`, `reroute-dark` or `rustile`. Both Reroute styles use only Martin and show a warning if it is unavailable. The optional `rustile`, `positron` and `liberty` bases use OpenFreeMap online.
 
 The image runs as the `node` user (uid 1000). A named volume at `/data` works as is; a host folder mounted there must be writable by uid 1000 for reports to be saved.
 
 ### From a source checkout
 
-With [mise](https://mise.jdx.dev/) and Docker, run the server, street tiles and the viewer in development mode:
+With [mise](https://mise.jdx.dev/) and Docker, run the server and the viewer in development mode:
 
 ```sh
 mise run serve:romania   # the server on :8091
-mise run tiles:data      # optional Natural Earth and OSM ocean data, about 1 GB once
-mise run tiles:build     # build Shortbread and lanes with the rustile image
-mise run tiles           # prepare land cover and fonts (about 4.5 GB once), serve on :3001
 mise run viewer          # http://127.0.0.1:8090/
 ```
 
-The same variables apply here, with `RUSTROUTE_OUT` defaulting to `data/out`. Try [Reroute light](http://127.0.0.1:8090/?base=reroute-light) or [Reroute dark](http://127.0.0.1:8090/?base=reroute-dark). Martin reads its configuration, styles, sprites, tile archives and fonts from [`martin/`](martin/). See [base maps](docs/maps.md) for how to reuse existing data, MapLibre style URLs, coverage and palette changes.
+The same variables apply here, with `RUSTROUTE_OUT` defaulting to `data/out`. Try [Reroute light](http://127.0.0.1:8090/?base=reroute-light) or [Reroute dark](http://127.0.0.1:8090/?base=reroute-dark). Both need the map from [reroute-styles](https://github.com/frozenbug-dev/reroute-styles) on `:3001`: in a checkout of it, run `mise run data`, `mise run build` and `mise run serve` once. See [base maps](docs/maps.md).
 
 ## Reference
 

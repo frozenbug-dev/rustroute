@@ -23,7 +23,7 @@ async function martinStyle(martin: string, name: string): Promise<StyleSpecifica
   return response.json()
 }
 
-/** Positron with rustile's street layers (from Martin, see compose.yaml) under its labels. */
+/** Positron with rustile's street layers (from the reroute-styles Martin) under its labels. */
 async function rustileStyle(martin: string): Promise<StyleSpecification> {
   const [base, streets] = await Promise.all([
     fetch(BASES.positron).then((r) => r.json() as Promise<StyleSpecification>),
@@ -56,6 +56,6 @@ export async function loadStyle(name: string, martin: string): Promise<{ style: 
   } catch (err) {
     // A failed local request must not send the map position to a hosted tile service.
     const style: StyleSpecification = { version: 8, sources: {}, layers: [] }
-    return { style: name === 'rustile' ? BASES.positron : style, warning: `${name} base: ${(err as Error).message}. Build and serve the street tiles with \`mise run tiles:build\` and \`mise run tiles\`.` }
+    return { style: name === 'rustile' ? BASES.positron : style, warning: `${name} base: ${(err as Error).message}. Build and serve the street tiles from the reroute-styles repository.` }
   }
 }
