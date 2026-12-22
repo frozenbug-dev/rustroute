@@ -25,6 +25,7 @@ pub use condition::{Purpose, TripContext};
 pub use matrix::{Cell, CellStatus, Matrix, State, Transition};
 pub use policy::{Cancel, Coverage, Explanation, Phase, Policy, Rejection, RouteError};
 pub use profile::{Profile, Push, Turn};
+use rayon::prelude::*;
 pub use search::{Cost, Route, Traversal};
 use serde::{Deserialize, Serialize};
 pub use spatial::Snap;
@@ -86,7 +87,7 @@ impl Mode {
 }
 
 /// Speeds in whole km/h for car, bike and walk, in forward then reverse order.
-/// A zero entry excludes that mode and direction. In RR v2 these are
+/// A zero entry excludes that mode and direction. From RR v2 on these are
 /// potential speeds used to build adjacency. Always route through a policy.
 pub type Speeds = [[u8; 3]; 2];
 
@@ -127,6 +128,8 @@ pub struct Span {
 pub struct Vertex {
     pub node: i64,
     pub coord: Coord,
+    /// Modes that may pass, in the low three bits, then the traffic lights and stop signs of
+    /// `access::LIGHT` and `access::STOP`.
     pub pass: u8,
 }
 
@@ -141,8 +144,10 @@ pub struct Segment {
     // Derived on open, in the padding of the 48-byte segment. Zero for
     // unclassified speed rows. The original class still drives guidance.
     group: u32,
-    // These two bytes, like the group, fit the existing segment padding.
-    restriction_start: [bool; 2],
+    // Two bits for whether each arc can start a restriction, then the 7-bit headings on
+    // leaving `from` along the segment and `to` against it. Derived on open and packed, so
+    // that turns cost no memory and the segment stays at 48 bytes.
+    turning: u16,
     offset: u32,
 }
 
@@ -154,9 +159,46 @@ impl Segment {
             (self.from, self.to)
         }
     }
+    fn starts_restriction(&self, reverse: bool) -> bool {
+        self.turning & (1 << u8::from(reverse)) != 0
+    }
+    fn set_restriction_start(&mut self, reverse: bool, on: bool) {
+        let bit = 1 << u8::from(reverse);
+        self.turning = self.turning & !bit | if on { bit } else { 0 };
+    }
+    /// Heading on leaving the arc's tail, clockwise in 1/128 turns.
+    fn heading(&self, reverse: bool) -> i32 {
+        i32::from(self.turning >> if reverse { 9 } else { 2 } & 127)
+    }
+    fn set_headings(&mut self, shape: &[Coord]) {
+        let from = heading(shape.iter());
+        let to = heading(shape.iter().rev());
+        self.turning = self.turning & 3 | from << 2 | to << 9;
+    }
     fn enabled(&self, reverse: bool) -> bool {
         self.speeds[usize::from(reverse)] != [0; 3]
     }
+}
+
+/// Clockwise heading of a line at its start, in 1/128 turns (2.8 degrees).
+fn heading<'a>(mut line: impl Iterator<Item = &'a Coord>) -> u16 {
+    let Some((a, b)) = line
+        .next()
+        .and_then(|a| line.find(|&p| p != a).map(|b| (a, b)))
+    else {
+        return 0;
+    };
+    let x = ((b.lon() - a.lon() + 180.).rem_euclid(360.) - 180.) * a.lat().to_radians().cos();
+    let turns = x.atan2(b.lat() - a.lat()) / std::f64::consts::TAU;
+    (turns * 128.).round().rem_euclid(128.) as u16
+}
+
+/// Signed angle in 1/128 turns between arriving on `prev` and leaving on `arc`: positive to
+/// the right, -64 for turning straight back.
+fn turn_angle(prev: &Segment, arrived: bool, next: &Segment, leaves: bool) -> i32 {
+    // Arriving is the opposite of leaving the same end again.
+    let arriving = prev.heading(!arrived) + 64;
+    (next.heading(leaves) - arriving + 64).rem_euclid(128) - 64
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
@@ -210,6 +252,8 @@ fn capacity(table: &'static str, used: usize, limit: u64) -> Result<()> {
 #[derive(Debug, Default)]
 pub struct GraphBuilder {
     legacy: bool,
+    // Read from RR v2, whose vertices carry no traffic lights or stop signs.
+    uncontrolled: bool,
     limits: Limits,
     classes: Vec<(Facts, Speeds)>,
     nodes: std::collections::BTreeMap<i64, Facts>,
@@ -269,7 +313,7 @@ impl GraphBuilder {
     }
 
     pub fn vertex(&mut self, node: i64, coord: Coord, pass: u8) -> Result<VertexId> {
-        ensure!(coord.valid() && pass <= ALL, "invalid node {node}");
+        ensure!(coord.valid() && pass < 1 << 7, "invalid node {node}");
         capacity("vertex", self.vertices.len(), self.limits.vertices)?;
         let id = VertexId(self.vertices.len() as u32);
         self.vertices.push(Vertex { node, coord, pass });
@@ -328,13 +372,18 @@ impl GraphBuilder {
             speeds,
             class: 0,
             group: 0,
-            restriction_start: [false; 2],
+            turning: 0,
             offset,
         });
         Ok(id)
     }
 
     pub fn build(mut self) -> Result<Graph> {
+        let points = &self.points;
+        self.segments.par_iter_mut().for_each(|s| {
+            let start = s.offset as usize;
+            s.set_headings(&points[start..=start + (s.span.last - s.span.first) as usize]);
+        });
         let mut offsets = vec![0u32; self.vertices.len() + 1];
         let mut last_way = i64::MIN;
         let mut sorted_ways = true;
@@ -414,6 +463,8 @@ impl Graph {
     pub fn format_version(&self) -> u32 {
         if self.data.legacy {
             1
+        } else if self.data.uncontrolled {
+            2
         } else {
             storage::VERSION
         }
@@ -512,8 +563,8 @@ impl Graph {
         for (list, active) in [(&self.rules, false), (&rules, true)] {
             for rule in list {
                 let arc = rule.arcs[0];
-                self.data.segments[arc.segment().0 as usize].restriction_start
-                    [usize::from(arc.reverse())] = active;
+                self.data.segments[arc.segment().0 as usize]
+                    .set_restriction_start(arc.reverse(), active);
             }
         }
         self.rules = rules;

@@ -590,6 +590,15 @@ mod tests {
             .unwrap()
     }
 
+    /// Turns read off the map by hand: left at A towards B, right at B towards T.
+    fn turn_ms(from: Option<i64>, to: i64) -> f64 {
+        match (from, to) {
+            (Some(10), 14) => 6000.,
+            (Some(12 | 14), 13) => 3000.,
+            _ => 0.,
+        }
+    }
+
     /// An independent oracle: walk every simple path in 100 ms steps, reading the local time
     /// from the zone at every step, and wait out turn delays by sampling later arrivals.
     fn oracle(graph: &Graph, depart: Timestamp, horizon_ms: u64, live: &Revision) -> u64 {
@@ -654,6 +663,7 @@ mod tests {
                     let approach = prev.map_or(Approach::Start, Approach::Junction);
                     let (metric, _, _) =
                         policy.transition(approach, 0, Phase::Origin, arc).unwrap();
+                    t += turn_ms(prev.map(|p| graph.segment(p).span.way), way);
                     let kmh = metric.speed as f64 / SCALE as f64;
                     let mut left = f64::from(graph.segment(arc).length_mm);
                     while left > 0. {

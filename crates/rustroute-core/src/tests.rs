@@ -53,7 +53,8 @@ fn diamond(closed: bool) -> Graph {
 fn more_expensive_approach_is_the_only_legal_one() {
     let graph = diamond(false);
     for (mode, ms, ways) in [
-        (Mode::Car, 5, vec![12, 13, 14]),
+        // 5 ms of road, a right turn and a left turn.
+        (Mode::Car, 9005, vec![12, 13, 14]),
         (Mode::Bike, 3, vec![10, 11, 14]),
     ] {
         let r = graph
@@ -251,8 +252,8 @@ fn legacy_graph_preserves_static_routes_and_requires_rebuild_for_context() {
     let route = g
         .route_vertices(VertexId(0), VertexId(4), Mode::Car)
         .unwrap();
-    assert_eq!(route.duration_ms, 5);
-    assert_eq!(route.weight, 5);
+    assert_eq!(route.duration_ms, 9005);
+    assert_eq!(route.weight, 9005);
     let context = TripContext {
         wet: Some(false),
         ..TripContext::default()
@@ -477,6 +478,16 @@ fn capacity_errors_name_the_overflowing_table() {
 
 #[test]
 fn rounded_short_arcs_do_not_overestimate_the_remaining_weight() {
+    // By bike, since a car's turn times would dwarf the rounding.
+    let ride = |b: &mut GraphBuilder, from, to, way, kph| {
+        let span = Span {
+            way,
+            first: 0,
+            last: 1,
+        };
+        b.segment(from, to, span, &[], [[0, kph, 0], [0; 3]])
+            .unwrap();
+    };
     for (speed, factor, n, dx, dy, best) in
         [(105, 1., 6, 17, 4, 38), (30, 0.001, 9, 1000, 1150, 11)]
     {
@@ -490,12 +501,12 @@ fn rounded_short_arcs_do_not_overestimate_the_remaining_weight() {
                 (f64::from(dy * (n - i)) / f64::from(n)).round() as i32
             };
             let next = vertex(&mut b, i64::from(i + 2), i * dx, y);
-            link(&mut b, prev, next, i64::from(i + 2), speed);
+            ride(&mut b, prev, next, i64::from(i + 2), speed);
             prev = next;
         }
-        link(&mut b, start, prev, 1, speed);
+        ride(&mut b, start, prev, 1, speed);
         let g = b.build().unwrap();
-        let profile: Profile = serde_json::from_value(serde_json::json!({"schema":1,"base":"car",
+        let profile: Profile = serde_json::from_value(serde_json::json!({"schema":1,"base":"bike",
             "rules":[{"when":{"field":"highway","missing":true},"weight_factor":factor}]}))
         .unwrap();
         let stops = [start, prev].map(|v| g.vertices()[v.0 as usize].coord);
@@ -692,11 +703,11 @@ fn cars_turn_back_only_at_junctions_and_dead_ends() {
     assert!(rejected.iter().any(|x| x.reason == "u_turn" && x.way == 5));
 }
 
-/// Merged vertex labels must stay exact under the car's U-turn rule. The only way to `d`
+/// A car's arrivals at a vertex cannot share one label. The only way to `d`
 /// arrives at `v` on its most expensive approach, round the one-way block, and then goes
 /// back along the road the cheapest arrival came by.
 #[test]
-fn turning_back_round_the_block_matches_unmerged_labels() {
+fn turning_back_round_the_block_needs_the_costlier_arrival() {
     let mut b = GraphBuilder::default();
     let s = vertex(&mut b, 1, -9000, 0);
     let u = vertex(&mut b, 2, 0, 0);
@@ -720,37 +731,18 @@ fn turning_back_round_the_block_matches_unmerged_labels() {
             arcs: vec![su, ud],
         }])
         .unwrap();
-    // A turn rule that changes no cost turns merging off.
-    let unmerged: Profile = serde_json::from_value(serde_json::json!({"schema":1,"base":"car",
-        "rules":[{"when":{"field":"turn","eq":"straight"},"penalty_ms":0}]}))
-    .unwrap();
-    let unmerged = graph.policy(&unmerged, &TripContext::default()).unwrap();
-    let merged = graph.default_policy(Mode::Car);
-    assert!(merged.merge_arrivals() && !unmerged.merge_arrivals());
-    let r = merged.route_vertices(s, d, false).unwrap();
+    let policy = graph.default_policy(Mode::Car);
+    let r = policy.route_vertices(s, d, false).unwrap();
     let ways: Vec<_> = r.trace.iter().map(|t| t.span.way).collect();
     assert_eq!(ways, [1, 2, 3, 4, 5, 2, 6]);
-    let reference = unmerged.route_vertices(s, d, false).unwrap();
+    let ends = [s, d].map(|v| graph.vertices()[v.0 as usize].coord);
+    let cell = policy.matrix(&ends, &[0], &[1], 0.).unwrap().cells[0][0]
+        .cost
+        .unwrap();
     assert_eq!(
         (r.weight, r.duration_ms, r.distance_mm),
-        (
-            reference.weight,
-            reference.duration_ms,
-            reference.distance_mm
-        )
+        (cell.weight, cell.ms, cell.mm)
     );
-    let coords: Vec<Coord> = graph.vertices().iter().map(|p| p.coord).collect();
-    let all: Vec<usize> = (0..coords.len()).collect();
-    let (a, b) = (
-        merged.matrix(&coords, &all, &all, 0.).unwrap(),
-        unmerged.matrix(&coords, &all, &all, 0.).unwrap(),
-    );
-    for (i, (ra, rb)) in a.cells.iter().zip(&b.cells).enumerate() {
-        for (j, (ca, cb)) in ra.iter().zip(rb).enumerate() {
-            assert_eq!(ca.cost, cb.cost, "{i}->{j}");
-        }
-    }
-    assert_eq!(a.cells[0][5].cost.unwrap().weight, r.weight);
 }
 
 /// A track saves time here, but a car takes the paved road round unless nothing else connects.
@@ -792,4 +784,81 @@ fn cars_keep_off_tracks_where_a_paved_road_serves() {
     assert_eq!(ways(&g, Mode::Bike, s, e), [1]);
     let (g, s, e) = graph(false);
     assert_eq!(ways(&g, Mode::Car, s, e), [1]);
+}
+
+/// Two 111 m roads end to end, with `controls` on the vertex between them and the second
+/// road leaving towards (`x`, `y`). Returns the car's time lost there, in ms.
+fn lost(controls: u8, x: i32, y: i32, back: bool) -> u64 {
+    let mut b = GraphBuilder::default();
+    let a = vertex(&mut b, 1, 0, 0);
+    let at = |x, y| Coord {
+        lat_e7: y,
+        lon_e7: x,
+    };
+    let m = b.vertex(2, at(10_000, 0), ALL | controls).unwrap();
+    let z = vertex(&mut b, 3, 10_000 + x, y);
+    street(&mut b, a, m, 1);
+    street(&mut b, m, z, 2);
+    let g = b.build().unwrap();
+    let (from, to) = if back { (z, a) } else { (a, z) };
+    let car = g.route_vertices(from, to, Mode::Car).unwrap();
+    // The same roads by bike take as long, without the waits.
+    let bike = g.route_vertices(from, to, Mode::Bike).unwrap();
+    assert_eq!(car.weight, car.duration_ms);
+    car.duration_ms - bike.duration_ms
+}
+
+#[test]
+fn turns_lights_and_stop_signs_take_time() {
+    use access::{LIGHT, STOP};
+    assert_eq!(lost(0, 10_000, 0, false), 0);
+    assert_eq!(lost(0, 10_000, 7000, false), 0, "a 35 degree bend");
+    assert_eq!(lost(0, 0, -10_000, false), 3000, "right");
+    assert_eq!(lost(0, 0, 10_000, false), 6000, "left");
+    assert_eq!(lost(0, 0, 10_000, true), 3000, "the same left, back");
+    let both = LIGHT[0] | LIGHT[1];
+    assert_eq!(lost(both, 10_000, 0, false), 15_000);
+    assert_eq!(lost(both, 0, 10_000, false), 21_000, "left at a light");
+    // Facing one way only.
+    assert_eq!(lost(STOP[0], 10_000, 0, false), 8000);
+    assert_eq!(lost(STOP[0], 10_000, 0, true), 0);
+    assert_eq!(lost(STOP[1], 10_000, 0, true), 8000);
+}
+
+/// Both carriageways of a boulevard have a light. Crossing them is one wait; the next
+/// junction down the road is another.
+#[test]
+fn lights_of_one_junction_count_once_and_survive_saving() {
+    let light = access::LIGHT[0] | access::LIGHT[1];
+    let mut b = GraphBuilder::default();
+    let mut v = |id, x, pass| {
+        let coord = Coord {
+            lat_e7: 0,
+            lon_e7: x,
+        };
+        b.vertex(id, coord, pass).unwrap()
+    };
+    let near = v(2, 10_000, ALL | light);
+    let far = v(3, 12_000, ALL | light);
+    let next = v(4, 30_000, ALL | light);
+    let (a, z) = (v(1, 0, ALL), v(5, 40_000, ALL));
+    for (way, pair) in [a, near, far, next, z].windows(2).enumerate() {
+        street(&mut b, pair[0], pair[1], way as i64 + 1);
+    }
+    let lost = |g: &Graph| {
+        let ms = |mode| g.route_vertices(a, z, mode).unwrap().duration_ms;
+        ms(Mode::Car) - ms(Mode::Bike)
+    };
+    let mut g = b.build().unwrap();
+    assert_eq!(lost(&g), 30_000);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lights.rr");
+    g.save(&path).unwrap();
+    let saved = Graph::open(&path).unwrap();
+    assert_eq!((saved.format_version(), lost(&saved)), (3, 30_000));
+    // RR v2 has the same layout, so graphs built before lights were kept still open.
+    g.data.uncontrolled = true;
+    g.save(&path).unwrap();
+    assert_eq!(Graph::open(&path).unwrap().format_version(), 2);
+    assert_eq!(size_of::<Segment>(), 48);
 }

@@ -179,7 +179,7 @@ fn answers_equal_the_cli_and_errors_map_to_status_codes() {
 
     let (status, health) = server.call("GET", "/health", "");
     assert_eq!((status, health["status"].as_str()), (200, Some("ok")));
-    assert_eq!(health["graph_format"], 2);
+    assert_eq!(health["graph_format"], 3);
     assert_eq!(health["graph"], "graph");
 
     // The prebuilt default policy and the CLI's fresh one give the same answer.

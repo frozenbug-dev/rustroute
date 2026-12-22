@@ -5,10 +5,15 @@ use std::collections::BTreeMap;
 /// Speeds in km/h when an explicit grant opens a normally closed road class.
 pub(crate) const GRANTED_KPH: [u8; 3] = [10, 10, 5];
 
+/// Bits above the mode mask of a vertex: a traffic light, and a stop sign, facing traffic
+/// that arrives along its way's direction, and against it.
+pub(crate) const LIGHT: [u8; 2] = [1 << 3, 1 << 4];
+pub(crate) const STOP: [u8; 2] = [1 << 5, 1 << 6];
+
 pub type Facts = BTreeMap<String, String>;
 
-/// The share of the speed limit a car averages, in percent. Bends, slower vehicles, junctions
-/// and lights keep the average below the limit; driving exactly at it made long trips 10-21 %
+/// The share of the speed limit a car averages, in percent. Bends, slower vehicles and
+/// joining traffic keep the average below the limit; driving exactly at it made long trips 10-21 %
 /// too short against OSRM (which uses the same share) and Valhalla.
 const LIMIT_PERCENT: u32 = 80;
 
@@ -295,6 +300,23 @@ impl<'a> Tags<'a> {
                 _ => Mode::Bike.bit() | Mode::Walk.bit(),
             },
             Some(_) => 0,
+        }
+    }
+
+    /// Traffic lights and stop signs on a node, as the [`LIGHT`] and [`STOP`] bits of the vertex.
+    /// Mappers put them on the approach they face, `forward` or `backward` along the way. One
+    /// with no direction holds traffic both ways. Lights of pedestrian crossings are left out:
+    /// most stand metres from a junction's own light and would count the same stop twice.
+    pub fn controls(self) -> u8 {
+        let (bits, key) = match self.get("highway") {
+            Some("traffic_signals") => (LIGHT, "traffic_signals:direction"),
+            Some("stop") => (STOP, "direction"),
+            _ => return 0,
+        };
+        match self.get(key).or_else(|| self.get("direction")) {
+            Some("forward") => bits[0],
+            Some("backward") => bits[1],
+            _ => bits[0] | bits[1],
         }
     }
 
@@ -681,6 +703,17 @@ mod tests {
         assert_eq!(Tags(&banned).speeds(), Some([[0, 0, 5], [0, 0, 5]]));
         let sidewalk = [("highway", "footway"), ("footway", "sidewalk")];
         assert_eq!(Tags(&sidewalk).speeds(), Some([[0, 0, 5], [0, 0, 5]]));
+    }
+    #[test]
+    fn controls_face_the_tagged_direction() {
+        let light = ("highway", "traffic_signals");
+        assert_eq!(Tags(&[light]).controls(), LIGHT[0] | LIGHT[1]);
+        let backward = [light, ("traffic_signals:direction", "backward")];
+        assert_eq!(Tags(&backward).controls(), LIGHT[1]);
+        let stop = [("highway", "stop"), ("direction", "forward")];
+        assert_eq!(Tags(&stop).controls(), STOP[0]);
+        let crossing = [("highway", "crossing"), ("crossing", "traffic_signals")];
+        assert_eq!(Tags(&crossing).controls(), 0);
     }
     #[test]
     fn barrier_exceptions() {

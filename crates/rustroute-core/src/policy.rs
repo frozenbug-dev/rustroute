@@ -4,6 +4,7 @@ use crate::{
     access::{self, Access, Facts, Tags},
     live::Live,
     profile::{self, Metric, Program, Turn},
+    turn_angle,
     turns::Turns,
 };
 use anyhow::{Result, ensure};
@@ -86,6 +87,22 @@ pub struct Rejection {
 /// Weight added when a car turns back on the same road at a junction or dead end. A
 /// preference, not a delay: OSRM's car profile uses the same 20 s.
 const U_TURN_PENALTY_MS: u64 = 20_000;
+
+/// Average wait of a car at a traffic light, counting the times it is green.
+const LIGHT_MS: u64 = 15_000;
+/// A light this soon after another belongs to the same junction, usually the far side of a
+/// dual carriageway, and is crossed on the same green.
+const SAME_LIGHT_MM: u32 = 60_000;
+/// Stopping at a stop sign, looking and setting off again.
+const STOP_MS: u64 = 8_000;
+/// Slowing down for a right turn.
+const RIGHT_TURN_MS: u64 = 3_000;
+/// Slowing down for a left turn and giving way to oncoming traffic, or turning back.
+const LEFT_TURN_MS: u64 = 6_000;
+/// Bends below 45 degrees are not turns. In 1/128 turns.
+const TURN_ANGLE: i32 = 16;
+/// From 150 degrees either way, a turn back. In 1/128 turns.
+const SHARP_ANGLE: i32 = 54;
 
 #[derive(Debug)]
 pub(super) enum Denied {
@@ -593,16 +610,43 @@ impl Policy<'_> {
         }
     }
 
-    /// Whether the incoming arc changes what a vertex arrival may do next. Only the car's
-    /// U-turn rule does so while arrivals are merged; see [`Policy::merge_arrivals`].
-    pub(super) fn turns_back_by_rule(&self) -> bool {
-        self.mode == Mode::Car
+    /// Time a car loses between `prev` and `arc`: a light or stop sign at the end of `prev`,
+    /// and the turn itself. Depends on nothing else, so matrices and routes agree.
+    fn junction_delay(&self, prev: ArcId, arc: ArcId) -> u64 {
+        if self.mode != Mode::Car {
+            return 0;
+        }
+        let from = self.graph.segment(prev);
+        let angle = turn_angle(from, prev.reverse(), self.graph.segment(arc), arc.reverse());
+        let turn = match angle {
+            TURN_ANGLE..SHARP_ANGLE => RIGHT_TURN_MS,
+            _ if angle.abs() >= TURN_ANGLE => LEFT_TURN_MS,
+            _ => 0,
+        };
+        let (tail, head) = from.ends(prev.reverse());
+        let faces = |v: VertexId, sign: [u8; 2]| {
+            self.graph.vertices()[v.0 as usize].pass & sign[usize::from(prev.reverse())] != 0
+        };
+        let control = if faces(head, access::LIGHT) {
+            let same = from.length_mm < SAME_LIGHT_MM && faces(tail, access::LIGHT);
+            if same { 0 } else { LIGHT_MS }
+        } else if faces(head, access::STOP) {
+            STOP_MS
+        } else {
+            0
+        };
+        turn + control
     }
 
-    /// With no active restriction prefix, only a turn rule or live turn effect
-    /// distinguishes two incoming roads. Keep full arc labels for predictions.
-    /// The car's U-turn rule is handled by keeping a second arrival per vertex.
+    /// With no active restriction prefix, two arrivals at a vertex have the same legal
+    /// continuations at the same cost. Not for a car, whose turns take time.
     pub(super) fn merge_arrivals(&self) -> bool {
+        self.mode != Mode::Car && self.turns_are_free()
+    }
+
+    /// Whether no profile rule, live effect or departure time makes the cost of a road
+    /// itself depend on the road before it.
+    fn turns_are_free(&self) -> bool {
         self.program.turns == [0; 4]
             && self.prediction.is_none()
             && self
@@ -623,7 +667,7 @@ impl Policy<'_> {
     /// After crossing a public waypoint in a given direction, future costs
     /// are independent of its approach unless a longer restriction can span it.
     pub(super) fn via_directions(&self, id: SegmentId) -> Option<[bool; 2]> {
-        if !self.merge_arrivals() || self.turns().via(id) {
+        if !self.turns_are_free() || self.turns().via(id) {
             return None;
         }
         let mut open = [false; 2];
@@ -735,6 +779,9 @@ impl Policy<'_> {
             .apply(mask, base)
             .ok_or(Denied::Profile(mask))?;
         metric.penalty += u_turn;
+        if let Some(prev) = approach.junction() {
+            metric.delay += self.junction_delay(prev, arc);
+        }
         if pushing {
             if !incoming.is_some_and(|p| self.pushes(p)) {
                 metric.penalty += self.push.map_or(0, |p| u64::from(p.dismount_ms));
@@ -769,9 +816,7 @@ impl Policy<'_> {
     ) -> Result<(Metric, u32, Phase), Denied> {
         // The vast majority of roads cannot start a restriction. An active
         // prefix must always be checked, even on an otherwise ordinary road.
-        let next = if history == 0
-            && !self.graph.segment(arc).restriction_start[usize::from(arc.reverse())]
-        {
+        let next = if history == 0 && !self.graph.segment(arc).starts_restriction(arc.reverse()) {
             0
         } else {
             self.turns()

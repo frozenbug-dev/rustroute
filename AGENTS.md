@@ -71,7 +71,7 @@ Then open e.g. `http://127.0.0.1:8090/?graph=romania&mode=car&a=21.2809,46.1691&
 **rustroute terms**
 
 - **Mode.** Car, bike or walk.
-- **Graph / RR file.** The routing network rustroute builds from a PBF. Saved as an `.rr` file (format "RR v2"), loaded into memory to answer queries.
+- **Graph / RR file.** The routing network rustroute builds from a PBF. Saved as an `.rr` file (format "RR v3"), loaded into memory to answer queries.
 - **Vertex.** A point where roads meet (or end).
 - **Segment.** A piece of road between two vertices, with its shape (the points it passes through).
 - **Arc.** A segment in one direction. Every segment has two possible arcs, forward and reverse; a one-way street only has one usable arc.
@@ -152,7 +152,7 @@ Most changes happen here. The modules, grouped by what they are for:
 
 - **Graph and storage**: the data structure everything else reads.
   - `lib.rs`: `Graph` and `GraphBuilder`, plus the basic types: `Coord` (longitude and latitude as integers in 1e-7 degrees, "E7"), `Mode`, `VertexId`, `SegmentId`, `ArcId`, and the table `Limits` and `Capacity`.
-  - `storage.rs`: reads and writes RR files (v2, plus the old v1 reader).
+  - `storage.rs`: reads and writes RR files (v3, plus readers for v2 and the old v1).
 - **Access and costing**: *access* decides which arcs and turns a mode may use; *costing* decides how long each takes and how much it weighs in the search.
   - `access.rs`: OSM access tags (`access::hierarchy`), barriers such as gates and kerbs, and `Tags::facts()`, the tags kept in the graph.
   - `condition.rs`: conditional tags (`access:conditional`, …) evaluated for one moment and one vehicle.
@@ -312,8 +312,8 @@ Read the section for the part you are changing.
 ### Graph and storage
 
 - The build sorts node references by node, then way, then position in the way. Turn restriction resolution relies on the resulting segments being grouped in ascending way ID order. Keep the original inclusive reference positions.
-- A segment's two arcs have IDs `2 * segment + reverse`. An all-zero speed row means that arc does not exist. Speeds are km/h for every mode. RR v2 rows only say which arcs *could* exist; always ask `Graph::policy` for actual access, speeds and profile rules. Source stations always increase in OSM reference order.
-- RR v2 is little endian and ends with a CRC32 of everything before it. Keep the v1 reader working for static routes. Validate input before indexing, keep publication atomic, and bump the format version for incompatible changes. Because publication writes a temporary file next to the target, `-o /dev/null` fails; write to a real directory.
+- A segment's two arcs have IDs `2 * segment + reverse`. An all-zero speed row means that arc does not exist. Speeds are km/h for every mode. RR rows only say which arcs *could* exist; always ask `Graph::policy` for actual access, speeds and profile rules. Source stations always increase in OSM reference order.
+- RR v3 is little endian and ends with a CRC32 of everything before it. It equals v2 except that a vertex's pass byte also holds traffic lights and stop signs (`access::LIGHT`, `access::STOP`), decided at build time. Keep the v2 reader working, and the v1 reader for static routes. Validate input before indexing, keep publication atomic, and bump the format version for incompatible changes. Because publication writes a temporary file next to the target, `-o /dev/null` fails; write to a real directory.
 - `GraphBuilder::with_limits` lowers table capacities for tests. A capacity error must name the table that overflowed. `validate` reports `capacity`. Read `docs/scale.md` before changing table widths.
 
 ### Search, matrices and exports
@@ -321,6 +321,7 @@ Read the section for the part you are changing.
 - A search state holds the incoming arc, the longest active turn restriction prefix and the destination-access phase. Minimise weight, then duration, then distance. Suffix links keep overlapping restrictions correct.
 - Routes, matrices and exports all go through `Policy::transition`. Matrices use `Policy::explore` with many targets. Keep a single search implementation so matrix cells equal routes.
 - Routes run A\* (`search.rs`, `Potential`). The potential uses the policy's top speed, the profile's largest speed factor and smallest weight factor. The bike's facility bias and the pedestrian's walk bias (`policy.rs`, `bias`, `walk_bias`) must never go below 1. Matrices stay on Dijkstra.
+- Turn times, lights and stop signs are charged in `Policy::junction_delay`, for cars only. They depend on the incoming arc, so `merge_arrivals` must stay off for cars.
 - Every search takes a `Cancel` (a deadline and a flag) and checks it every 4,096 settled states.
 - Keep the schema 1 contracts in `schemas/` in line with the CLI and the integration tests.
 

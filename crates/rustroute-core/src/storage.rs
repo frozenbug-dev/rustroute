@@ -1,4 +1,4 @@
-//! RR v2, with a legacy v1 reader. Little endian, with a CRC of everything before the trailer.
+//! RR v3, with readers for v2 (no traffic lights or stop signs) and legacy v1. Little endian, with a CRC of everything before the trailer.
 //! Derived tables (CSR, spatial index, turn automaton) are rebuilt on open.
 use super::{
     ArcId, Coord, Diagnostics, Graph, GraphBuilder, Restriction, SegmentId, Span, VertexId,
@@ -10,7 +10,7 @@ use std::path::Path;
 use tempfile::NamedTempFile;
 
 const MAGIC: &[u8; 8] = b"RUSTROUT";
-pub(super) const VERSION: u32 = 2;
+pub(super) const VERSION: u32 = 3;
 const MAX_RECORD: u32 = 1 << 20;
 
 // Only interned tag sets and sparse conditional records use length-prefixed JSON.
@@ -176,11 +176,12 @@ impl Graph {
         ensure!(&bytes::<8>(&mut r)? == MAGIC, "expected rustroute graph");
         let version = number(&mut r)?;
         ensure!(
-            matches!(version, 1 | VERSION),
+            matches!(version, 1 | 2 | VERSION),
             "unsupported graph version {version}"
         );
         let mut b = GraphBuilder {
             legacy: version == 1,
+            uncontrolled: version == 2,
             source_sha256: bytes(&mut r)?,
             diagnostics: Diagnostics {
                 missing_refs: u64::from_le_bytes(bytes(&mut r)?),

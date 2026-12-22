@@ -17,7 +17,7 @@ Release build on one Linux host with 32 threads and 61 GB of memory. Sort budget
 | Cold CLI city route (open, verify, index, search) | 1.3–1.4 s, 730 MB | 18.6 s, 9.1 GB |
 | `serve` resident (Germany: ready after 22 s) | 710 MB with live data | 10.4 GB |
 | Warm city route (server) | 5–12 ms (Bucharest) | 20–25 ms (Berlin) |
-| Long car route, A* search only | 0.58 s warm in `serve`, 1.05 M states settled (Bucharest–Cluj) | 5.3 s (Cologne–Hamburg, 438 km), 8.6–9.2 s (Berlin–Munich, 640 km) |
+| Long car route, A* search only | 0.79 s warm in `serve`, 1.32 M states settled (Bucharest–Cluj) | 5.3 s (Cologne–Hamburg, 438 km), 8.6–9.2 s (Berlin–Munich, 640 km) |
 | Berlin–Munich, Dijkstra | | 29.6 M states settled against 10.7 M for A*, 18.3 GB peak against 11.1 GB |
 
 A* and Dijkstra returned identical weights for every Germany pair. A route between two points that are not connected (car snapped onto an island, without `connected`) explores the whole component before reporting `no_path`: 31 s on Germany. Use connected snapping, or a deadline, in services.
@@ -48,7 +48,7 @@ Where it came from:
 - **Matrices.** Search scratch starts sparse and becomes a dense per-arc array only once a search grows past an eighth of the graph, instead of allocating about 92 MiB for every search. Targets are indexed by vertex and segment instead of scanned at every settled state, and duplicate sources are priced once.
 - **Live matching.** Observations find their way's segments and their junction node by binary search over the importer's way and node order, instead of scanning the whole segment table.
 
-Forbidding cars to turn back mid-street (see `policies.md`) later took back part of this for long car routes: without a free U-turn, a vertex where the road just continues can be reached from either side with different futures, so it holds two labels. The search keeps them exact, and the costs did not change, but Bucharest–Cluj settles 1.05 M states in 0.58 s and the 60 km route takes 73 ms. City routes stay at 0.94 ms. Contracting chains of such vertices, or a prepared search, would recover it.
+Cars later gave this sharing up. Turns, traffic lights and the ban on turning back mid-street (see `policies.md`) make the next step depend on the road a car arrives by, so its search holds one label per arc instead of one per vertex. Bucharest–Cluj settles 1.32 M states in 0.79 s and the 60 km route takes 96 ms, while a city route takes 0.75 ms. Bikes and walkers still share labels. The bearings and controls themselves cost no memory: they sit in spare bits of the segment and vertex rows. Contracting chains of vertices where the road just continues, or a prepared search, would recover the time.
 
 Cold CLI routes are unchanged at 1.35–1.4 s and about 730 MB. The `serve` process is about 20 MB larger once ready (717 against 697 MB), from the per-mode default classes it now keeps.
 

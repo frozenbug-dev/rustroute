@@ -24,7 +24,7 @@ pub struct BuildOptions<'a> {
     pub strict: bool,
 }
 
-// Node row [id, NODE, packed coordinates, pass mask]. Reference rows sort
+// Node row [id, NODE, packed coordinates, pass mask and controls]. Reference rows sort
 // immediately after it as [node, way, index, class ID + forced split flag].
 const NODE: i64 = i64::MIN;
 const SPLIT: i64 = 1 << 48;
@@ -59,7 +59,8 @@ impl Import<'_> {
             if tags.contextual() {
                 self.builder.contextual_node(id, tags.facts());
             }
-            tags.pass()
+            // A control keeps its node as a vertex, since it is no longer a plain `ALL`.
+            tags.pass() | tags.controls()
         };
         self.nodes
             .push([id, NODE, pack(lat, lon), i64::from(pass)], &mut self.stats)
