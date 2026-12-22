@@ -1,4 +1,4 @@
-# Martin config for the viewer's "rustile" base (see compose.yaml). Mount tiles/ at /styles
+# Martin config for the viewer's local bases (see compose.yaml). Mount tiles/ at /styles
 # and data/out/ (holding streets.mbtiles, built by `mise run tiles:build`) at /data.
 web_ui: enable-for-all
 mbtiles:
@@ -7,6 +7,8 @@ mbtiles:
 styles:
   paths:
     - /styles/streets.json
+    - /styles/reroute-light.json
+    - /styles/reroute-dark.json
   rendering: true
 sprites:
   paths:

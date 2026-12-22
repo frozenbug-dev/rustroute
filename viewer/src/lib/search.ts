@@ -22,7 +22,7 @@ export interface Search {
   overlay?: string
   /** A custom MapLibre style URL (absolute source URLs). */
   style?: string
-  /** Martin base URL for the rustile base (default: RUSTROUTE_TILES, else this host on :3001). */
+  /** Martin base URL for local maps (default: RUSTROUTE_TILES, else this host on :3001). */
   martin?: string
 }
 

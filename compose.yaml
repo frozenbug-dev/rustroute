@@ -1,4 +1,4 @@
-# The viewer's "rustile" base map: street tiles built with the rustile image, served by Martin.
+# The viewer's local base maps use one rustile archive served by Martin.
 # Nothing outside this repository is needed. `mise run tiles:build` builds
 # data/out/streets.mbtiles from data/in/<region>.osm.pbf; `mise run tiles` serves it on :3001
 # with the style and sprites in tiles/.

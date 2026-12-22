@@ -97,6 +97,8 @@ function Viewer() {
   const style = useQuery({
     queryKey: ['style', base, search.style, martin],
     queryFn: () => (search.style ? Promise.resolve({ style: search.style, warning: undefined }) : loadStyle(base, martin)),
+    // Keep the map mounted so switching bases preserves the camera and route.
+    placeholderData: keepPreviousData,
     enabled: config.isFetched,
     staleTime: Infinity,
   })
@@ -438,8 +440,8 @@ function Viewer() {
       </aside>
 
       <div className="controls">
-        <Segmented label="Base map" className="bases" value={base} onChange={(v) => setSearch({ base: v })}
-          options={(search.style ? ['custom'] : Object.keys(BASES)).map((b) => ({ id: b, label: b }))} />
+        <Picker label="Base map" compact className="bases" value={base} onChange={(v) => setSearch({ base: v })}
+          options={search.style ? ['custom'] : Object.keys(BASES)} />
         <div className="card options">
           <h2 className="eyebrow">Layers</h2>
           {hasLive ? (

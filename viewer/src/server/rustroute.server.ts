@@ -8,7 +8,7 @@
 //   RUSTROUTE_PUBLIC_API  the same servers as the browser reaches them, in the same order, for
 //                         the API docs' requests (default: RUSTROUTE_SERVE)
 //   RUSTROUTE_TILES       Martin's URL as the browser reaches it (default: this host on :3001)
-//   RUSTROUTE_BASE        the default base map: rustile, positron or liberty (default rustile)
+//   RUSTROUTE_BASE        rustile (default), reroute-light, reroute-dark, positron or liberty
 //   RUSTROUTE_OUT         where review reports are written and overlays read (default ../data/out)
 //   RUSTROUTE_SEARCH      the open-geocode server the browser asks for addresses (default
 //                         https://search.frozenbug.dev; empty turns address search off)

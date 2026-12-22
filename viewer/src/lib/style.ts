@@ -1,7 +1,10 @@
 import type { StyleSpecification } from 'maplibre-gl'
 
+// Local bases use their Martin name. Remote bases point to a complete style URL.
 export const BASES: Record<string, string> = {
   rustile: 'rustile', // positron plus rustile's z15 street detail, built below
+  'reroute-light': 'reroute-light',
+  'reroute-dark': 'reroute-dark',
   positron: 'https://tiles.openfreemap.org/styles/positron',
   liberty: 'https://tiles.openfreemap.org/styles/liberty',
 }
@@ -14,14 +17,17 @@ function prefixImages(value: unknown, names: Set<string>): unknown {
   return Array.isArray(value) ? value.map((v) => prefixImages(v, names)) : value
 }
 
+async function martinStyle(martin: string, name: string): Promise<StyleSpecification> {
+  const response = await fetch(`${martin}/style/${name}`)
+  if (!response.ok) throw new Error(`Martin answered ${response.status}`)
+  return response.json()
+}
+
 /** Positron with rustile's street layers (from Martin, see compose.yaml) under its labels. */
 async function rustileStyle(martin: string): Promise<StyleSpecification> {
   const [base, streets] = await Promise.all([
     fetch(BASES.positron).then((r) => r.json() as Promise<StyleSpecification>),
-    fetch(`${martin}/style/streets`).then((r) => {
-      if (!r.ok) throw new Error(`Martin answered ${r.status}`)
-      return r.json() as Promise<StyleSpecification>
-    }),
+    martinStyle(martin, 'streets'),
   ])
   const catalog = await fetch(`${martin}/catalog`).then((r) => r.json())
   const names = new Set<string>(Object.values(catalog.sprites ?? {}).flatMap((s) => (s as { images: string[] }).images))
@@ -44,10 +50,10 @@ async function rustileStyle(martin: string): Promise<StyleSpecification> {
 }
 
 export async function loadStyle(name: string, martin: string): Promise<{ style: string | StyleSpecification; warning?: string }> {
-  if (name !== 'rustile') return { style: BASES[name] ?? name }
+  if (BASES[name] !== name) return { style: BASES[name] ?? name }
   try {
-    return { style: await rustileStyle(martin) }
+    return { style: await (name === 'rustile' ? rustileStyle(martin) : martinStyle(martin, name)) }
   } catch (err) {
-    return { style: BASES.positron, warning: `rustile base: ${(err as Error).message}. Build and serve the street tiles with \`mise run tiles:build\` and \`mise run tiles\`.` }
+    return { style: BASES.positron, warning: `${name} base: ${(err as Error).message}. Build and serve the street tiles with \`mise run tiles:build\` and \`mise run tiles\`.` }
   }
 }

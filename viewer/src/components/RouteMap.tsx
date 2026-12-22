@@ -66,7 +66,11 @@ interface Props {
 
 export function RouteMap(p: Props) {
   const [hover, setHover] = useState<{ index: number; text: string } | null>(null)
-  const color = p.route ? MODE_COLOR[p.route.mode] : '#333'
+  const metadata = typeof p.mapStyle === 'object' ? p.mapStyle?.metadata : null
+  const routeBlue = metadata && typeof metadata === 'object' && 'reroute:route-color' in metadata
+    ? metadata['reroute:route-color'] : undefined
+  const modeColor = p.route ? MODE_COLOR[p.route.mode] : '#333'
+  const color = p.route?.mode === 'car' && typeof routeBlue === 'string' ? routeBlue : modeColor
 
   const arcFeatures = useMemo(() => ({
     type: 'FeatureCollection' as const,
