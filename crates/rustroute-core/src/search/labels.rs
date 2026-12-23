@@ -60,30 +60,88 @@ pub(super) trait Backtrack: Labels {
     fn label(&self, key: Key, limit_mm: u64) -> &Label;
 }
 
-impl Labels for HashMap<Key, Label> {
-    fn offer(&mut self, to: Key, cost: Cost, previous: State, step: Option<Step>) -> bool {
-        match self.entry(to) {
-            Entry::Vacant(slot) => {
-                slot.insert(Label::new(cost, previous, step));
-            }
-            Entry::Occupied(mut slot) => {
-                let old = slot.get();
-                // The heap would settle the smaller arc first on a tie. Never
-                // rewrite a settled tie, which could create a zero-cost cycle.
-                let tie = !old.settled
-                    && matches!(to, Key::Vertex(..))
-                    && step.map(|s| s.arc) < old.span.map(|s| s.0);
-                if cost > old.cost || cost == old.cost && !tie {
-                    return false;
-                }
-                slot.insert(Label::new(cost, previous, step));
-            }
+impl Key {
+    // A search always uses either vertex or arc keys for ordinary arrivals.
+    fn slot(self) -> Option<u32> {
+        match self {
+            Key::Vertex(v, Phase::Public, 0, false) => Some(v.0),
+            Key::Exact(State::Arrival(arc, 0, Phase::Public, 0)) => Some(arc.0),
+            _ => None,
         }
+    }
+}
+
+/// Only the lookup table needs spare buckets and a second allocation as it grows.
+/// Keep the much larger predecessor records in pages, one per reached state.
+#[derive(Default)]
+pub(super) struct RouteLabels {
+    index: HashMap<u32, u32>,
+    pages: Vec<Vec<Label>>,
+    // Restriction prefixes, via points and other states without a single slot.
+    special: HashMap<Key, Label>,
+}
+
+/// A small request grows just its first page.
+const PAGE: usize = 1024;
+
+impl RouteLabels {
+    fn lookup(&mut self, key: Key) -> &mut Label {
+        if let Some(slot) = key.slot() {
+            let i = self.index[&slot] as usize;
+            &mut self.pages[i / PAGE][i % PAGE]
+        } else {
+            self.special.get_mut(&key).expect("queued label")
+        }
+    }
+}
+
+impl Labels for RouteLabels {
+    fn offer(&mut self, to: Key, cost: Cost, previous: State, step: Option<Step>) -> bool {
+        let new = Label::new(cost, previous, step);
+        let old = if let Some(slot) = to.slot() {
+            // At most one index per distinct u32 slot, so a new entry always fits.
+            let i = self.index.len();
+            match self.index.entry(slot) {
+                Entry::Vacant(entry) => {
+                    entry.insert(i as u32);
+                    if i.is_multiple_of(PAGE) {
+                        self.pages.push(if i == 0 {
+                            Vec::new()
+                        } else {
+                            Vec::with_capacity(PAGE)
+                        });
+                    }
+                    self.pages[i / PAGE].push(new);
+                    return true;
+                }
+                Entry::Occupied(entry) => {
+                    let i = *entry.get() as usize;
+                    &mut self.pages[i / PAGE][i % PAGE]
+                }
+            }
+        } else {
+            match self.special.entry(to) {
+                Entry::Vacant(entry) => {
+                    entry.insert(new);
+                    return true;
+                }
+                Entry::Occupied(entry) => entry.into_mut(),
+            }
+        };
+        // The heap would settle the smaller arc first on a tie. Never
+        // rewrite a settled tie, which could create a zero-cost cycle.
+        let tie = !old.settled
+            && matches!(to, Key::Vertex(..))
+            && step.map(|s| s.arc) < old.span.map(|s| s.0);
+        if cost > old.cost || cost == old.cost && !tie {
+            return false;
+        }
+        *old = new;
         true
     }
 
     fn settle(&mut self, key: Key, state: State, cost: Cost) -> bool {
-        let label = self.get_mut(&key).expect("queued label");
+        let label = self.lookup(key);
         if label.cost != cost || label.settled {
             return false;
         }
@@ -97,9 +155,14 @@ impl Labels for HashMap<Key, Label> {
     }
 }
 
-impl Backtrack for HashMap<Key, Label> {
+impl Backtrack for RouteLabels {
     fn label(&self, key: Key, _: u64) -> &Label {
-        &self[&key]
+        if let Some(slot) = key.slot() {
+            let i = self.index[&slot] as usize;
+            &self.pages[i / PAGE][i % PAGE]
+        } else {
+            &self.special[&key]
+        }
     }
 }
 
@@ -177,19 +240,10 @@ impl Lean {
         self.goals.resize(targets, None);
     }
 
-    // A search always uses either vertex or arc keys for ordinary arrivals.
-    fn slot(key: Key) -> Option<u32> {
-        match key {
-            Key::Vertex(v, Phase::Public, 0, false) => Some(v.0),
-            Key::Exact(State::Arrival(arc, 0, Phase::Public, 0)) => Some(arc.0),
-            _ => None,
-        }
-    }
-
     fn promote(&mut self) {
         self.dense.resize(self.slots, UNSET);
         for (key, cost) in std::mem::take(&mut self.sparse) {
-            if let Some(i) = Self::slot(key) {
+            if let Some(i) = key.slot() {
                 self.dense[i as usize] = cost;
                 self.touched.push(i);
             } else {
@@ -213,7 +267,7 @@ impl Labels for Lean {
             self.promote();
         }
         let old = if !self.dense.is_empty()
-            && let Some(i) = Self::slot(key)
+            && let Some(i) = key.slot()
         {
             let slot = &mut self.dense[i as usize];
             if *slot == UNSET {
@@ -234,11 +288,45 @@ impl Labels for Lean {
         if let Key::Exact(State::Goal(i)) = key {
             self.goals[i as usize] == Some(cost)
         } else if !self.dense.is_empty()
-            && let Some(i) = Self::slot(key)
+            && let Some(i) = key.slot()
         {
             self.dense[i as usize] == cost
         } else {
             self.sparse.get(&key) == Some(&cost)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels_survive_page_growth_reopening_and_overlapping_arc_histories() {
+        let mut labels = RouteLabels::default();
+        let arrival = |i, h| State::Arrival(ArcId(i), h, Phase::Public, 0);
+        let cost = |weight| Cost {
+            weight,
+            ..Cost::default()
+        };
+        for i in 0..(2 * PAGE + 3) as u32 {
+            let key = Key::Exact(arrival(i, 0));
+            assert!(labels.offer(key, cost(u64::from(i)), State::Start, None));
+        }
+        let a = arrival(PAGE as u32, 0);
+        let key = Key::Exact(a);
+        let restricted = Key::Exact(arrival(PAGE as u32, 1));
+        assert!(labels.offer(restricted, cost(20), a, None));
+        assert!(labels.settle(key, a, cost(PAGE as u64)));
+        assert!(labels.offer(key, cost(7), arrival(1, 0), None));
+        assert!(!labels.settle(key, a, cost(PAGE as u64)));
+        assert!(labels.settle(key, a, cost(7)));
+        assert!(!labels.settle(key, a, cost(7)));
+        assert_eq!(labels.label(key, u64::MAX).previous, arrival(1, 0));
+        assert_eq!(labels.label(restricted, u64::MAX).cost, cost(20));
+        assert_eq!(
+            labels.label(Key::Exact(arrival(1, 0)), u64::MAX).cost,
+            cost(1)
+        );
     }
 }

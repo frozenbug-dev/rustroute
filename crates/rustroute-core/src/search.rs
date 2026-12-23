@@ -5,7 +5,7 @@ mod potential;
 mod targets;
 
 pub(super) use labels::Lean;
-use labels::{Backtrack, Bounded, Key, Labels};
+use labels::{Backtrack, Bounded, Key, Labels, RouteLabels};
 pub(super) use targets::Targets;
 
 pub(super) use potential::Bounds;
@@ -18,10 +18,7 @@ use super::{
 };
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
-use std::{
-    cmp::Reverse,
-    collections::{BinaryHeap, HashMap},
-};
+use std::{cmp::Reverse, collections::BinaryHeap};
 
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -376,7 +373,7 @@ impl Policy<'_> {
         cancel: &Cancel,
     ) -> Result<Route> {
         let potential = Potential::new(self, to);
-        let mut search = Search::new(HashMap::new(), potential);
+        let mut search = Search::new(RouteLabels::default(), potential);
         let (settled, found) = self.explore(&mut search, from, &Targets::One(to), cancel)?;
         if found == 0 {
             bail!(RouteError::NoPath)

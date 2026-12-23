@@ -13,6 +13,7 @@ mod profile;
 mod search;
 pub mod section;
 mod spatial;
+mod spatial_index;
 mod speed_limits;
 mod storage;
 #[cfg(test)]
@@ -257,6 +258,7 @@ pub struct GraphBuilder {
     // Read from RR v2, whose vertices carry no traffic lights or stop signs.
     uncontrolled: bool,
     limits: Limits,
+    tags: access::TagPool,
     classes: Vec<(Facts, Speeds)>,
     nodes: std::collections::BTreeMap<i64, Facts>,
     vertices: Vec<Vertex>,
@@ -286,14 +288,20 @@ impl GraphBuilder {
     }
 
     /// Class zero is reserved for unclassified, manually constructed segments.
-    pub fn add_class(&mut self, facts: Facts) -> Result<u32> {
+    pub fn add_class(&mut self, mut facts: Facts) -> Result<u32> {
         let speeds = access::Tags(&access::pairs(&facts))
             .potential()
             .context("unroutable road class")?;
         capacity("road class", self.classes.len(), self.limits.classes)?;
         let id = u32::try_from(self.classes.len() + 1)?;
+        self.tags.share(&mut facts);
         self.classes.push((facts, speeds));
         Ok(id)
+    }
+
+    /// The importer can reuse the graph's shared tags in its class lookup table.
+    pub fn class_facts(&self, class: u32) -> Option<&Facts> {
+        Some(&self.classes.get(class.checked_sub(1)? as usize)?.0)
     }
 
     pub fn classified_segment(
@@ -381,6 +389,7 @@ impl GraphBuilder {
     }
 
     pub fn build(mut self) -> Result<Graph> {
+        self.tags = access::TagPool::default();
         let points = &self.points;
         self.segments.par_iter_mut().for_each(|s| {
             let start = s.offset as usize;
@@ -460,7 +469,7 @@ pub struct Graph {
     arcs: Vec<ArcId>,
     turns: turns::Turns,
     rules: Vec<Restriction>,
-    spatial: std::sync::OnceLock<spatial::Index>,
+    spatial: std::sync::OnceLock<spatial_index::Index>,
     components: [std::sync::OnceLock<Vec<u32>>; 3],
     // Sorted arcs ending at a light of the same junction as the light before it, which costs
     // a car no second wait. Derived on open.
@@ -480,7 +489,7 @@ impl Graph {
 
     pub fn facts(&self, id: SegmentId) -> Option<&Facts> {
         let class = self.segments().get(id.0 as usize)?.class;
-        Some(&self.data.classes.get(class.checked_sub(1)? as usize)?.0)
+        self.data.class_facts(class)
     }
 
     /// Use of each fixed-width table, to plan larger builds.

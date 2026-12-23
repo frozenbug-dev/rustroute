@@ -1,14 +1,8 @@
 //! Index complete segment envelopes, then project onto individual shape pieces.
 use super::{Coord, Graph, Mode, Policy, RouteError, SegmentId, VertexId};
 use anyhow::{Context, Result, ensure};
-use rstar::{
-    AABB, RTree,
-    primitives::{GeomWithData, Rectangle},
-};
 use serde::Serialize;
 use std::collections::BTreeMap;
-
-pub(super) type Index = RTree<GeomWithData<Rectangle<[f64; 2]>, SegmentId>>;
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -55,32 +49,6 @@ fn delta(lon: f64) -> f64 {
 }
 
 impl Graph {
-    fn index(&self) -> Index {
-        let entries = self
-            .segments()
-            .iter()
-            .enumerate()
-            .map(|(i, _)| {
-                let id = SegmentId(i as u32);
-                let shape = self.shape(id);
-                let mut lo = shape[0].position();
-                let mut hi = lo;
-                for p in &shape[1..] {
-                    for (j, v) in p.position().into_iter().enumerate() {
-                        lo[j] = lo[j].min(v);
-                        hi[j] = hi[j].max(v);
-                    }
-                }
-                if hi[0] - lo[0] > 180. {
-                    lo[0] = -180.;
-                    hi[0] = 180.;
-                }
-                GeomWithData::new(Rectangle::from_corners(lo, hi), id)
-            })
-            .collect();
-        RTree::bulk_load(entries)
-    }
-
     /// Nearest physical segment open in at least one direction for this mode.
     pub fn snap(&self, point: Coord, mode: Mode, radius_m: f64) -> Option<Snap> {
         self.default_policy(mode).snap(point, radius_m)
@@ -160,7 +128,7 @@ impl Policy<'_> {
         if !point.valid() || !radius_m.is_finite() || radius_m < 0. {
             return roads;
         }
-        let index = self.graph.spatial.get_or_init(|| self.graph.index());
+        let index = self.graph.index();
         let dy = radius_m / 110_000. + 1e-7;
         let cos = point.lat().to_radians().cos();
         let dx = dy / (point.lat().abs() + dy).min(90.).to_radians().cos();
@@ -170,10 +138,7 @@ impl Policy<'_> {
         } else {
             (x - dx, x + dx)
         };
-        let bounds = AABB::from_corners([west, y - dy], [east, y + dy]);
-
-        for entry in index.locate_in_envelope_intersecting(bounds) {
-            let id = entry.data;
+        index.visit(self.graph, [west, y - dy, east, y + dy], |id| {
             if self.mode != Mode::Car && self.graph.carriageway(id) {
                 let near = |p: Coord| [delta(p.lon() - x), p.lat() - y];
                 roads.extend(
@@ -184,7 +149,7 @@ impl Policy<'_> {
                 );
             }
             if !self.eligible(id) {
-                continue;
+                return;
             }
             let mut station = 0;
             for pair in self.graph.shape(id).windows(2) {
@@ -212,7 +177,7 @@ impl Policy<'_> {
                     });
                 }
             }
-        }
+        });
         roads
     }
 

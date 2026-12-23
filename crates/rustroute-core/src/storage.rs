@@ -207,6 +207,17 @@ impl Graph {
                 b.contextual_node(i64::from_le_bytes(bytes(&mut r)?), record(&mut r)?);
             }
         }
+        // The remaining payload bounds the number of interior coordinates. Reserve
+        // once so growing a continent's shape table never needs two copies. Extra
+        // speed rows and turn records only make the estimate a little larger.
+        let remaining = r.get_ref().stream.limit() + r.buffer().len() as u64;
+        let fixed = 17 * u64::from(vertices) + 28 * u64::from(segments) + 22 * u64::from(rules);
+        let variable = remaining
+            .checked_sub(fixed)
+            .context("truncated graph tables")?;
+        let points = 2 * u64::from(segments) + variable / 8;
+        b.points
+            .try_reserve_exact(points.min(b.limits.shape_points) as usize)?;
         b.vertices.try_reserve_exact(vertices as usize)?;
         b.segments.try_reserve_exact(segments as usize)?;
         for _ in 0..vertices {

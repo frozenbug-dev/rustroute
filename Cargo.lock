@@ -1089,7 +1089,6 @@ dependencies = [
  "geo",
  "jiff",
  "rayon",
- "rstar",
  "serde",
  "serde_json",
  "sha2",

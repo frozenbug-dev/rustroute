@@ -15,7 +15,7 @@ target/release/rustroute route data/out/romania.rr --from 26.0418,44.4475 --to 2
 | Wednesday 08:15 local, morning rush | 26.4 min, by another road | 12.03 km |
 | Friday 17:30 local | 28.2 min | 12.16 km |
 
-Each took 1.38 s cold at about 730 MB resident, the same as a snapshot route.
+Each took 1.38 s cold, the same as a snapshot route.
 
 | 03:00 | 08:15 |
 |---|---|

@@ -1,10 +1,9 @@
 //! Through points constrain the search, then divide its winning path into display legs.
 use super::{
-    Cancel, Coord, Policy, Position, Potential, Route, RouteError, Search, Snap, State, Step,
-    Targets,
+    Cancel, Coord, Policy, Position, Potential, Route, RouteError, RouteLabels, Search, Snap,
+    State, Step, Targets,
 };
 use anyhow::{Context, Result, ensure};
-use std::collections::HashMap;
 
 impl<L> Search<L> {
     /// The estimate includes a fixed lower bound for all legs after this via.
@@ -47,7 +46,7 @@ impl Policy<'_> {
             .iter()
             .map(|s| s.position(self.graph))
             .collect();
-        let mut search = Search::new(HashMap::new(), Potential::through(self, to, &vias));
+        let mut search = Search::new(RouteLabels::default(), Potential::through(self, to, &vias));
         search.via_costs = vias
             .iter()
             .map(|&v| match v {

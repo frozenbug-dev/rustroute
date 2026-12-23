@@ -77,10 +77,11 @@ impl Import<'_> {
         let class = if let Some(&class) = self.classes.get(&facts) {
             class
         } else {
-            let class = if tags.potential().is_some() {
-                self.builder.add_class(facts.clone())?
+            let (class, facts) = if tags.potential().is_some() {
+                let id = self.builder.add_class(facts)?;
+                (id, self.builder.class_facts(id).expect("new class").clone())
             } else {
-                0
+                (0, facts)
             };
             self.classes.insert(facts, class);
             class

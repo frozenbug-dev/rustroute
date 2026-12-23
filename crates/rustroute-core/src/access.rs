@@ -1,6 +1,7 @@
 //! Generic defaults and mode-specific OSM access hierarchy.
 use crate::{ALL, Mode, Purpose, Speeds, condition::Snapshot};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 /// Speeds in km/h when an explicit grant opens a normally closed road class.
 pub(crate) const GRANTED_KPH: [u8; 3] = [10, 10, 5];
@@ -10,7 +11,72 @@ pub(crate) const GRANTED_KPH: [u8; 3] = [10, 10, 5];
 pub(crate) const LIGHT: [u8; 2] = [1 << 3, 1 << 4];
 pub(crate) const STOP: [u8; 2] = [1 << 5, 1 << 6];
 
-pub type Facts = BTreeMap<String, String>;
+/// Immutable road tags in key order. Most roads have only a handful of tags and
+/// differ from thousands of others by just their name. Keep one pointer per tag
+/// and share identical pairs across the graph instead of a tree per road class.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Deserialize)]
+#[serde(from = "BTreeMap<String, String>")]
+pub struct Facts(Box<[Arc<(String, String)>]>);
+
+impl Facts {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self, key: &str) -> Option<&String> {
+        self.0.iter().find(|p| p.0 == key).map(|p| &p.1)
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&String, &String)> {
+        self.0.iter().map(|p| (&p.0, &p.1))
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.0.iter().map(|p| &p.0)
+    }
+}
+
+impl From<BTreeMap<String, String>> for Facts {
+    fn from(tags: BTreeMap<String, String>) -> Self {
+        Self(tags.into_iter().map(Arc::new).collect())
+    }
+}
+
+impl FromIterator<(String, String)> for Facts {
+    fn from_iter<I: IntoIterator<Item = (String, String)>>(iter: I) -> Self {
+        // Preserve the sorted order and last value per key of the RR JSON records.
+        Self::from(BTreeMap::from_iter(iter))
+    }
+}
+
+impl<const N: usize> From<[(String, String); N]> for Facts {
+    fn from(tags: [(String, String); N]) -> Self {
+        tags.into_iter().collect()
+    }
+}
+
+impl serde::Serialize for Facts {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.iter())
+    }
+}
+
+/// Needed only while constructing a graph. Dropping the lookup table leaves the
+/// pairs owned by the classes that use them.
+#[derive(Default, Debug)]
+pub(crate) struct TagPool(HashSet<Arc<(String, String)>>);
+
+impl TagPool {
+    pub(crate) fn share(&mut self, facts: &mut Facts) {
+        for pair in &mut facts.0 {
+            if let Some(shared) = self.0.get(pair) {
+                *pair = Arc::clone(shared);
+            } else {
+                self.0.insert(Arc::clone(pair));
+            }
+        }
+    }
+}
 
 /// The share of the speed limit a car averages, in percent. Bends, slower vehicles and
 /// joining traffic keep the average below the limit; driving exactly at it made long trips 10-21 %
@@ -558,6 +624,21 @@ fn zone_limit(code: &str) -> Option<u8> {
 mod tests {
     use super::*;
     use crate::TripContext;
+
+    #[test]
+    fn shared_tags_keep_rr_order_and_the_last_value_for_each_key() {
+        let mut pool = TagPool::default();
+        let mut a = Tags(&[("name", "Old"), ("highway", "primary"), ("name", "Main")]).facts();
+        let mut b = Tags(&[("highway", "primary"), ("name", "High")]).facts();
+        pool.share(&mut a);
+        pool.share(&mut b);
+        drop(pool);
+        assert!(Arc::ptr_eq(&a.0[0], &b.0[0]));
+        assert!(!Arc::ptr_eq(&a.0[1], &b.0[1]));
+        let json = r#"{"highway":"primary","name":"Main"}"#;
+        assert_eq!(serde_json::to_string(&a).unwrap(), json);
+        assert_eq!(serde_json::from_str::<Facts>(json).unwrap(), a);
+    }
 
     #[test]
     fn rough_roads_are_driven_slower() {

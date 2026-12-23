@@ -252,7 +252,7 @@ fn walk_bias(facts: &Facts) -> f64 {
         "sidewalk:right",
     ]
     .iter()
-    .filter_map(|k| facts.get(*k).map(String::as_str))
+    .filter_map(|k| facts.get(k).map(String::as_str))
     .collect();
     let minor = matches!(highway, "residential" | "unclassified" | "service" | "road");
     if sides
@@ -324,7 +324,7 @@ fn push_speed(facts: &Facts, speed: u8) -> u8 {
     if highway == "steps" {
         let ramp = ["ramp:bicycle", "ramp", "ramp:stroller"]
             .iter()
-            .any(|k| facts.get(*k).is_some_and(|v| v == "yes"));
+            .any(|k| facts.get(k).is_some_and(|v| v == "yes"));
         return if ramp { speed.min(3) } else { 1 };
     }
     speed

@@ -158,6 +158,7 @@ Most changes happen here. The modules, grouped by what they are for:
   - `policy.rs`: combines all of the above into `Policy`. Speeds, weights and preferences live here, such as bikes preferring cycleways (`bias`) or pedestrians preferring sidewalks (`walk_bias`).
 - **Search**: finding the best path.
   - `spatial.rs`: snapping points to the nearest usable road (`detour`: what counts against a place across a road).
+  - `spatial_index.rs`: the packed R-tree behind snapping. Only segment IDs and parent boxes are kept; a segment's own box is recomputed from its shape.
   - `search.rs`: the A\* route search, `Route` and `Cost`.
   - `matrix.rs`: the many-target Dijkstra behind matrices and exports, and the search `State`.
 - **Guidance and lane geometry**: describing a route that has already been found.
@@ -258,8 +259,8 @@ So never let a result depend on hash-map iteration order, thread timing or an un
 
   | | Time | Memory |
   |---|---|---|
-  | Romania build | about 10 s | about 0.9 GB peak |
-  | Cold CLI route (mostly loading the graph) | 1.3–1.4 s | about 0.74 GB |
+  | Romania build | about 11 s | about 0.5 GB peak |
+  | Cold CLI route (mostly loading the graph) | 1.2–1.3 s | about 0.39 GB |
   | Warm `serve` route in a city | 5–12 ms | |
   | Warm `serve` route, 65 km, with steps and lanes | 45–55 ms | |
 
@@ -310,6 +311,8 @@ Read the section for the part you are changing.
 - The build sorts node references by node, then way, then position in the way. Turn restriction resolution relies on the resulting segments being grouped in ascending way ID order. Keep the original inclusive reference positions.
 - A segment's two arcs have IDs `2 * segment + reverse`. An all-zero speed row means that arc does not exist. Speeds are km/h for every mode. RR rows only say which arcs *could* exist; always ask `Graph::policy` for actual access, speeds and profile rules. Source stations always increase in OSM reference order.
 - RR v3 is little endian and ends with a CRC32 of everything before it. It equals v2 except that a vertex's pass byte also holds traffic lights and stop signs (`access::LIGHT`, `access::STOP`), decided at build time. Keep the v2 reader working, and the v1 reader for static routes. Validate input before indexing, keep publication atomic, and bump the format version for incompatible changes. Because publication writes a temporary file next to the target, `-o /dev/null` fails; write to a real directory.
+- `Facts` keeps a road class's tags as shared `(key, value)` pairs. `TagPool` interns them while a graph is built or opened and is dropped afterwards.
+- Never use rayon inside a `OnceLock` initialiser on the shared pool. The worker that initialises steals other jobs while it waits, and one of those can wait for the same lock forever. `Graph::index` builds on a pool of its own for this reason.
 - `GraphBuilder::with_limits` lowers table capacities for tests. A capacity error must name the table that overflowed. `validate` reports `capacity`. Read `docs/scale.md` before changing table widths.
 
 ### Search, matrices and exports
