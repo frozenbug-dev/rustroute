@@ -21,18 +21,32 @@ FROM --platform=$BUILDPLATFORM rust:1.100-alpine3.24 AS build
 RUN apk add --no-cache zig cargo-zigbuild \
     && rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 WORKDIR /src
-COPY . .
 ARG TARGETARCH
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target,id=rustroute-target-$TARGETARCH \
-    case "$TARGETARCH" in \
-      amd64) target=x86_64-unknown-linux-musl ;; \
-      arm64) target=aarch64-unknown-linux-musl ;; \
+RUN case "$TARGETARCH" in \
+      amd64) echo x86_64-unknown-linux-musl ;; \
+      arm64) echo aarch64-unknown-linux-musl ;; \
       *) echo "unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
-    esac \
-    && CARGO_PROFILE_RELEASE_STRIP=true \
-      cargo zigbuild --release --locked -p rustroute-cli --target "$target" \
-    && cp "target/$target/release/rustroute" /rustroute
+    esac > /target
+ENV CARGO_PROFILE_RELEASE_STRIP=true
+
+# Compile the dependencies in a layer of their own, against empty crates. It is reused until a
+# manifest or Cargo.lock changes. CI keeps layers between runs, but not cache mounts.
+COPY Cargo.toml Cargo.lock ./
+COPY crates/rustroute-cli/Cargo.toml crates/rustroute-cli/
+COPY crates/rustroute-core/Cargo.toml crates/rustroute-core/
+COPY crates/rustroute-osm/Cargo.toml crates/rustroute-osm/
+RUN mkdir crates/rustroute-cli/src crates/rustroute-core/src crates/rustroute-osm/src \
+    && echo 'fn main() {}' > crates/rustroute-cli/src/main.rs \
+    && touch crates/rustroute-core/src/lib.rs crates/rustroute-osm/src/lib.rs \
+    && cargo zigbuild --release --locked -p rustroute-cli --target "$(cat /target)"
+
+# Cargo compares modification times, and the real sources can be older than the empty ones.
+# The build output is removed so that it does not end up in the layer cache.
+COPY crates/ crates/
+RUN find crates -name '*.rs' -exec touch {} + \
+    && cargo zigbuild --release --locked -p rustroute-cli --target "$(cat /target)" \
+    && cp "target/$(cat /target)/release/rustroute" /rustroute \
+    && rm -rf target
 
 FROM scratch
 COPY --from=build /rustroute /rustroute
