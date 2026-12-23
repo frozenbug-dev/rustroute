@@ -18,6 +18,32 @@ pub struct Snap {
     pub offset_mm: u32,
     pub location: [f64; 2],
     pub distance_m: f64,
+    /// The requested point, which tells the side of the road a walk starts or ends on.
+    #[serde(skip)]
+    pub(crate) point: [f64; 2],
+}
+
+/// Extra distance, in metres, that a walk or a ride counts for a place across a road: a way
+/// this much further on the near side is the better start.
+const ACROSS_ROAD_M: f64 = 20.;
+/// Extra distance, in metres, that a walk counts for a road whose sidewalk is its own way.
+/// More than the usual gap between the two, so a point on the road starts on the sidewalk
+/// beside it.
+const OFF_SIDEWALK_M: f64 = 10.;
+
+/// A place on a road is not across it. Well above the 1 cm that coordinates are rounded to.
+const SHORT_OF_M: f64 = 0.1;
+
+/// One straight piece of a road, in degrees relative to the requested point.
+type Piece = [[f64; 2]; 2];
+
+/// Whether going from the requested point to `to` crosses `piece`. Touching either end does
+/// not count, so a road never lies between a point and itself.
+fn crosses(to: [f64; 2], [a, b]: Piece) -> bool {
+    let side = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| {
+        (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+    };
+    side([0.; 2], to, a) * side([0.; 2], to, b) < 0. && side(a, b, [0.; 2]) * side(a, b, to) < 0.
 }
 
 fn delta(lon: f64) -> f64 {
@@ -63,14 +89,76 @@ impl Graph {
 
 impl Policy<'_> {
     pub fn snap(&self, point: Coord, radius_m: f64) -> Option<Snap> {
-        let mut best = None;
-        self.candidates(point, radius_m, |snap| prefer(&mut best, snap));
+        self.nearest(point, radius_m, |_| ())
+            .into_values()
+            .next()
+            .map(|(snap, _)| snap)
+    }
+
+    /// The best place to start or end for each group of ways, with the distance that counts.
+    /// That is the nearest one, unless it lies across a road or beside a separate sidewalk
+    /// and another is hardly further.
+    fn nearest<K: Copy + Ord>(
+        &self,
+        point: Coord,
+        radius_m: f64,
+        group: impl Fn(SegmentId) -> K,
+    ) -> BTreeMap<K, (Snap, f64)> {
+        let mut best = BTreeMap::new();
+        let roads = self.candidates(point, radius_m, |snap| {
+            prefer(&mut best, group(snap.segment), snap, snap.distance_m);
+        });
+        let mut other = BTreeMap::new();
+        best.retain(|&k, &mut (snap, _)| {
+            let detour = self.detour(snap, &roads);
+            if detour != 0. {
+                other.insert(k, (snap, snap.distance_m + detour));
+            }
+            detour == 0.
+        });
+        if !other.is_empty() {
+            self.candidates(point, radius_m, |snap| {
+                let k = group(snap.segment);
+                // Everything here only adds, so distance alone rules most ways out.
+                if other.get(&k).is_some_and(|&(_, m)| snap.distance_m <= m) {
+                    let mut metres = snap.distance_m + self.detour(snap, &roads);
+                    // A one-way way on the near side may only lead away from where the ride
+                    // goes, or be closed off from it, so it does not replace the nearest.
+                    if self.mode == Mode::Bike && !self.both_ways(snap.segment) {
+                        metres += ACROSS_ROAD_M;
+                    }
+                    prefer(&mut other, k, snap, metres);
+                }
+            });
+        }
+        best.append(&mut other);
         best
     }
 
-    fn candidates(&self, point: Coord, radius_m: f64, mut visit: impl FnMut(Snap)) {
+    /// How much further than its distance a way counts, in metres. A pedestrian or cyclist
+    /// starts on their own side of the road, and a pedestrian on the sidewalk rather than on
+    /// the road beside it. Nothing for a car, or for a point exactly on the way.
+    fn detour(&self, snap: Snap, roads: &[Piece]) -> f64 {
+        if self.mode == Mode::Car || snap.distance_m == 0. {
+            return 0.;
+        }
+        // Stop just short of the way: its location is rounded, so it may lie a little beyond.
+        let share = (1. - SHORT_OF_M / snap.distance_m).max(0.);
+        let to = [
+            delta(snap.location[0] - snap.point[0]) * share,
+            (snap.location[1] - snap.point[1]) * share,
+        ];
+        let across = roads.iter().any(|&road| crosses(to, road));
+        let off = self.has_separate_sidewalk(snap.segment);
+        (if across { ACROSS_ROAD_M } else { 0. }) + (if off { OFF_SIDEWALK_M } else { 0. })
+    }
+
+    /// Visit every usable place within the radius, one per straight piece of a way. Returns
+    /// the roads around the point that a pedestrian or cyclist would have to cross.
+    fn candidates(&self, point: Coord, radius_m: f64, mut visit: impl FnMut(Snap)) -> Vec<Piece> {
+        let mut roads = Vec::new();
         if !point.valid() || !radius_m.is_finite() || radius_m < 0. {
-            return;
+            return roads;
         }
         let index = self.graph.spatial.get_or_init(|| self.graph.index());
         let dy = radius_m / 110_000. + 1e-7;
@@ -86,6 +174,15 @@ impl Policy<'_> {
 
         for entry in index.locate_in_envelope_intersecting(bounds) {
             let id = entry.data;
+            if self.mode != Mode::Car && self.graph.carriageway(id) {
+                let near = |p: Coord| [delta(p.lon() - x), p.lat() - y];
+                roads.extend(
+                    self.graph
+                        .shape(id)
+                        .windows(2)
+                        .map(|p| [near(p[0]), near(p[1])]),
+                );
+            }
             if !self.eligible(id) {
                 continue;
             }
@@ -111,10 +208,12 @@ impl Policy<'_> {
                         offset_mm: offset,
                         location: q.position(),
                         distance_m: dist,
+                        point: point.position(),
                     });
                 }
             }
         }
+        roads
     }
 
     // Union the endpoints of every segment accessible in either direction.
@@ -171,36 +270,24 @@ impl Policy<'_> {
             .unwrap_or(&self.graph.components[self.mode as usize]);
         let components = cache.get_or_init(|| self.components());
         let by_component = |point| {
-            let mut candidates = BTreeMap::new();
-            self.candidates(point, radius_m, |snap| {
-                let v = self.graph.segments()[snap.segment.0 as usize].from;
-                prefer(
-                    candidates.entry(components[v.0 as usize]).or_default(),
-                    snap,
-                );
+            let mut candidates = self.nearest(point, radius_m, |segment| {
+                components[self.graph.segments()[segment.0 as usize].from.0 as usize]
             });
             // Do not move an exactly located endpoint onto a nearby road.
-            if candidates
-                .values()
-                .any(|v| v.is_some_and(|s| s.distance_m == 0.))
-            {
-                candidates.retain(|_, v| v.is_some_and(|s| s.distance_m == 0.));
+            if candidates.values().any(|(s, _)| s.distance_m == 0.) {
+                candidates.retain(|_, (s, _)| s.distance_m == 0.);
             }
             candidates
         };
-        let mut common = BTreeMap::<u32, Vec<Snap>>::new();
+        let mut common = BTreeMap::<u32, Vec<(Snap, f64)>>::new();
         for (i, &point) in points.iter().enumerate() {
             let candidates = by_component(point);
             ensure!(!candidates.is_empty(), missing(i));
             if i == 0 {
-                for (id, snap) in candidates {
-                    if let Some(snap) = snap {
-                        common.insert(id, vec![snap]);
-                    }
-                }
+                common.extend(candidates.into_iter().map(|(id, snap)| (id, vec![snap])));
             } else {
                 common.retain(|id, snaps| {
-                    if let Some(&Some(snap)) = candidates.get(id) {
+                    if let Some(&snap) = candidates.get(id) {
                         snaps.push(snap);
                         true
                     } else {
@@ -209,28 +296,36 @@ impl Policy<'_> {
                 });
             }
         }
-        let distance = |snaps: &[Snap]| {
+        let distance = |snaps: &[(Snap, f64)]| {
             snaps
                 .iter()
-                .map(|s| (s.distance_m * 1000.).round() as u64)
+                .map(|(_, m)| (m * 1000.).round() as u64)
                 .sum::<u64>()
         };
         common
             .into_values()
             .min_by(|a, b| {
-                distance(a)
-                    .cmp(&distance(b))
-                    .then_with(|| a.iter().map(|s| s.segment).cmp(b.iter().map(|s| s.segment)))
+                distance(a).cmp(&distance(b)).then_with(|| {
+                    a.iter()
+                        .map(|(s, _)| s.segment)
+                        .cmp(b.iter().map(|(s, _)| s.segment))
+                })
             })
+            .map(|snaps| snaps.into_iter().map(|(snap, _)| snap).collect())
             .context(RouteError::NoPath)
     }
 }
 
-fn prefer(best: &mut Option<Snap>, snap: Snap) {
-    let key = |s: Snap| (s.distance_m, s.segment, s.offset_mm);
-    if best.is_none_or(|old| key(snap) < key(old)) {
-        *best = Some(snap);
-    }
+/// Keep the nearer of two places per group, where `metres` is the distance that counts.
+fn prefer<K: Ord>(best: &mut BTreeMap<K, (Snap, f64)>, group: K, snap: Snap, metres: f64) {
+    let key = |(s, m): (Snap, f64)| (m, s.segment, s.offset_mm);
+    best.entry(group)
+        .and_modify(|old| {
+            if key((snap, metres)) < key(*old) {
+                *old = (snap, metres);
+            }
+        })
+        .or_insert((snap, metres));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

@@ -227,6 +227,9 @@ fn car_bias(facts: &Facts) -> f64 {
     rough.max(if paved { 2. } else { 5. }) * class
 }
 
+/// Weight factor for a pedestrian on a road whose sidewalk is mapped as its own way.
+const SEPARATE_WALK_FACTOR: f64 = 1.6;
+
 /// A pedestrian keeps to sidewalks and footways: a road whose sidewalk is mapped as its
 /// own way (`sidewalk=separate`, `foot=use_sidepath`) weighs much more, so the route
 /// takes that way and only crosses or briefly follows the road where nothing else
@@ -258,7 +261,7 @@ fn walk_bias(facts: &Facts) -> f64 {
     {
         1.
     } else if sides.contains(&"separate") {
-        1.6
+        SEPARATE_WALK_FACTOR
     } else if sides.iter().any(|v| matches!(*v, "no" | "none")) {
         if minor { 1.2 } else { 1.5 }
     } else if minor {
@@ -458,6 +461,27 @@ impl Graph {
             }
         }
         found
+    }
+
+    /// Whether this is a road that takes some effort to cross on foot: any public road for
+    /// cars bigger than a service road.
+    pub(super) fn carriageway(&self, id: SegmentId) -> bool {
+        self.facts(id)
+            .and_then(|f| f.get("highway"))
+            .is_some_and(|h| {
+                matches!(
+                    h.trim_end_matches("_link"),
+                    "motorway"
+                        | "trunk"
+                        | "primary"
+                        | "secondary"
+                        | "tertiary"
+                        | "unclassified"
+                        | "residential"
+                        | "road"
+                        | "busway"
+                )
+            })
     }
 
     /// Whether some car could use this arc, whatever the trip.
@@ -779,6 +803,22 @@ impl Policy<'_> {
                 && !self.closed(arc)
                 && self.prediction.as_ref().is_none_or(|p| !p.closed(arc, 0))
         })
+    }
+
+    /// Whether a trip can start along this way in either direction.
+    pub(super) fn both_ways(&self, id: SegmentId) -> bool {
+        [false, true]
+            .into_iter()
+            .all(|reverse| self.usable(None, id.arc(reverse)))
+    }
+
+    /// Whether this is a walk and the road's sidewalk is mapped as its own way.
+    pub(super) fn has_separate_sidewalk(&self, id: SegmentId) -> bool {
+        let group = self.graph.segments()[id.0 as usize].group as usize;
+        self.mode == Mode::Walk
+            && group.checked_sub(1).is_some_and(|c| {
+                self.classes[c].bias >= (SEPARATE_WALK_FACTOR * profile::SCALE as f64) as u64
+            })
     }
 
     fn closed(&self, arc: ArcId) -> bool {

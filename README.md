@@ -268,7 +268,7 @@ The same variables apply here, with `RUSTROUTE_OUT` defaulting to `data/out`. Tr
 
 ### How points are matched
 
-The router projects each point onto the nearest eligible road within `radius_m` (default 100). At least one direction must be open to the mode at departure. With `connected`, the router minimises total snap distance across all points on a shared component, keeping exact contacts fixed. Connectivity ignores direction, turns and barriers, so a legal route may still be impossible. Check the reported snaps, especially around bridges, tunnels and parallel streets. Heading and level hints are not implemented.
+The router projects each point onto the nearest eligible road within `radius_m` (default 100). At least one direction must be open to the mode at departure. On foot and by bike the point stays on its own side of the road: a place across a road counts as 20 m further, and for a bike that applies only when the near side is open in both directions. A road whose sidewalk is mapped as its own way counts as 10 m further on foot. The reported snap distance is always the real one. With `connected`, the router minimises total snap distance across all points on a shared component, keeping exact contacts fixed. Connectivity ignores direction, turns and barriers, so a legal route may still be impossible. Check the reported snaps, especially around bridges, tunnels and parallel streets. Heading and level hints are not implemented.
 
 ### Route fields
 

@@ -7,6 +7,8 @@
 //! arrows do not serve the routed movement. A movement no lane's arrows serve keeps every
 //! lane open: the route's legality comes from restrictions, so the tags are presumed wrong.
 
+mod walk;
+
 use serde::Serialize;
 
 use crate::access::{Facts, hierarchy};
@@ -215,42 +217,29 @@ struct Options {
     /// The way also carries traffic the other way: its line is the road's centre, not
     /// this carriageway's.
     two_way: bool,
-    /// For a walk, the strip on the left of travel, used where the outside of a ring is on
-    /// that side.
+    /// For a walk, the strip on the left of travel. `lanes` holds the one on the right.
     walk_left: Option<Candidate>,
 }
 
-/// Where a pedestrian walks along a road, on its left and on its right looking along
-/// travel: the sidewalk or path strip on that side, else just inside that edge.
-fn walk_sides(s: &CrossSection, order: &[usize], reverse: bool) -> [Option<Candidate>; 2] {
-    let candidate = |i: usize, edge: f64| {
-        let centre = if reverse { -s.offset(i) } else { s.offset(i) };
-        let inset = if edge == 0. {
-            0.
-        } else {
-            edge * (s.parts[i].width / 2. - EDGE_M).max(0.)
-        };
-        Candidate {
-            strip: i,
-            offset: centre + inset,
-            kind: s.parts[i].strip,
-            turn: None,
-            closed: false,
-        }
-    };
-    let walkable = |i: &&usize| matches!(s.parts[**i].strip, Strip::Sidewalk | Strip::Path);
-    let left = order
-        .iter()
-        .find(walkable)
-        .map(|&i| candidate(i, 0.))
-        .or_else(|| order.first().map(|&i| candidate(i, -1.)));
-    let right = order
-        .iter()
-        .rev()
-        .find(walkable)
-        .map(|&i| candidate(i, 0.))
-        .or_else(|| order.last().map(|&i| candidate(i, 1.)));
-    [left, right]
+impl Options {
+    /// The side a pedestrian has to walk on because the road's only sidewalk is there.
+    /// `None` where both sides will do, and on paths.
+    fn only_side(&self) -> Option<walk::Side> {
+        let (left, right) = (self.walk_left.as_ref()?, self.lanes.first()?);
+        let road = self
+            .section
+            .as_ref()?
+            .parts
+            .iter()
+            .any(|p| p.strip.traffic().is_some());
+        (road && left.strip == right.strip && left.kind == Strip::Sidewalk).then_some(
+            if left.offset < 0. {
+                walk::Side::Left
+            } else {
+                walk::Side::Right
+            },
+        )
+    }
 }
 
 fn tagged(facts: &Facts) -> bool {
@@ -323,7 +312,7 @@ impl Policy<'_> {
                     }
                 }
                 Mode::Walk => {
-                    let [left, right] = walk_sides(s, &order, arc.reverse());
+                    let [left, right] = walk::strips(s, &order, arc.reverse());
                     walk_left = left;
                     right.into_iter().collect()
                 }
@@ -365,51 +354,14 @@ impl Policy<'_> {
             .iter()
             .map(|t| self.lane_options(t.arc))
             .collect();
-        // A pedestrian round a ring keeps to its outside, whichever way round it walks:
-        // the side away from the centre, which the turn of the whole pass gives. That is
-        // the traffic's right where it drives on the right and its left elsewhere.
         if self.mode == Mode::Walk {
-            let ring: Vec<bool> = route
-                .trace
-                .iter()
-                .map(|t| graph.roundabout(t.arc))
-                .collect();
-            let lat = route
-                .geometry
-                .first()
-                .map_or(0., |p| p[1].to_radians().cos());
-            let mut i = 0;
-            while i < n {
-                if !ring[i] {
-                    i += 1;
-                    continue;
+            let sides = walk::sides(graph, route, &options);
+            for (o, side) in options.iter_mut().zip(sides) {
+                if side == walk::Side::Left
+                    && let Some(left) = o.walk_left.take()
+                {
+                    o.lanes = vec![left];
                 }
-                let end = (i..n).find(|&k| !ring[k]).unwrap_or(n);
-                let first = if i == 0 { 0 } else { route.ends[i - 1] };
-                let last = route.ends[end - 1].min(route.geometry.len() - 1);
-                let xy: Vec<[f64; 2]> = route.geometry[first..=last]
-                    .iter()
-                    .map(|p| [p[0] * lat, p[1]])
-                    .collect();
-                let turn: f64 = xy
-                    .windows(3)
-                    .map(|w| {
-                        let (u, v) = (
-                            [w[1][0] - w[0][0], w[1][1] - w[0][1]],
-                            [w[2][0] - w[1][0], w[2][1] - w[1][1]],
-                        );
-                        (u[0] * v[1] - u[1] * v[0]).atan2(u[0] * v[0] + u[1] * v[1])
-                    })
-                    .sum();
-                // Turning right: the centre is on the right, the outside on the left.
-                if turn < -0.1 {
-                    for o in &mut options[i..end] {
-                        if let Some(left) = o.walk_left.take() {
-                            o.lanes = vec![left];
-                        }
-                    }
-                }
-                i = end;
             }
         }
         let width = |i: usize| options[i].lanes.len().max(1);

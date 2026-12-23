@@ -82,7 +82,7 @@ Then open e.g. `http://127.0.0.1:8090/?graph=romania&mode=car&a=21.2809,46.1691&
 - **State.** What the search remembers at each step: the arc it arrived on, how far into a turn restriction it is, and whether it is allowed to be in a restricted destination area. Two visits to the same arc can be different states.
 - **Weight, duration, distance.** Weight is what the search minimises (by default equal to duration, but profiles add penalties). Duration is the estimated travel time in milliseconds, distance the length in millimetres.
 - **A\* and Dijkstra.** The search algorithms. Routes use A\*, which is guided toward the destination by a **potential** (an estimate of the remaining cost). The estimate must never be too high (it must be **admissible**), otherwise A\* can return a wrong route. Matrices use plain Dijkstra.
-- **Snapping.** Moving the user's clicked point onto the nearest usable road. `--connected` makes sure that road is connected to the rest of the network (not an isolated island).
+- **Snapping.** Moving the user's clicked point onto the nearest usable road, on its own side of the street for walks and rides. `--connected` makes sure that road is connected to the rest of the network (not an isolated island).
 - **Traversal.** One arc of the finished route, with when and where it is entered.
 - **Steps / guidance.** Turn-by-turn instructions ("turn left onto…", "take the 2nd exit").
 - **Cross-section.** The street seen across its width, left to right: sidewalk, bike lane, parking, car lanes, bus lanes… Built from tags by `section.rs`, the same way rustile builds it.
@@ -157,14 +157,14 @@ Most changes happen here. The modules, grouped by what they are for:
   - `turns.rs`: turn restrictions.
   - `policy.rs`: combines all of the above into `Policy`. Speeds, weights and preferences live here, such as bikes preferring cycleways (`bias`) or pedestrians preferring sidewalks (`walk_bias`).
 - **Search**: finding the best path.
-  - `spatial.rs`: snapping points to the nearest usable road.
+  - `spatial.rs`: snapping points to the nearest usable road (`detour`: what counts against a place across a road).
   - `search.rs`: the A\* route search, `Route` and `Cost`.
   - `matrix.rs`: the many-target Dijkstra behind matrices and exports, and the search `State`.
 - **Guidance and lane geometry**: describing a route that has already been found.
   - `guidance.rs`: turn-by-turn steps and lane hints.
   - `speed_limits.rs`: the posted limits along a car route. They come from the policy's resolved tags (`Access::limit`), never from the expected driving speed.
   - `section.rs`: street cross-sections from tags, kept in sync with rustile's parser.
-  - `lanes.rs`: picks a lane for every traversal and draws the route inside it.
+  - `lanes.rs`: picks a lane for every traversal and draws the route inside it. `lanes/walk.rs` picks the side of the road a walk is on.
 - **Time-dependent data**: costs that change over time.
   - `live.rs`: live traffic, closures, turn delays and weather.
   - `predict.rs`: departure-time routing with typical speeds.
@@ -228,7 +228,7 @@ Most changes happen here. The modules, grouped by what they are for:
 
 ### Code style
 
-- **Lints are strict, and we fix them instead of silencing them.** Clippy `pedantic` is on for the whole workspace and CI fails on any warning. Also on: `unreachable_pub`, `missing_debug_implementations`, `unused_qualifications`, and `unsafe_op_in_unsafe_fn` is an error. Numeric casts and a few noisy lints are allowed in the root `Cargo.toml`. If an `#[allow]` (or `#[expect]`) is truly needed, add a comment saying why. When clippy says a function is too long, split out a helper whose name says what it decides (as `close_lanes` and `walk_sides` in `lanes.rs`).
+- **Lints are strict, and we fix them instead of silencing them.** Clippy `pedantic` is on for the whole workspace and CI fails on any warning. Also on: `unreachable_pub`, `missing_debug_implementations`, `unused_qualifications`, and `unsafe_op_in_unsafe_fn` is an error. Numeric casts and a few noisy lints are allowed in the root `Cargo.toml`. If an `#[allow]` (or `#[expect]`) is truly needed, add a comment saying why. When clippy says a function is too long, split out a helper whose name says what it decides (as `close_lanes` in `lanes.rs`).
 - **Log with `tracing`, never print.** No `println!`, `eprintln!`, `dbg!` or `todo!`. Use structured fields: `info!(elapsed = ?t.elapsed(), "built graph")`. `RUST_LOG` sets the level (default `info`). Remove temporary debug output before committing.
 - **Every `unsafe` block needs a `// SAFETY:` comment** explaining why it is sound.
 - **Formatting** is `cargo fmt` (style edition 2024, width 100) and taplo for TOML. `mise run fmt` does both.
@@ -331,7 +331,7 @@ Read the section for the part you are changing.
 
 - `section.rs` mirrors rustile's `CrossSection::read`; `section-vectors.json` holds expected results produced by rustile itself. Change both parsers together and regenerate the vectors.
 - `lanes.rs` picks one strip per traversal with a Viterbi pass (`lane_path`). Everything is a cost, never a permission: lanes whose arrows don't fit the turn, lanes closed by per-lane access tags (`access:lanes`, `motor_vehicle:lanes`, …), lane changes, late changes before a junction, extra lanes, and keeping right where a lane is picked. Per-lane lists are indexed over the travel lanes in the direction of travel. The cost values and their reasons are in `docs/lanes.md`; keep it updated.
-- For walking, `walk_sides` finds the sidewalk (or road edge) on each side. On a roundabout, the outside is worked out from which way the path turns, so it works in both left- and right-hand traffic countries.
+- For walking, `lanes/walk.rs` finds the sidewalk (or road edge) on each side (`strips`) and picks a side per traversal (`sides`): the side the requested points are on, with as few road crossings as possible. On a roundabout, the outside is worked out from which way the path turns, so it works in both left- and right-hand traffic countries.
 
 ### Live data and departure times
 
