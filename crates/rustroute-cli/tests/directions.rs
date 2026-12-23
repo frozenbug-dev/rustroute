@@ -131,6 +131,8 @@ fn roundabout_exit_fork_and_lanes() {
     );
     let s = steps(&r);
     assert_eq!(s[1]["maneuver"]["exit"], 2);
+    // The exit points due east. The later fork must not change its bearing.
+    assert_eq!(s[1]["maneuver"]["bearing_after"], 90);
     assert_eq!(s[1]["name"], "East Road");
     assert_eq!(
         s[1]["instruction"],

@@ -3,11 +3,13 @@
 //! The route is fixed first; guidance never changes it. Legality at each junction comes from
 //! replaying the exact search states (turn history and access phase), so a lane arrow that
 //! contradicts a turn restriction is reported as a conflict, never followed.
-use crate::{ArcId, Coord, Graph, Policy, Route, VertexId, access::Facts, policy::Approach};
+use crate::{ArcId, Coord, Graph, Mode, Policy, Route, VertexId, access::Facts, policy::Approach};
 use serde::Serialize;
 
 /// Distance used to sample approach and departure bearings, ignoring tiny shape kinks.
 const SAMPLE_MM: u64 = 15_000;
+/// How much farther a competing branch can turn from straight and still look like a fork.
+const FORK_MARGIN_DEG: f64 = 15.;
 /// A following maneuver this close shapes the lane recommendation.
 const LOOKAHEAD_MM: u64 = 250_000;
 
@@ -84,6 +86,15 @@ struct Junction {
 }
 
 impl Junction {
+    /// Side of the chosen branch relative to the other arm of a fork.
+    fn keep(&self, other: f64) -> &'static str {
+        if self.angle < other {
+            "slight left"
+        } else {
+            "slight right"
+        }
+    }
+
     /// Legal alternatives, excluding the chosen road and the way back.
     fn alternatives(&self) -> impl Iterator<Item = &Road> {
         self.roads
@@ -143,10 +154,7 @@ impl Graph {
 
     /// A readable description for an unnamed way, from its highway class.
     fn kind(&self, arc: ArcId) -> String {
-        let highway = self
-            .facts(arc.segment())
-            .and_then(|f| f.get("highway"))
-            .map_or("road", String::as_str);
+        let highway = self.highway(arc);
         match highway {
             "service" => "the service road".to_owned(),
             "footway" | "path" | "cycleway" | "steps" | "pedestrian" | "track" => {
@@ -158,10 +166,122 @@ impl Graph {
         }
     }
 
-    fn name(&self, arc: ArcId) -> (Option<String>, Option<String>) {
+    fn labels(&self, arc: ArcId) -> (Option<&str>, Option<&str>) {
         let facts = self.facts(arc.segment());
-        let get = |k: &str| facts.and_then(|f| f.get(k)).cloned();
+        let get = |k: &str| facts.and_then(|f| f.get(k)).map(String::as_str);
         (get("name"), get("ref"))
+    }
+
+    fn name(&self, arc: ArcId) -> (Option<String>, Option<String>) {
+        let (name, reference) = self.labels(arc);
+        (name.map(str::to_owned), reference.map(str::to_owned))
+    }
+
+    /// A shared way, name or route number survives most splits at junctions. Two
+    /// unnamed streets don't count as a match just because both names are missing.
+    fn same_road(&self, a: ArcId, b: ArcId) -> bool {
+        if self.segment(a).span.way == self.segment(b).span.way {
+            return true;
+        }
+        let (name, reference) = self.labels(a);
+        let (other_name, other_ref) = self.labels(b);
+        (name.is_some() && name == other_name) || (reference.is_some() && reference == other_ref)
+    }
+
+    fn highway(&self, arc: ArcId) -> &str {
+        self.facts(arc.segment())
+            .and_then(|f| f.get("highway"))
+            .map_or("", String::as_str)
+    }
+
+    fn driving_maneuver(&self, j: &Junction) -> Option<(&'static str, &'static str)> {
+        let movement = modifier(j.angle);
+        if movement == "uturn" {
+            return Some(("turn", movement));
+        }
+        let from = self.highway(j.in_arc);
+        let to = self.highway(j.out_arc);
+        let same = self.same_road(j.in_arc, j.out_arc);
+        // Mark where a ramp joins the main road, or the ramp instruction could
+        // appear to last until the next motorway exit, many kilometres away.
+        let joining = from.ends_with("_link") && matches!(to, "motorway" | "trunk");
+        if j.alternatives().next().is_none() {
+            // A change of sign or a bend with nowhere else to go needs no instruction.
+            if j.angle.abs() >= 50. && !same && self.labels(j.out_arc) != (None, None) {
+                return Some(("turn", movement));
+            }
+            return joining.then_some(("continue", "straight"));
+        }
+
+        let minor = |h: &str| h.ends_with("_link") || matches!(h, "service" | "track");
+        let leaving = minor(to) && !minor(from);
+        let staying = !minor(from) && !minor(to) && (same || movement == "straight");
+        // Keep a choice between comparable branches, even if the name stays the same.
+        // A clearly straighter continuation wins unless we're taking an exit.
+        let other = j
+            .alternatives()
+            .filter_map(|r| {
+                let arc = r.arc?;
+                let angle = signed(r.bearing - j.bearing_in);
+                if angle.abs() >= 50. || j.angle.abs() >= 50. || (angle - j.angle).abs() >= 60. {
+                    return None;
+                }
+                if staying && minor(self.highway(arc)) {
+                    return None;
+                }
+                (leaving
+                    || joining
+                    || angle.abs() <= j.angle.abs() + FORK_MARGIN_DEG
+                    || (!same && self.same_road(j.in_arc, arc)))
+                .then_some(angle)
+            })
+            .min_by(|a, b| (a - j.angle).abs().total_cmp(&(b - j.angle).abs()));
+        if let Some(angle) = other {
+            return Some(("fork", j.keep(angle)));
+        }
+        if movement == "straight" {
+            return (joining || leaving).then_some(("continue", movement));
+        }
+        // A road can bend past a cross street. Still speak up if another road goes
+        // straight ahead or if staying on this one requires a substantial turn.
+        let bend = if same {
+            j.angle.abs() < 60.
+        } else {
+            j.angle.abs() < 45. && from == to && self.labels(j.in_arc) == self.labels(j.out_arc)
+        };
+        if bend
+            && !leaving
+            && !joining
+            && j.alternatives()
+                .all(|r| signed(r.bearing - j.bearing_in).abs() > j.angle.abs() + FORK_MARGIN_DEG)
+        {
+            return None;
+        }
+        Some(("turn", movement))
+    }
+
+    /// Walking and cycling retain street name changes as orientation cues.
+    fn walk_or_bike_maneuver(&self, j: &Junction) -> Option<(&'static str, &'static str)> {
+        let renamed = self.labels(j.in_arc) != self.labels(j.out_arc);
+        let movement = modifier(j.angle);
+        let obvious = !renamed
+            && j.angle.abs() < 45.
+            && j.alternatives()
+                .all(|r| signed(r.bearing - j.bearing_in).abs() > j.angle.abs() + 35.);
+        if j.alternatives().next().is_none() || obvious {
+            return (renamed && self.labels(j.out_arc).0.is_some())
+                .then_some(("new name", movement));
+        }
+        let angles = || j.alternatives().map(|r| signed(r.bearing - j.bearing_in));
+        if j.angle.abs() < 50. && angles().any(|a| a.abs() < 50. && (a - j.angle).abs() < 60.) {
+            let other =
+                angles().min_by(|a, b| (a - j.angle).abs().total_cmp(&(b - j.angle).abs()))?;
+            return Some(("fork", j.keep(other)));
+        }
+        if movement == "straight" {
+            return renamed.then_some(("continue", movement));
+        }
+        Some(("turn", movement))
     }
 
     pub(crate) fn roundabout(&self, arc: ArcId) -> bool {
@@ -430,52 +550,21 @@ impl Policy<'_> {
                     });
                 }
                 (false, false) => {
-                    let alternatives: Vec<&Road> = j.alternatives().collect();
-                    let renamed = graph.name(j.in_arc) != graph.name(j.out_arc);
-                    let m = modifier(j.angle);
-                    let fork = alternatives.iter().any(|r| {
-                        let a = signed(r.bearing - j.bearing_in);
-                        a.abs() < 50. && j.angle.abs() < 50. && (a - j.angle).abs() < 60.
-                    });
-                    // Following the clearly straightest legal road on the same street is no decision.
-                    let obvious = !renamed
-                        && j.angle.abs() < 45.
-                        && alternatives
-                            .iter()
-                            .all(|r| signed(r.bearing - j.bearing_in).abs() > j.angle.abs() + 35.);
                     let (pushed, pushing) = (route.trace[k].push, route.trace[k + 1].push);
-                    let kind = if pushed != pushing {
-                        Some(if pushing { "dismount" } else { "remount" })
-                    } else if alternatives.is_empty() || obvious {
-                        (renamed && graph.name(j.out_arc).0.is_some()).then_some("new name")
-                    } else if m == "uturn" {
-                        Some("turn")
-                    } else if fork {
-                        Some("fork")
-                    } else if m == "straight" {
-                        renamed.then_some("continue")
+                    let action = if pushed != pushing {
+                        Some((
+                            if pushing { "dismount" } else { "remount" },
+                            modifier(j.angle),
+                        ))
+                    } else if self.mode == Mode::Car {
+                        graph.driving_maneuver(j)
                     } else {
-                        Some("turn")
+                        graph.walk_or_bike_maneuver(j)
                     };
-                    if let Some(kind) = kind {
-                        let modifier = if kind == "fork" {
-                            // Keep left or right relative to the nearest other branch.
-                            let other = alternatives
-                                .iter()
-                                .map(|r| signed(r.bearing - j.bearing_in))
-                                .min_by(|a, b| (a - j.angle).abs().total_cmp(&(b - j.angle).abs()))
-                                .unwrap_or(0.);
-                            Some(if j.angle < other {
-                                "slight left"
-                            } else {
-                                "slight right"
-                            })
-                        } else {
-                            Some(m)
-                        };
+                    if let Some((kind, movement)) = action {
                         maneuvers.push(Pending {
                             kind,
-                            modifier,
+                            modifier: Some(movement),
                             junction: Some(k),
                             exit: None,
                             first: k + 1,
@@ -499,18 +588,10 @@ impl Policy<'_> {
             let end_index = route.ends[last - 1];
             let first_arc = route.trace[pending.first].arc;
             let (name, reference) = graph.name(route.trace[pending.named].arc);
-            // The next maneuver shapes lane choice when it follows within the lookahead.
-            let lookahead = |k: usize| -> Option<&'static str> {
-                let n = maneuvers.get(m + 1)?;
-                let nk = n.junction?;
-                let ahead: u64 = route.trace[k + 1..=nk]
-                    .iter()
-                    .map(|t| u64::from(t.start_mm.abs_diff(t.end_mm)))
-                    .sum();
-                (nk > k && ahead <= LOOKAHEAD_MM)
-                    .then_some(n.modifier)
-                    .flatten()
-            };
+            // Count down once per step. A long stretch without instructions can have
+            // hundreds of lane-tagged intersections before the next maneuver.
+            let mut remaining_mm = distance_mm;
+            let next = maneuvers.get(m + 1).and_then(|n| n.modifier);
             let mut intersections = Vec::new();
             if pending.junction.is_none() {
                 let b = graph.departure(first_arc);
@@ -540,6 +621,10 @@ impl Policy<'_> {
                 if pending.junction.is_none() && k < pending.first {
                     continue;
                 }
+                if k >= pending.first {
+                    let t = &route.trace[k];
+                    remaining_mm -= u64::from(t.start_mm.abs_diff(t.end_mm));
+                }
                 let decision = j.alternatives().next().is_some();
                 let movement = if Some(k) == pending.junction {
                     pending.modifier.unwrap_or("straight")
@@ -551,7 +636,11 @@ impl Policy<'_> {
                     .and_then(|f| turn_lanes(f, j.in_arc.reverse()))
                 {
                     Some(arrows) if decision || Some(k) == pending.junction => {
-                        let (lanes, conflict) = lane_guidance(arrows, movement, lookahead(k));
+                        let (lanes, conflict) = lane_guidance(
+                            arrows,
+                            movement,
+                            next.filter(|_| remaining_mm <= LOOKAHEAD_MM),
+                        );
                         (Some(lanes), conflict)
                     }
                     _ => (None, false),
@@ -572,7 +661,7 @@ impl Policy<'_> {
                 Some(k) => {
                     let j = &junctions[k];
                     let after = if pending.kind == "roundabout" {
-                        junctions[last.saturating_sub(1).min(junctions.len() - 1)].bearing_out
+                        junctions[pending.named - 1].bearing_out
                     } else {
                         j.bearing_out
                     };
@@ -769,6 +858,109 @@ fn collapse(steps: &mut Vec<Step>) {
 #[cfg(test)]
 mod tests {
     use super::{Maneuver, Step, collapse};
+    use crate::{ALL, Coord, GraphBuilder, Mode, Span, access::Tags};
+
+    /// Approach from the south. The chosen road and an optional branch end at
+    /// (x, y) relative to the junction, in units of roughly 11 m.
+    fn drive(
+        approach: &[(&str, &str)],
+        onward: &[(&str, &str)],
+        end: (i32, i32),
+        branch: Option<(&str, i32, i32)>,
+    ) -> Vec<Step> {
+        let mut b = GraphBuilder::default();
+        let mut vertex = |id, (x, y)| {
+            b.vertex(
+                id,
+                Coord {
+                    lon_e7: x * 1000,
+                    lat_e7: y * 1000,
+                },
+                ALL,
+            )
+            .unwrap()
+        };
+        let start = vertex(1, (0, -10));
+        let junction = vertex(2, (0, 0));
+        let target = vertex(3, end);
+        let other = branch.map(|(h, x, y)| (h, vertex(4, (x, y))));
+        let mut road = |way, from, to, tags: &[(&str, &str)]| {
+            let class = b.add_class(Tags(tags).facts()).unwrap();
+            b.classified_segment(
+                from,
+                to,
+                Span {
+                    way,
+                    first: 0,
+                    last: 1,
+                },
+                &[],
+                class,
+            )
+            .unwrap();
+        };
+        road(1, start, junction, approach);
+        road(2, junction, target, onward);
+        if let Some((highway, v)) = other {
+            road(3, junction, v, &[("highway", highway)]);
+        }
+        let graph = b.build().unwrap();
+        let policy = graph.default_policy(Mode::Car);
+        let route = policy.route_vertices(start, target, false).unwrap();
+        let steps = policy.directions(&route);
+        assert_eq!(
+            steps.iter().map(|s| s.distance_mm).sum::<u64>(),
+            route.distance_mm
+        );
+        assert_eq!(
+            steps.iter().map(|s| s.duration_ms).sum::<u64>(),
+            route.duration_ms
+        );
+        steps
+    }
+
+    #[test]
+    fn straight_crossings_keep_lane_hints_without_announcing_a_new_name() {
+        let main = [
+            ("highway", "primary"),
+            ("name", "Main"),
+            ("turn:lanes", "left|through"),
+        ];
+        let next = [("highway", "primary"), ("name", "High Street")];
+        let steps = drive(&main, &next, (0, 10), Some(("secondary", -10, 0)));
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].geometry_range, [0, 2]);
+        let lanes = steps[0].intersections[1].lanes.as_ref().unwrap();
+        assert!(!lanes[0].valid && lanes[1].recommended);
+        assert_eq!(steps[1].name.as_deref(), Some("High Street"));
+        assert_eq!(drive(&main, &next, (4, 10), None).len(), 2);
+    }
+
+    #[test]
+    fn passing_a_ramp_is_quiet_but_taking_it_and_joining_the_motorway_are_not() {
+        let road = [("highway", "motorway"), ("ref", "A1")];
+        let ramp = [("highway", "motorway_link")];
+        let through = drive(&road, &road, (0, 10), Some(("motorway_link", 1, 10)));
+        assert_eq!(through.len(), 2);
+        let service = drive(&road, &road, (0, 10), Some(("service", -1, 10)));
+        assert_eq!(service.len(), 2);
+        let exit = drive(&road, &ramp, (1, 10), Some(("motorway", 0, 10)));
+        assert_eq!(exit[1].instruction, "Keep right at the fork onto the ramp");
+        let merge = drive(&ramp, &road, (0, 10), None);
+        assert_eq!(merge[1].instruction, "Continue onto A1");
+    }
+
+    #[test]
+    fn a_bend_is_quiet_but_a_fork_or_turn_on_the_same_street_still_matters() {
+        let main = [("highway", "primary"), ("name", "Main")];
+        let numbered = [("highway", "primary"), ("name", "Main"), ("ref", "DN1")];
+        let bend = drive(&main, &numbered, (10, 8), Some(("secondary", -10, 0)));
+        assert_eq!(bend.len(), 2);
+        let fork = drive(&main, &main, (-2, 10), Some(("primary", 2, 10)));
+        assert_eq!(fork[1].instruction, "Keep left at the fork onto Main");
+        let turn = drive(&main, &main, (10, 0), Some(("primary", 0, 10)));
+        assert_eq!(turn[1].instruction, "Turn right onto Main");
+    }
 
     fn step(kind: &'static str, name: &str, before: u16, after: u16, metres: u64) -> Step {
         Step {

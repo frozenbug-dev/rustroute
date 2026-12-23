@@ -9,14 +9,14 @@ target/release/rustroute route data/out/romania.rr --from 26.0707,44.4700 --to 2
 
 ```json
 "legs": [{
-  "distance_mm": 2693818, "duration_ms": 225918,
+  "distance_mm": 2693818, "duration_ms": 331567,
   "steps": [..., {
     "maneuver": {"type": "roundabout", "modifier": "sharp left", "exit": 4,
-                 "location": [26.0777248, 44.4672017], "bearing_before": 119, "bearing_after": 341},
+                 "location": [26.0777248, 44.4672017], "bearing_before": 119, "bearing_after": 319},
     "instruction": "At the roundabout, take the 4th exit onto Piața Arcul de Triumf",
     "name": "Piața Arcul de Triumf", "ref": "DN1",
-    "distance_mm": 178097, "duration_ms": 10686,
-    "geometry_range": [28, 55],
+    "distance_mm": 1377917, "duration_ms": 138344,
+    "geometry_range": [28, 75],
     "intersections": [{"location": [26.0777248, 44.4672017], "geometry_index": 28,
                        "bearings": [182, 299], "entry": [true, false], "in": 1, "out": 0}, ...]
   }, ...]
@@ -28,7 +28,9 @@ target/release/rustroute route data/out/romania.rr --from 26.0707,44.4700 --to 2
 - A route through via points (`--via`, or more than two `locations`) has one leg per pair of consecutive points. Each leg starts with `depart` and ends with `arrive`. The search chooses the best legal approach to each via point for the trip as a whole. A via point can mark a legal turn back, and it preserves the incoming turn restrictions and access rules. Repeating a point gives a zero-length leg.
 - `geometry_range` gives inclusive indices into the route `geometry` (the whole route, also for later legs). Consecutive steps share their boundary point. The final `arrive` step has a zero-length range.
 - Maneuver types: `depart`, `turn`, `continue`, `new name`, `fork`, `roundabout` (with `exit`) and `arrive`. Modifiers are `straight`, `slight left|right`, `left|right`, `sharp left|right` and `uturn`. They come from the signed angle between the bearing in and the bearing out.
-- A junction becomes a step when the name changes, when the turn is not an obvious continuation (a turn of 45° or more, or another legal road within 35° of the chosen one), at forks between two similar legal roads, and at roundabout entries.
+- Car directions group straight crossings and ordinary bends into the current step, even when the street name or route number changes. The step names the road at the maneuver. Later junctions and their lane hints stay in `intersections`.
+- At a fork, car directions compare the legal branches with the direction of approach. If the route goes straight and a similar road branches off at 10°, for example, you can still get a “Keep left” or “Keep right” on the same street. Passing a ramp or service road on the main road usually needs no instruction. Taking the ramp and joining a motorway or trunk road still get directions.
+- Walking and cycling directions keep street name changes as orientation cues.
 - Roundabout exits count only the exits this mode may legally take, and the step is named after the exit road.
 - Unnamed roads are described by kind: "the service road", "the footway", "the ramp".
 - A cleanup pass removes noise from dual carriageways and squares. A step shorter than 35 m that is followed by a turn back onto the same road, or onto the road before it, becomes one maneuver with the combined angle. A U-turn through a median opening reads "Make a U-turn onto …". A short name change just before a roundabout is folded away.
