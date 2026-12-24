@@ -1,39 +1,46 @@
 # Scale
 
-rustroute keeps the whole graph in memory, using fixed-width tables. This page records what was measured, where the tables stand, and what has to change for Europe and the planet. Europe has been built and served on a 61 GiB machine. The planet has **not** been built: its figures are projections from Europe.
+rustroute keeps a graph in fixed-width tables that are mapped from the graph file, so a graph can be larger than the memory of the machine that serves it. This page records what was measured, where the tables stand, and what to expect for the planet. Europe has been built and served on a 61 GiB machine, and served within 6 GiB. The planet has **not** been built: its figures are projections from Europe.
 
 ## Europe
 
-Geofabrik's Europe extract (35.7 GB PBF), built and served in December 2026 on one Linux host with 32 threads and 61 GiB of memory, with swap disabled for the process. Sort budget 3 GiB.
+Geofabrik's Europe extract (35.7 GB PBF), measured in December 2026 on one Linux host with 32 threads and 61 GiB of memory, with swap disabled. "Before" is the version that read the whole graph into memory and searched along every road.
 
-| | Europe |
-|---|---|
-| Build | 21 min 42 s, 24.0 GiB peak |
-| Temporary data written while sorting | 353 GB in total, over several passes |
-| Graph file | 14.8 GB |
-| Vertices / segments / arcs | 146 M / 186 M / 370 M |
-| Shape points | 1.01 B |
-| Road classes | 16.4 M |
-| Open and check the graph (`validate`) | 100 s, 23.1 GiB peak |
-| `serve` ready | 106 s, 23.8 GiB resident |
-| `serve` after connected routes in all three modes | 25.5 GiB resident |
-| Warm car route in Berlin / Paris / Madrid / Bucharest | 11.4 / 9.6 / 8.9 / 1.3 ms |
-| Car matrix in Berlin, 12 / 36 reachable stops | 0.3 / 0.6 s |
-| Berlin–Munich, 584 km | 4.5 s, 4.8 M states settled |
-| Paris–Berlin, 1,058 km | 37 s, 27.5 M states settled |
-| Madrid–Warsaw | not finished after 120 s, 30.9 GiB resident |
+| | Before | Now |
+|---|---|---|
+| Build, sort budget 3 GiB | 21 min 42 s | 28 min 14 s |
+| Memory during the build | 24.0 GiB peak | fits in 40 GiB, of which the kernel can drop a part |
+| Graph file | 14.8 GB | 32.3 GB |
+| `serve` ready | 98 s | 0.6 s |
+| `serve` private memory after the whole benchmark | 31.6 GiB | 0.9 GiB, and 6 GiB of the file cached |
 
-The first connected route of each mode takes 4 to 6 s more, to find which roads are connected. A* and Dijkstra returned the same weight, duration and distance for Vienna–Budapest (0.58 M states settled against 4.6 M).
+| Warm server, median (slowest 5 %) | Before | Now |
+|---|---|---|
+| Car, 2–5 km | 5.3 ms (33 ms) | 1.5 ms (9 ms) |
+| Car, 80–150 km | 94 ms (over 60 s) | 4.9 ms |
+| Car, 250–400 km | 0.89 s (5.0 s) | 11 ms (16 ms) |
+| Car, 500–800 km | 3.6 s (26 s) | 17 ms (41 ms) |
+| Car, 1,000–1,500 km | 13.8 s (over 60 s) | 24 ms (79 ms) |
+| Car, 2,000–3,500 km | no answer in 60 s | 0.11 s (0.14 s) |
+| Bike / walk, 80–150 km | 49 / 33 ms | 4.9 / 5.0 ms |
+| Car matrix in one city, 10×10 / 30×30 | 148 / 129 ms | 2.5 / 7.1 ms |
+| Car matrix in one city, 100×100 | server killed at 45 GiB | 0.38 s |
+
+Every weight, duration and distance that both versions found is the same. The benchmark is `bench/routing.py` with 16 routes per distance up to 150 km and 6 beyond, and one matrix per size, so the slowest 5 % rests on few requests.
+
+Europe has 146 M vertices, 186 M segments, 370 M arcs, 1.01 B shape points and 16.4 M road classes, in 422,697 cells of the finest level and 106 of the coarsest. The ways through cells take 5.5 GB of the file for all three modes together.
+
+**With 6 GiB of memory** and nothing of the file cached, the server is ready in 0.7 s and answers the same benchmark at nearly the same speed once warm. The first request in an area takes longer, because its roads have to come from the disk: usually 10 to 100 ms in a city and up to half a second across a continent, on an NVMe disk. The slowest was 2.5 s, for a destination that cannot be reached, which makes a search look at the coarsest cells of all of Europe.
 
 What to watch for:
 
-- **Routes over about 600 km miss the default 10 s deadline.** Raise `--timeout-ms` for them, or wait for a prepared search (see below).
-- **A stop that cannot be reached makes a matrix explore the whole continent**, once per source and on every core at the same time, until the deadline. With the default 10 s deadline, 36 random Berlin stops ended in `cancelled` at 37 GiB. With a 60 s deadline, 12 such stops passed 50 GiB and the server was killed. Keep the deadline short on a server that answers matrices, and do not run such a matrix from the command line, which has no deadline.
-- **`connected` ignores one-way streets.** A point can snap to a street that belongs to the network but that a car cannot legally leave or reach, which gives `no_path` or a search up to the deadline.
+- **Requests with their own profile, trip context or departure time follow every road**, as before. In Europe they are fast within a city or region and slow beyond about 600 km. A stop that cannot be reached makes them look at a whole continent, which `serve --search-memory-mib` stops: 36 Berlin stops with a trip context ended in `search_too_large` with the server at 14 GiB, and it went on answering. The command line has neither that limit nor a deadline.
+- **Use a fast local disk.** With less memory than the graph file, the first request in an area waits for the disk.
+- **`connected` ignores one-way streets.** A point can snap to a street that belongs to the network but that a car cannot legally leave or reach, which gives `no_path`.
 
 ## Romania, before and after
 
-The December 2026 memory work, measured on the same graph. The graph file, 120 routes with steps and lanes, 60 matrices and a park-and-walk trip were identical before and after.
+The first round of the December 2026 memory work, before graphs were mapped, measured on the same graph. The graph file, 120 routes with steps and lanes, 60 matrices and a park-and-walk trip were identical before and after.
 
 | | Before | After |
 |---|---|---|
@@ -50,7 +57,7 @@ Where it came from:
 - **Smaller search labels.** A route keeps its labels in pages with a small lookup table beside them, instead of in one large hash map that is copied each time it grows. A long route takes about 180 bytes per settled state, down from about 340.
 - **No regrowth on open.** The shape table is reserved once, from the size of the file.
 
-Large matrices did not improve. Each worker still allocates a full cost table (24 bytes per arc) once its search passes an eighth of the graph, so a Romania server answering matrices of up to 36 stops on 32 threads peaks at 5.7 to 6.1 GiB.
+Large matrices only improved later, by leaping over cells (see [serving](serve.md#acceleration)). At this point each worker still allocated a full cost table (24 bytes per arc) once its search passes an eighth of the graph, so a Romania server answering matrices of up to 36 stops on 32 threads peaked at 5.7 to 6.1 GiB.
 
 ## Germany and earlier Romania figures
 
@@ -100,7 +107,7 @@ Where it came from:
 - **Matrices.** Search scratch starts sparse and becomes a dense per-arc array only once a search grows past an eighth of the graph, instead of allocating about 92 MiB for every search. Targets are indexed by vertex and segment instead of scanned at every settled state, and duplicate sources are priced once.
 - **Live matching.** Observations find their way's segments and their junction node by binary search over the importer's way and node order, instead of scanning the whole segment table.
 
-Cars later gave this sharing up. Turns, traffic lights and the ban on turning back mid-street (see `policies.md`) make the next step depend on the road a car arrives by, so its search holds one label per arc instead of one per vertex. Bucharest–Cluj settles 1.32 M states in 0.79 s and the 60 km route takes 96 ms, while a city route takes 0.75 ms. Bikes and walkers still share labels. The bearings and controls themselves cost no memory: they sit in spare bits of the segment and vertex rows. Contracting chains of vertices where the road just continues, or a prepared search, would recover the time.
+Cars later gave this sharing up. Turns, traffic lights and the ban on turning back mid-street (see `policies.md`) make the next step depend on the road a car arrives by, so its search holds one label per arc instead of one per vertex. Bucharest–Cluj settles 1.32 M states in 0.79 s and the 60 km route takes 96 ms, while a city route takes 0.75 ms. Bikes and walkers still share labels. The bearings and controls themselves cost no memory: they sit in spare bits of the segment and vertex rows. Leaping over cells has since recovered the time and much more: routes of 500 to 800 km take about 10 ms.
 
 `rustroute validate` reports each table's use against its limit (`capacity`). Germany uses 2.7 % of the shape point table and 0.5 % of the vertex table.
 
@@ -114,24 +121,24 @@ Scaled linearly from Europe by PBF size (about 86 GB, 2.4 times Europe). Road de
 | Arcs | 0.89 B | 4.29 B (u32) |
 | Segments | 0.45 B | 2.15 B (2³¹) |
 | Vertices | 0.35 B | 4.29 B (u32) |
-| Build peak memory | ≈58 GiB | |
+| Build time | ≈70 min | |
 | Temporary data written | ≈850 GB | |
-| Graph file | ≈36 GB | |
-| Server resident | ≈61 GiB | |
+| Graph file | ≈78 GB | |
+| Server private memory | ≈1–2 GiB plus running searches | |
 
 What follows:
 
 - **The tables fit the planet.** Shape points come nearest, at a little over half of u32. The capacity errors name the table that overflows, and a core test exercises every limit with tiny artificial values.
-- **Memory needs a machine with about 96 to 128 GB.** To serve the planet from less, memory-map the graph instead of decoding it, so that only the regions in use stay resident, and store the spatial index and adjacency in the file rather than rebuilding them. That would also remove most of the 106 s a Europe server needs to start.
-- **Long queries need preparation.** Contraction hierarchies or landmarks (ALT) for the default metric, with the general search kept for profiles, live data and departure times, are the next step for long routes.
-- **Matrices need a bound on unreachable stops,** by ruling them out before the search or by limiting how many large searches run at once.
-- **Spatial shards** (local IDs, a cross-shard target table, boundary turns and restriction prefixes intact) are only needed to spread one graph over several machines. None of this exists yet.
+- **Serving it should not need a large machine.** The graph would not fit in the memory of a 64 GB machine, but Europe is served well from a fifth of its size. More memory means fewer requests that wait for the disk.
+- **Building it is untested.** The tables grow in scratch files, but the list of roads per junction and the network that is cut into cells are in memory, which was not measured apart from the cached files. Expect to need 64 GB or more.
+- **Spatial shards** are only needed to spread one graph over several machines. None of this exists yet.
 
 ## Reproduce
 
 ```sh
 curl -fL -o data/in/europe.osm.pbf https://download.geofabrik.de/europe-latest.osm.pbf
 /usr/bin/time -v target/release/rustroute build data/in/europe.osm.pbf -o data/out/europe.rr --sort-mib 3072   # needs a few hundred GB of free disk
+python3 bench/routing.py data/out/europe.rr --memory-max 45G --short 16 --long 6 --matrices 1 --load 40 --repeat 2
 
 curl -fL -o data/in/germany.osm.pbf https://download.geofabrik.de/europe/germany-latest.osm.pbf
 /usr/bin/time -v target/release/rustroute build data/in/germany.osm.pbf -o data/out/germany.rr --sort-mib 2048

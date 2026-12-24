@@ -1,6 +1,6 @@
 # Serving and acceleration
 
-`rustroute serve` keeps one graph in memory and answers the same schema 1 route, matrix and trip requests as the CLI over HTTP. It runs on axum and tokio, and describes itself as an OpenAPI 3.1 document. Long routes and matrices leap over whole pieces of the map; see [acceleration](#acceleration).
+`rustroute serve` opens one graph and answers the same schema 1 route, matrix and trip requests as the CLI over HTTP. It runs on axum and tokio, and describes itself as an OpenAPI 3.1 document. Long routes and matrices leap over whole pieces of the map; see [acceleration](#acceleration).
 
 ```sh
 export RUSTROUTE_API_KEY=$(openssl rand -hex 24)   # optional: enables publishing live feeds over HTTP
@@ -85,7 +85,7 @@ A policy compiles the profile's rules over every road class, and on Romania this
 | Car route, 80–150 km | 5.1 ms |
 | Car route, 500–800 km | 9.5 ms |
 | Car matrix, 10×10 / 30×30 / 100×100 stops in one city | 3 / 9 / 42 ms |
-| Server ready | 0.1 s after start |
+| Server ready | 0.05 s after start |
 
 ## Acceleration
 
@@ -102,7 +102,7 @@ The answer costs exactly what a search along every road finds. That holds for ro
 | With a `profile`, a `context` or `depart_at` | No: these change what roads cost, so the search follows every road |
 | `--search dijkstra` on `rustroute route` | No, to check the results |
 
-A graph built by a version with other built-in rules still works, but opens slowly and does not leap until it is rebuilt; the log says so.
+A graph built by a version with other built-in rules still works, but takes longer to open and does not leap until it is rebuilt; the log says so.
 
 ### A*
 

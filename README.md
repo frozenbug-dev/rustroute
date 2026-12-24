@@ -294,7 +294,7 @@ rustroute inspect data/out/monaco.rr --way 4227277
 
 Inspecting a PBF logs element counts; `--survey` counts tag presence. Inspecting a graph returns its counts, and `--way` shows one way's geometry, kept tags and speed rows in km/h (car, bike, walk; forward then reverse; zero means no travel).
 
-`build` sorts node references on disk next to the output (or in `--tmp-dir`). `--sort-mib` (default 256) budgets the sort buffers; the finished graph needs memory on top. A finished graph replaces the destination atomically. The graph format is experimental: rebuild from the PBF after upgrading. See [scale](docs/scale.md) for Europe measurements and planet projections: Europe builds in 24 GiB and serves from about 26 GiB.
+`build` sorts node references on disk next to the output (or in `--tmp-dir`). `--sort-mib` (default 256) budgets the sort buffers; numbering and cutting up the finished graph needs memory on top. A finished graph replaces the destination atomically. The graph format is experimental: rebuild from the PBF after upgrading. See [scale](docs/scale.md) for Europe measurements and planet projections: Europe builds in half an hour within 40 GiB, serves from as little as 6 GiB, and answers a 3,000 km car route in about 0.1 s.
 
 ### Routing coverage
 
