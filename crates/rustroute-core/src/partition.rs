@@ -6,6 +6,7 @@
 //! place. Try four directions, keep the best cut, and repeat on both halves.
 use crate::Coord;
 use rayon::prelude::*;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 /// A road between two vertices, and how much it counts when a cut goes through it.
 pub(crate) type Link = (u32, u32, u32);
@@ -44,24 +45,33 @@ const PARALLEL: usize = 4096;
 /// Share of the vertices on either side that a cut may not go through, as a divisor.
 const FIXED: u64 = 4;
 
-/// Cut a network into cells of at most `sizes` vertices, finest level first.
-pub(crate) fn partition(coords: &[Coord], links: Vec<Link>, sizes: &[u32]) -> Nest {
-    partition_above(coords, links, sizes, COARSE_ABOVE)
+/// Cut a network into cells of at most `sizes` vertices, finest level first. The links are asked
+/// for by number, more than once: those of the planet take gigabytes to keep.
+pub(crate) fn partition(
+    coords: &[Coord],
+    count: usize,
+    link: impl Fn(usize) -> Link,
+    sizes: &[u32],
+) -> Nest {
+    partition_above(coords, count, link, sizes, COARSE_ABOVE)
 }
 
-fn partition_above(coords: &[Coord], links: Vec<Link>, sizes: &[u32], coarse: usize) -> Nest {
+fn partition_above(
+    coords: &[Coord],
+    count: usize,
+    link: impl Fn(usize) -> Link,
+    sizes: &[u32],
+    coarse: usize,
+) -> Nest {
     let top = sizes.len() - 1;
+    let links = || (0..count).map(&link);
     if coords.len() <= coarse {
         let ids = (0..coords.len() as u32).collect();
+        let links: Vec<Link> = links().collect();
         let part = Part::new(ids, coords.to_vec(), vec![1; coords.len()], &links);
         return part.divide(top, sizes);
     }
-    let clusters = Clusters::new(
-        coords,
-        vec![1; coords.len()],
-        links.iter().copied(),
-        CLUSTER,
-    );
+    let clusters = Clusters::new(coords, vec![1; coords.len()], links(), CLUSTER);
     let ids = (0..clusters.sizes.len() as u32).collect();
     let part = Part::new(ids, clusters.coords, clusters.sizes, &clusters.links);
     // The coarsest cells, as lists of clusters, then as lists of vertices.
@@ -80,19 +90,21 @@ fn partition_above(coords: &[Coord], links: Vec<Link>, sizes: &[u32], coarse: us
         cell.push(v as u32);
     }
     let cell = |v: u32| cell_of[clusters.of[v as usize] as usize];
-    let mut inner: Vec<(u32, Link)> = links
-        .into_par_iter()
-        .filter(|&(a, b, _)| cell(a) == cell(b))
-        .map(|(a, b, w)| (cell(a), (local[a as usize], local[b as usize], w)))
-        .collect();
-    inner.par_sort_unstable();
+    let inside = || links().filter(|&(a, b, _)| cell(a) == cell(b));
+    let mut counts = vec![0; cells.len()];
+    for (a, _, _) in inside() {
+        counts[cell(a) as usize] += 1;
+    }
+    let mut inner: Vec<Vec<Link>> = counts.into_iter().map(Vec::with_capacity).collect();
+    for (a, b, w) in inside() {
+        inner[cell(a) as usize].push((local[a as usize], local[b as usize], w));
+    }
+    drop(local);
     let parts: Vec<Nest> = members
         .into_par_iter()
-        .enumerate()
-        .map(|(i, ids)| {
-            let i = i as u32;
-            let row = inner.partition_point(|l| l.0 < i)..inner.partition_point(|l| l.0 <= i);
-            let links: Vec<Link> = inner[row].iter().map(|l| l.1).collect();
+        .zip(inner)
+        .map(|(ids, mut links)| {
+            links.par_sort_unstable();
             let at = ids.iter().map(|&v| coords[v as usize]).collect();
             let sizes_of = vec![1; ids.len()];
             // A cell of the coarsest level by construction, whatever its size came to.
@@ -164,29 +176,32 @@ impl Clusters {
     /// vertices or fewer. Returns how many.
     fn merge(&mut self, most: u32) -> usize {
         let sizes = &self.sizes;
-        let choices: Vec<(u32, u32)> = self
-            .links
-            .par_chunk_by(|x, y| x.0 == y.0)
-            .filter_map(|row| {
-                let a = row[0].0;
-                row.iter()
-                    .filter(|l| sizes[a as usize] + sizes[l.1 as usize] <= most)
-                    .map(|l| {
-                        // Many roads between two small groups belong together.
-                        let both = u64::from(sizes[a as usize]) * u64::from(sizes[l.1 as usize]);
-                        ((u64::from(l.2) << 32) / both, mix(a, l.1), l.1)
-                    })
-                    .max()
-                    .map(|(_, _, b)| (a, b))
-            })
+        // Each group writes its own, so the order does not matter.
+        let best: Vec<AtomicU32> = (0..self.count)
+            .into_par_iter()
+            .map(|_| AtomicU32::new(u32::MAX))
             .collect();
-        let mut best = vec![u32::MAX; self.count];
-        for (a, b) in choices {
-            best[a as usize] = b;
-        }
+        self.links.par_chunk_by(|x, y| x.0 == y.0).for_each(|row| {
+            let a = row[0].0;
+            let choice = row
+                .iter()
+                .filter(|l| sizes[a as usize] + sizes[l.1 as usize] <= most)
+                .map(|l| {
+                    // Many roads between two small groups belong together.
+                    let both = u64::from(sizes[a as usize]) * u64::from(sizes[l.1 as usize]);
+                    ((u64::from(l.2) << 32) / both, mix(a, l.1), l.1)
+                })
+                .max();
+            if let Some((_, _, b)) = choice {
+                best[a as usize].store(b, Relaxed);
+            }
+        });
+        let best: Vec<u32> = best.into_iter().map(AtomicU32::into_inner).collect();
         let mut number = vec![0; self.count];
         let mut count = 0;
-        let (mut coords, mut merged) = (Vec::new(), Vec::new());
+        // Reserved at once, like the links. Rows that stay unused take no memory.
+        let mut coords = Vec::with_capacity(self.count);
+        let mut merged = Vec::with_capacity(self.count);
         for a in 0..self.count {
             let b = best[a] as usize;
             let mutual = best[a] != u32::MAX && best[b] as usize == a;
@@ -208,6 +223,7 @@ impl Clusters {
             .for_each(|l| (l.0, l.1) = (number[l.0 as usize], number[l.1 as usize]));
         self.links.retain(|l| l.0 != l.1);
         tidy(&mut self.links);
+        self.links.shrink_to_fit();
         self.count = count as usize;
         self.coords = coords;
         self.sizes = merged;
@@ -605,7 +621,7 @@ mod tests {
         let (coords, links) = towns(12);
         for coarse in [usize::MAX, 0] {
             let sizes = [10, 40, 144];
-            let nest = partition_above(&coords, links.clone(), &sizes, coarse);
+            let nest = partition_above(&coords, links.len(), |i| links[i], &sizes, coarse);
             check(&nest, coords.len(), &sizes);
             if coarse == usize::MAX {
                 let first = nest.uppers[1][0] as usize;
@@ -614,7 +630,7 @@ mod tests {
                 assert!(town == (0..144).collect::<Vec<_>>() || town[0] == 144);
                 assert_eq!(nest.uppers[1].len(), 2);
             }
-            let again = partition_above(&coords, links.clone(), &sizes, coarse);
+            let again = partition_above(&coords, links.len(), |i| links[i], &sizes, coarse);
             assert_eq!(nest.leaves, again.leaves);
         }
     }
@@ -629,6 +645,6 @@ mod tests {
             50
         ];
         let sizes = [3, 9];
-        check(&partition(&coords, vec![(0, 0, 1)], &sizes), 50, &sizes);
+        check(&partition(&coords, 1, |_| (0, 0, 1), &sizes), 50, &sizes);
     }
 }

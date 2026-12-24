@@ -5,7 +5,7 @@
 //! them while there is room and drops them when there is not, so a graph can be larger than RAM.
 use anyhow::{Context, Result};
 use bytemuck::Pod;
-use memmap2::{Mmap, MmapMut};
+use memmap2::{Advice, Mmap, MmapMut};
 use std::{fs::File, marker::PhantomData, ops::Deref, path::Path, sync::Arc};
 
 // Rows are stored as they are in memory. Every supported platform is little endian.
@@ -29,9 +29,9 @@ pub(crate) struct Scratch<T> {
 /// A range of rows in a graph file.
 pub(crate) struct Mapped<T: 'static> {
     /// Cut out and checked once, because a search looks up several rows per step. It only
-    /// lives as long as `_map`, so it never leaves this module with this lifetime.
+    /// lives as long as `map`, so it never leaves this module with this lifetime.
     rows: &'static [T],
-    _map: Arc<Mmap>,
+    map: Arc<Mmap>,
 }
 
 impl<T: 'static> Default for Table<T> {
@@ -96,7 +96,7 @@ impl<T: Pod> Table<T> {
         let rows = unsafe { std::slice::from_raw_parts(rows.as_ptr(), rows.len()) };
         Ok(Self::Mapped(Mapped {
             rows,
-            _map: Arc::clone(map),
+            map: Arc::clone(map),
         }))
     }
 
@@ -128,6 +128,21 @@ impl<T: Pod> Table<T> {
             Self::Heap(rows) => rows.try_reserve_exact(len)?,
             Self::Scratch(rows) => rows.reserve(rows.len + len)?,
             Self::Mapped(_) => (),
+        }
+        Ok(())
+    }
+
+    /// Say that the rows are about to be read from start to end. The kernel then fetches the next
+    /// ones early, even when some are skipped, instead of page by page as they are touched.
+    pub(crate) fn read_in_order(&self) -> Result<()> {
+        match self {
+            Self::Heap(_) => (),
+            Self::Scratch(rows) => rows.map.advise(Advice::Sequential)?,
+            Self::Mapped(table) => {
+                let start = table.rows.as_ptr() as usize - table.map.as_ptr() as usize;
+                let len = size_of_val(table.rows);
+                table.map.advise_range(Advice::Sequential, start, len)?;
+            }
         }
         Ok(())
     }

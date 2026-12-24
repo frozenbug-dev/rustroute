@@ -42,11 +42,37 @@ EUROPE = ROMANIA | {
     "Brussels": (4.36, 50.84), "Amsterdam": (4.89, 52.37), "Copenhagen": (12.56, 55.68),
     "Stockholm": (18.06, 59.33), "Zurich": (8.54, 47.37), "Vilnius": (25.28, 54.69),
 }
-AREAS = {"romania": ROMANIA, "europe": EUROPE}
+PLANET = {
+    "Berlin": (13.40, 52.51), "Madrid": (-3.70, 40.42), "Istanbul": (28.95, 41.02),
+    "Moscow": (37.62, 55.75), "Yekaterinburg": (60.60, 56.84), "Novosibirsk": (82.93, 55.03),
+    "Vladivostok": (131.89, 43.12), "Almaty": (76.93, 43.24), "Tehran": (51.40, 35.70),
+    "Delhi": (77.21, 28.63), "Mumbai": (72.87, 19.08), "Bengaluru": (77.59, 12.97),
+    "Bangkok": (100.52, 13.75), "Hanoi": (105.84, 21.02), "Beijing": (116.40, 39.91),
+    "Shanghai": (121.47, 31.23), "Chengdu": (104.07, 30.66),
+    "Cairo": (31.24, 30.05), "Nairobi": (36.82, -1.29), "Lagos": (3.38, 6.52),
+    "Johannesburg": (28.05, -26.20), "Cape Town": (18.42, -33.92), "Casablanca": (-7.62, 33.59),
+    "New York": (-73.98, 40.75), "Los Angeles": (-118.25, 34.05), "Chicago": (-87.64, 41.88),
+    "Houston": (-95.37, 29.76), "Seattle": (-122.33, 47.61), "Toronto": (-79.38, 43.65),
+    "Mexico City": (-99.13, 19.43), "Anchorage": (-149.89, 61.21), "Miami": (-80.20, 25.78),
+    "Sao Paulo": (-46.63, -23.55), "Rio": (-43.20, -22.91), "Buenos Aires": (-58.38, -34.61),
+    "Santiago": (-70.65, -33.44), "Lima": (-77.04, -12.05), "Bogota": (-74.08, 4.65),
+    "Brasilia": (-47.88, -15.79), "Sydney": (151.21, -33.87), "Melbourne": (144.96, -37.81),
+    "Perth": (115.86, -31.95), "Brisbane": (153.02, -27.47),
+}
+AREAS = {"romania": ROMANIA, "europe": EUROPE, "planet": PLANET}
 # Straight-line distance in km between the two ends.
 BANDS = [("2-5 km", 2, 5), ("20-40 km", 20, 40), ("80-150 km", 80, 150),
          ("250-400 km", 250, 400), ("500-800 km", 500, 800), ("1000-1500 km", 1000, 1500),
-         ("2000-3500 km", 2000, 3500)]
+         ("2000-3500 km", 2000, 3500), ("5000-9000 km", 5000, 9000)]
+
+
+def land(point):
+    """The landmass a city is on: there is no road between two of them."""
+    lon, lat = point
+    if lon < -30:
+        # The road from the north ends in Panama.
+        return "North America" if lat > 7.5 else "South America"
+    return "Australia" if lon > 110 and lat < -10 else "Old World"
 
 
 def km(a, b):
@@ -72,7 +98,8 @@ def pairs(cities, low, high, count, rng):
             start = near(rng, rng.choice(places), 0, 3)
             found.append((start, near(rng, start, low, high)))
         return found
-    options = [(a, b) for a in places for b in places if low <= km(a, b) <= high]
+    options = [(a, b) for a in places for b in places
+               if low <= km(a, b) <= high and land(a) == land(b)]
     if not options:
         return []
     return [tuple(near(rng, p, 0, 3) for p in rng.choice(options)) for _ in range(count)]
@@ -278,7 +305,8 @@ def main():
     p.add_argument("--seed", type=int, default=1)
     args = p.parse_args()
     if args.area is None:
-        args.area = "europe" if "europe" in os.path.basename(args.graph) else "romania"
+        name = os.path.basename(args.graph)
+        args.area = next((a for a in AREAS if a in name), "romania")
     report = run(args)
     print("ready", report["ready_s"], "s", report["memory"])
     if args.output:

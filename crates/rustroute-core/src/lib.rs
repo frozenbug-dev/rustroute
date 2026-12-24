@@ -554,9 +554,15 @@ fn order_unless_sorted<T: Pod + Sync>(
     if rows.is_sorted_by_key(&id) {
         return None;
     }
-    let mut order: Vec<u32> = (0..rows.len() as u32).collect();
-    order.par_sort_unstable_by_key(|&i| (id(&rows[i as usize]), i));
-    Some(order.into())
+    // Sorted next to their IDs, because looking those up in the rows of a planet again and again
+    // would wait for the disk.
+    let mut order: Vec<(i64, u32)> = rows
+        .par_iter()
+        .enumerate()
+        .map(|(i, row)| (id(row), i as u32))
+        .collect();
+    order.par_sort_unstable();
+    Some(order.into_iter().map(|(_, i)| i).collect::<Vec<_>>().into())
 }
 
 /// Positions of the rows with this OSM ID, by binary search.

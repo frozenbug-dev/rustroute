@@ -22,7 +22,6 @@ use rayon::prelude::*;
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap, HashSet},
-    path::Path,
 };
 
 /// The most vertices in a cell of each level, finest first.
@@ -48,14 +47,10 @@ pub(super) fn cost(price: Price) -> Option<Cost> {
     (price != NO_WAY).then_some(Cost { weight, ms, mm })
 }
 
-fn price(cost: Cost) -> Result<Price> {
-    let fit = |n: u64| {
-        u32::try_from(n)
-            .ok()
-            .filter(|&n| n != u32::MAX)
-            .context("the cost of crossing a cell exceeds u32")
-    };
-    Ok([fit(cost.weight)?, fit(cost.ms)?, fit(cost.mm)?])
+/// `None` for a number of `limit` or more. In millimetres, `u32` ends at 4,295 km.
+fn price(cost: Cost, limit: u32) -> Option<Price> {
+    let fit = |n: u64| u32::try_from(n).ok().filter(|&n| n < limit);
+    Some([fit(cost.weight)?, fit(cost.ms)?, fit(cost.mm)?])
 }
 
 /// Where the rows of a cell start. One more at the end of the table closes the last cell.
@@ -67,7 +62,8 @@ pub(crate) struct Row {
     exits: u32,
 }
 
-/// The ways through every cell of one level, for one mode.
+/// The ways through every cell of one level, for one mode. A cell so wide that a price does not
+/// fit has no rows, and a search takes the finer cells in it instead.
 #[derive(Debug, Default)]
 pub(crate) struct Level {
     pub rows: Table<Row>,
@@ -196,18 +192,18 @@ fn finest_cells(graph: &Graph) -> usize {
 impl Graph {
     /// Number the graph by cells and price the ways through them. Vertices within a cell are in
     /// Morton order, so that neighbours in space are neighbours in the tables at every scale.
-    pub(super) fn with_cells(self, sizes: &[u32]) -> Result<Self> {
-        let links = self
-            .segments()
-            .par_iter()
+    pub(super) fn with_cells(mut self, sizes: &[u32], limit: u32) -> Result<Self> {
+        // Worked out again for the new numbers, and too big to keep for nothing.
+        (self.offsets, self.arcs) = Default::default();
+        (self.node_order, self.way_order) = (None, None);
+        let link = |i: usize| {
+            let s = &self.segments()[i];
             // Most long trips are by car, so cut few roads for cars and rather more paths.
-            .map(|s| {
-                let car = s.speeds.iter().any(|row| row[Mode::Car as usize] != 0);
-                (s.from.0, s.to.0, if car { 2 } else { 1 })
-            })
-            .collect();
+            let car = s.speeds.iter().any(|row| row[Mode::Car as usize] != 0);
+            (s.from.0, s.to.0, if car { 2 } else { 1 })
+        };
         let coords: Vec<_> = self.vertices().par_iter().map(|v| v.coord).collect();
-        let mut nest = crate::partition::partition(&coords, links, sizes);
+        let mut nest = crate::partition::partition(&coords, self.segments().len(), link, sizes);
         nest.leaves.par_iter_mut().for_each(|leaf| {
             leaf.sort_by_cached_key(|&v| (crate::spatial_index::morton(coords[v as usize]), v));
         });
@@ -238,7 +234,7 @@ impl Graph {
             ..Cells::default()
         };
         for mode in MODES {
-            cells.modes[mode as usize] = price_mode(&graph, &cells, mode)?;
+            cells.modes[mode as usize] = price_mode(&graph, &cells, mode, limit)?;
         }
         graph.cells = Some(cells);
         Ok(graph)
@@ -246,7 +242,7 @@ impl Graph {
 
     /// The cells of a graph big enough to have any use for them.
     pub(super) fn default_cells(self) -> Result<Self> {
-        self.with_cells(&SIZES)
+        self.with_cells(&SIZES, u32::MAX)
     }
 
     pub(crate) fn finest_cell(&self, v: VertexId) -> u32 {
@@ -261,7 +257,7 @@ impl Graph {
 }
 
 /// Everything a trip of this mode may do in each cell, priced from the finest level up.
-fn price_mode(graph: &Graph, cells: &Cells, mode: Mode) -> Result<Overlay> {
+fn price_mode(graph: &Graph, cells: &Cells, mode: Mode, limit: u32) -> Result<Overlay> {
     let policy = graph.default_policy(mode);
     let histories = policy.histories();
     // Every state on a road between two finest cells, which are all there are on any level.
@@ -279,7 +275,6 @@ fn price_mode(graph: &Graph, cells: &Cells, mode: Mode) -> Result<Overlay> {
         .collect();
     crossings.par_sort_unstable();
     let finest = finest_cells(graph);
-    let dir = graph.data.dir.as_deref();
     let mut overlay = Overlay::default();
     (overlay.areas_by_cell, overlay.areas_by_area) = areas(graph, &policy);
     for level in 0..cells.levels() {
@@ -288,7 +283,7 @@ fn price_mode(graph: &Graph, cells: &Cells, mode: Mode) -> Result<Overlay> {
             cells.cell(level, from) != cells.cell(level, to)
         });
         let count = cells.count(level, finest);
-        let next = price_level(&policy, cells, &overlay, level, count, &crossings, dir)?;
+        let next = price_level(&policy, cells, &overlay, level, count, &crossings, limit)?;
         tracing::debug!(
             ?mode,
             level,
@@ -302,6 +297,9 @@ fn price_mode(graph: &Graph, cells: &Cells, mode: Mode) -> Result<Overlay> {
     Ok(overlay)
 }
 
+/// The entries of one cell, its exits and the prices between them.
+type Ways = (Vec<Crossing>, Vec<Crossing>, Vec<Price>);
+
 fn price_level(
     policy: &Policy<'_>,
     cells: &Cells,
@@ -309,9 +307,10 @@ fn price_level(
     level: usize,
     count: usize,
     crossings: &[Crossing],
-    dir: Option<&Path>,
+    limit: u32,
 ) -> Result<Level> {
     let graph = policy.graph;
+    let dir = graph.data.dir.as_deref();
     let sorted = |entering: bool| {
         let mut rows: Vec<(u32, Crossing)> = crossings
             .par_iter()
@@ -324,55 +323,58 @@ fn price_level(
         rows
     };
     let (entries, exits) = (sorted(true), sorted(false));
+    let of = |all: &[(u32, Crossing)], cell: u32| -> Vec<Crossing> {
+        let start = all.partition_point(|e| e.0 < cell);
+        let own = all[start..].iter().take_while(|e| e.0 == cell);
+        own.map(|e| e.1).collect()
+    };
     let mut rows = Vec::with_capacity(count + 1);
-    let mut row = Row::default();
-    for cell in 0..=count as u32 {
-        rows.push(row);
-        let own = |all: &[(u32, Crossing)], start: u32| {
-            all[start as usize..].partition_point(|e| e.0 == cell) as u32
-        };
-        let (a, b) = (own(&entries, row.entries), own(&exits, row.exits));
-        row.entries += a;
-        row.exits += b;
-        row.prices += u64::from(a) * u64::from(b);
-    }
+    rows.push(Row::default());
+    let mut level_entries = Table::new_in(dir)?;
+    let mut level_exits = Table::new_in(dir)?;
     let mut prices = Table::new_in(dir)?;
     let all: Vec<u32> = (0..count as u32).collect();
     for batch in all.chunks(BATCH) {
-        let found: Vec<Vec<Price>> = batch
+        let found: Vec<Option<Ways>> = batch
             .par_iter()
             .map_init(
                 || Local::new(policy, cells, finer),
                 |local, &cell| {
-                    let (a, b) = (rows[cell as usize], rows[cell as usize + 1]);
+                    let (entries, exits) = (of(&entries, cell), of(&exits, cell));
                     local.scope(level, cell);
-                    let mut found = Vec::with_capacity((b.prices - a.prices) as usize);
-                    for (_, from) in &entries[a.entries as usize..b.entries as usize] {
-                        local.run(*from, None)?;
-                        for (_, to) in &exits[a.exits as usize..b.exits as usize] {
-                            found.push(local.cost(*to).map_or(Ok(NO_WAY), price)?);
+                    let mut found = Vec::with_capacity(entries.len() * exits.len());
+                    for &from in &entries {
+                        local.run(from, None);
+                        for &to in &exits {
+                            found.push(match local.cost(to) {
+                                Some(cost) => price(cost, limit)?,
+                                None => NO_WAY,
+                            });
                         }
                     }
-                    Ok(found)
+                    Some((entries, exits, found))
                 },
             )
-            .collect::<Result<_>>()?;
-        for cell in found {
-            prices.extend(&cell)?;
+            .collect();
+        for (cell, found) in batch.iter().zip(found) {
+            if let Some((entries, exits, found)) = found {
+                level_entries.extend(&entries)?;
+                level_exits.extend(&exits)?;
+                prices.extend(&found)?;
+            } else {
+                tracing::debug!(level, cell, "too wide to leap over");
+            }
+            rows.push(Row {
+                prices: prices.len() as u64,
+                entries: level_entries.len() as u32,
+                exits: level_exits.len() as u32,
+            });
         }
     }
-    let keep = |rows: Vec<(u32, Crossing)>| -> Result<Table<Crossing>> {
-        let mut table = Table::new_in(dir)?;
-        table.reserve_exact(rows.len())?;
-        for (_, c) in rows {
-            table.push(c)?;
-        }
-        Ok(table)
-    };
     Ok(Level {
         rows: rows.into(),
-        entries: keep(entries)?,
-        exits: keep(exits)?,
+        entries: level_entries,
+        exits: level_exits,
         prices,
     })
 }
@@ -488,9 +490,9 @@ impl<'p, 'g> Local<'p, 'g> {
     }
 
     /// Everywhere to go from a state, or nowhere once it has left the cell.
-    fn hops(&mut self, id: u32) -> Result<(u32, u32)> {
+    fn hops(&mut self, id: u32) -> (u32, u32) {
         if let Some(row) = self.rows[id as usize] {
-            return Ok(row);
+            return row;
         }
         let start = self.hops.len() as u32;
         let state = self.states[id as usize];
@@ -498,10 +500,13 @@ impl<'p, 'g> Local<'p, 'g> {
         let head = graph.segment(state.arc).ends(state.arc.reverse()).1;
         let finest = graph.finest_cell(head);
         if self.cells.cell(self.level, finest) == self.cell {
-            if let Some(finer) = self.level.checked_sub(1) {
-                let (exits, prices) = self.overlay.levels[finer]
-                    .through(self.cells.cell(finer, finest), state)
-                    .context("a cell without one of its entries")?;
+            // The next finer level, unless its cell is too wide. A way out of a smaller cell can
+            // then end inside the wide one, where only smaller cells begin.
+            let leap = (0..self.level).rev().find_map(|finer| {
+                let cell = self.cells.cell(finer, finest);
+                self.overlay.levels[finer].through(cell, state)
+            });
+            if let Some((exits, prices)) = leap {
                 for (&exit, &price) in exits.iter().zip(prices) {
                     if let Some(cost) = cost(price) {
                         let to = self.number(exit);
@@ -527,11 +532,11 @@ impl<'p, 'g> Local<'p, 'g> {
         }
         let row = (start, self.hops.len() as u32);
         self.rows[id as usize] = Some(row);
-        Ok(row)
+        row
     }
 
     /// Find the cost of every state in reach, or stop at `goal`.
-    fn run(&mut self, source: Crossing, goal: Option<Crossing>) -> Result<()> {
+    fn run(&mut self, source: Crossing, goal: Option<Crossing>) {
         self.costs.fill(UNSEEN);
         self.queue.clear();
         let source = self.number(source);
@@ -546,7 +551,7 @@ impl<'p, 'g> Local<'p, 'g> {
             if goal == Some(id) {
                 break;
             }
-            let (start, end) = self.hops(id)?;
+            let (start, end) = self.hops(id);
             for i in start as usize..end as usize {
                 let (to, step) = self.hops[i];
                 let total = here.plus(step);
@@ -557,7 +562,6 @@ impl<'p, 'g> Local<'p, 'g> {
                 }
             }
         }
-        Ok(())
     }
 
     fn cost(&self, state: Crossing) -> Option<Cost> {
@@ -639,9 +643,9 @@ impl<'g> Policy<'g> {
             if cell != cells.cell(level, from)
                 && !open.contains(level, cell)
                 && !self.changed.as_ref().is_some_and(changed)
+                && let Some((exits, prices)) =
+                    overlay.levels[level].through(cell, Crossing { arc, history })
             {
-                let (exits, prices) =
-                    overlay.levels[level].through(cell, Crossing { arc, history })?;
                 return Some((level, exits, prices));
             }
         }
@@ -659,7 +663,7 @@ impl<'g> Policy<'g> {
         let (cells, overlay) = self.overlay().context("a leap without cells")?;
         let mut local = Local::new(self, cells, overlay);
         local.scope(level, cells.cell(level, self.graph.crossed(from.arc).1));
-        local.run(from, Some(to))?;
+        local.run(from, Some(to));
         let path = local.path(to);
         ensure!(path[0].0 == from, "a leap that cannot be retraced");
         let Some(finer) = level.checked_sub(1) else {
@@ -723,6 +727,11 @@ mod tests {
     /// A town of crooked streets with every kind of rule the router knows, in cells of a few
     /// vertices each.
     fn town(seed: u64) -> Graph {
+        town_with(seed, u32::MAX)
+    }
+
+    /// The same with a lower limit for the price of crossing a cell.
+    fn town_with(seed: u64, limit: u32) -> Graph {
         let mut dice = Dice(seed);
         let mut b = GraphBuilder::default();
         let kinds: [&[(&str, &str)]; 8] = [
@@ -804,7 +813,7 @@ mod tests {
             }
         }
         graph.set_restrictions(rules).unwrap();
-        graph.with_cells(&[6, 24, 70]).unwrap()
+        graph.with_cells(&[6, 24, 70], limit).unwrap()
     }
 
     fn places(dice: &mut Dice, graph: &Graph, count: usize) -> Vec<Coord> {
@@ -893,6 +902,38 @@ mod tests {
             found += compare(&graph, None, seed);
         }
         assert!(found > 5_000, "only {found} pairs are connected");
+    }
+
+    #[test]
+    fn cells_too_wide_to_price_are_crossed_by_smaller_ones() {
+        // How many cells of each level have prices, and how many of those lost them.
+        let mut wide = [(0, 0); 3];
+        for seed in 40..52 {
+            let limits = [500_000, 1_000_000, 2_000_000];
+            let graph = town_with(seed, limits[seed as usize % 3]);
+            assert!(graph.cells.as_ref().unwrap().fits(&graph));
+            let priced = |graph: &Graph, mode: usize, level: usize| -> Vec<bool> {
+                let rows = &graph.cells.as_ref().unwrap().modes[mode].levels[level].rows;
+                rows.windows(2).map(|w| w[0].prices < w[1].prices).collect()
+            };
+            let whole = town(seed);
+            for (level, wide) in wide.iter_mut().enumerate() {
+                for mode in 0..3 {
+                    let kept = priced(&graph, mode, level);
+                    for (before, after) in priced(&whole, mode, level).into_iter().zip(kept) {
+                        wide.0 += usize::from(before);
+                        wide.1 += usize::from(before && !after);
+                    }
+                }
+            }
+            compare(&graph, None, seed);
+        }
+        for (level, (all, lost)) in wide.into_iter().enumerate() {
+            assert!(
+                lost > 20 && lost < all,
+                "level {level}: {lost} of {all} too wide"
+            );
+        }
     }
 
     #[test]

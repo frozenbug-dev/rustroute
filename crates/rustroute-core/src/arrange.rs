@@ -1,9 +1,33 @@
 //! Number vertices and segments by place. A search moves over the ground, so neighbours should
 //! be neighbours in the tables too: a route then reads few pages of a mapped graph and misses
 //! the processor's caches less.
-use crate::{ArcId, Graph, Segment, SegmentId, Vertex, VertexId, table::Table};
+use crate::{ArcId, Coord, Graph, Segment, SegmentId, Vertex, VertexId, table::Table};
 use anyhow::Result;
+use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
+use std::ops::Range;
+
+/// Parts of a table put in their new order one after the other. The old tables of a planet do
+/// not fit in memory, and fetching their rows in the new order would wait for the disk at every
+/// other one. Each pass reads them from start to end instead and keeps the rows of its part.
+const PASSES: usize = 4;
+
+fn passes(rows: usize) -> impl Iterator<Item = Range<usize>> {
+    let size = rows.div_ceil(PASSES).max(1);
+    let start = (0..rows).step_by(size);
+    start.map(move |start| start..(start + size).min(rows))
+}
+
+/// The rows whose new number is in `range`, in that order.
+fn gather<T: Pod>(rows: &[T], numbers: &[u32], range: Range<usize>) -> Vec<T> {
+    let mut found = vec![T::zeroed(); range.len()];
+    for (row, &new) in rows.iter().zip(numbers) {
+        if range.contains(&(new as usize)) {
+            found[new as usize - range.start] = *row;
+        }
+    }
+    found
+}
 
 impl Graph {
     /// The same graph with its vertices in `order`, and the segments ordered by the vertex they
@@ -15,13 +39,17 @@ impl Graph {
         for (new, &old) in order.iter().enumerate() {
             place[old as usize] = new as u32;
         }
+        self.data.vertices.read_in_order()?;
+        self.data.segments.read_in_order()?;
+        self.data.points.read_in_order()?;
         let mut vertices = Table::<Vertex>::new_in(dir)?;
         vertices.reserve_exact(order.len())?;
-        for (new, &old) in order.iter().enumerate() {
-            vertices.push(Vertex {
-                cell: cell(new),
-                ..self.data.vertices[old as usize]
-            })?;
+        for range in passes(order.len()) {
+            let mut rows = gather(&self.data.vertices, &place, range.clone());
+            for (new, row) in range.zip(&mut rows) {
+                row.cell = cell(new);
+            }
+            vertices.extend(&rows)?;
         }
         self.data.vertices = vertices;
 
@@ -34,23 +62,36 @@ impl Graph {
             .map(|(i, s)| (place[s.from.0 as usize], i as u32))
             .collect();
         sorted.par_sort_unstable();
-        let mut segments = Table::<Segment>::new_in(dir)?;
-        let mut points = Table::new_in(dir)?;
-        segments.reserve_exact(sorted.len())?;
-        points.reserve_exact(self.data.points.len())?;
         let mut renamed = vec![0; sorted.len()];
-        for (new, &(from, old)) in sorted.iter().enumerate() {
+        for (new, &(_, old)) in sorted.iter().enumerate() {
             renamed[old as usize] = new as u32;
-            let s = self.segments()[old as usize];
-            segments.push(Segment {
-                from: VertexId(from),
-                to: VertexId(place[s.to.0 as usize]),
-                offset: points.len() as u32,
-                ..s
-            })?;
-            points.extend(self.shape(SegmentId(old)))?;
         }
         drop(sorted);
+        let mut segments = Table::<Segment>::new_in(dir)?;
+        let mut points = Table::new_in(dir)?;
+        segments.reserve_exact(renamed.len())?;
+        points.reserve_exact(self.data.points.len())?;
+        for range in passes(renamed.len()) {
+            let mut rows = gather(self.segments(), &renamed, range.clone());
+            let base = points.len();
+            let mut end = base;
+            for s in &mut rows {
+                s.from = VertexId(place[s.from.0 as usize]);
+                s.to = VertexId(place[s.to.0 as usize]);
+                s.offset = end as u32;
+                end += (s.span.last - s.span.first) as usize + 1;
+            }
+            let mut shapes = vec![Coord::zeroed(); end - base];
+            for (old, &new) in renamed.iter().enumerate() {
+                if range.contains(&(new as usize)) {
+                    let shape = self.shape(SegmentId(old as u32));
+                    let start = rows[new as usize - range.start].offset as usize - base;
+                    shapes[start..start + shape.len()].copy_from_slice(shape);
+                }
+            }
+            segments.extend(&rows)?;
+            points.extend(&shapes)?;
+        }
         drop(place);
         self.data.segments = segments;
         self.data.points = points;
