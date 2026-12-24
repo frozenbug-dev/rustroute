@@ -48,6 +48,8 @@ pub enum RouteError {
     RebuildRequired,
     /// The search passed its deadline or was cancelled.
     Cancelled,
+    /// The searches running at this moment need more memory than they may use.
+    SearchTooLarge,
 }
 impl std::fmt::Display for RouteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -60,6 +62,7 @@ impl std::fmt::Display for RouteError {
             }
             Self::RebuildRequired => "rebuild the graph from its PBF to use policies",
             Self::Cancelled => "search cancelled or past its deadline",
+            Self::SearchTooLarge => "the search looks at too many roads for the memory allowed",
         })
     }
 }
@@ -84,6 +87,10 @@ pub struct Rejection {
     pub reason: &'static str,
     pub rules: Vec<String>,
 }
+
+/// Raise this when code changes what a built-in policy allows or costs in a way that
+/// [`Graph::default_rules`] does not see, such as how turns are told apart.
+const RULES: u32 = 1;
 
 /// Weight added when a car turns back on the same road at a junction or dead end. A
 /// preference, not a delay: OSRM's car profile uses the same 20 s.
@@ -287,7 +294,11 @@ pub struct Policy<'g> {
     live: Option<Arc<Live>>,
     pub(super) prediction: Option<Arc<crate::predict::Prediction>>,
     push: Option<crate::Push>,
-    /// Use A* towards the target for single routes. Matrices always run Dijkstra.
+    /// Built from nothing but the built-in rules, which the ways through cells are priced with.
+    built_in: bool,
+    /// Cells where live data changes those prices.
+    pub(super) changed: Option<Arc<crate::cells::Open>>,
+    /// Use A* towards the target for single routes, and the ways through cells for all.
     pub(super) accelerate: bool,
     pub(super) cancel: Cancel,
 }
@@ -298,6 +309,63 @@ pub struct Policy<'g> {
 pub struct Cancel {
     pub deadline: Option<std::time::Instant>,
     pub flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Shared by every search that has to fit in it.
+    pub memory: Option<Arc<SearchMemory>>,
+}
+
+/// Memory for the roads that running searches have looked at. A place that cannot be reached
+/// makes a search look at a whole continent, and many of those at once would not fit.
+#[derive(Debug)]
+pub struct SearchMemory {
+    limit: usize,
+    used: std::sync::atomic::AtomicUsize,
+}
+
+impl SearchMemory {
+    pub fn new(limit_bytes: usize) -> Self {
+        Self {
+            limit: limit_bytes,
+            used: 0.into(),
+        }
+    }
+}
+
+/// What one search has claimed of a [`SearchMemory`]. Given back when it ends.
+pub(super) struct Claim<'a> {
+    memory: Option<&'a SearchMemory>,
+    bytes: usize,
+}
+
+impl<'a> Claim<'a> {
+    pub(super) fn new(cancel: &'a Cancel) -> Self {
+        Self {
+            memory: cancel.memory.as_deref(),
+            bytes: 0,
+        }
+    }
+
+    /// Raise the claim to `bytes`. Returns whether all searches together still fit.
+    pub(super) fn raise(&mut self, bytes: usize) -> bool {
+        let Some(memory) = self.memory else {
+            return true;
+        };
+        let more = bytes.saturating_sub(self.bytes);
+        self.bytes += more;
+        let before = memory
+            .used
+            .fetch_add(more, std::sync::atomic::Ordering::Relaxed);
+        before + more <= memory.limit
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        if let Some(memory) = self.memory {
+            memory
+                .used
+                .fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 impl Cancel {
@@ -499,6 +567,7 @@ impl Graph {
     pub(super) fn default_rules(&self) -> [u8; 32] {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
+        hash.update(RULES.to_le_bytes());
         for n in [
             U_TURN_PENALTY_MS,
             LIGHT_MS,
@@ -678,6 +747,8 @@ impl Graph {
             live: None,
             prediction: None,
             push: profile.push,
+            built_in: default_context && profile.built_in(),
+            changed: None,
             accelerate: true,
             cancel: Cancel::default(),
         })
@@ -705,8 +776,35 @@ impl Policy<'_> {
         if self.private_components.is_some() || live.closed_arcs(self.mode).next().is_some() {
             self.private_components = Some(OnceLock::new());
         }
+        self.changed = self
+            .leaps()
+            .then(|| Arc::new(self.changed_cells(live.changed_arcs(self.graph))));
         self.live = Some(live);
         self
+    }
+
+    /// Whether searches may leap over whole cells instead of following their roads.
+    pub(super) fn leaps(&self) -> bool {
+        self.accelerate && self.built_in && self.prediction.is_none()
+    }
+
+    /// The turn restrictions that can be under way on each arc.
+    pub(super) fn histories(&self) -> std::collections::HashMap<ArcId, Vec<u32>> {
+        self.turns().histories()
+    }
+
+    /// Whether this mode may use an arc on any trip, not only one that ends beside it.
+    pub(super) fn public(&self, arc: ArcId) -> bool {
+        self.movement(Approach::Start, arc)
+            .is_ok_and(|m| !m.destination)
+    }
+
+    /// Whether either direction is open only to trips that start or end there.
+    pub(super) fn destination_only(&self, id: SegmentId) -> bool {
+        [false, true].into_iter().any(|reverse| {
+            self.movement(Approach::Start, id.arc(reverse))
+                .is_ok_and(|m| m.destination)
+        })
     }
 
     /// Search for the earliest arrival at the prediction's departure time. Live data then
@@ -729,7 +827,8 @@ impl Policy<'_> {
         self.prediction.as_deref()
     }
 
-    /// Choose plain Dijkstra (`false`) or A* (`true`, the default) for single routes.
+    /// Choose plain Dijkstra over every road (`false`), or A* and leaps over whole cells
+    /// (`true`, the default). Costs are the same.
     #[must_use]
     pub fn with_acceleration(mut self, on: bool) -> Self {
         self.accelerate = on;

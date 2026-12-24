@@ -2,7 +2,43 @@
 //! and trace even when several arrivals have identical legal continuations.
 
 use super::{ArcId, Cost, Phase, Policy, State, Step, VertexId};
-use std::collections::{HashMap, hash_map::Entry};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    hash::{BuildHasherDefault, Hasher},
+};
+
+/// Hashes the numbers of roads and vertices. They come from the graph, not from the request, so
+/// the standard library's guard against chosen keys would only cost time.
+#[derive(Default)]
+pub(crate) struct Quick(u64);
+pub(crate) type QuickHash = BuildHasherDefault<Quick>;
+
+impl Hasher for Quick {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+    fn write_u8(&mut self, n: u8) {
+        self.write_u64(u64::from(n));
+    }
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(u64::from(n));
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(26) ^ n).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+    fn write_isize(&mut self, n: isize) {
+        self.write_u64(n as u64);
+    }
+    fn finish(&self) -> u64 {
+        // The table picks a bucket by the low bits, which multiplying mixes the least.
+        self.0 ^ self.0 >> 32
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub(super) enum Key {
@@ -33,6 +69,13 @@ impl Policy<'_> {
 pub(super) trait Labels {
     fn offer(&mut self, to: Key, cost: Cost, from: State, step: Option<Step>) -> bool;
     fn settle(&mut self, key: Key, state: State, cost: Cost) -> bool;
+    /// About how much memory the labels take, or are about to.
+    fn bytes(&self) -> usize;
+}
+
+/// What a hash map takes: its buckets and one byte of control data for each.
+fn map_bytes<K, V, S>(map: &HashMap<K, V, S>) -> usize {
+    map.capacity() * (size_of::<(K, V)>() + 1) * 8 / 7
 }
 
 /// Travel time and weight follow from consecutive totals on the winning path.
@@ -42,6 +85,8 @@ pub(super) struct Label {
     pub cost: Cost,
     pub previous: State,
     pub span: Option<(ArcId, u32, u32)>,
+    /// See [`Step::leap`].
+    pub leap: u8,
     settled: bool,
 }
 
@@ -51,6 +96,7 @@ impl Label {
             cost,
             previous,
             span: step.map(|s| (s.arc, s.start, s.end)),
+            leap: step.map_or(0, |s| s.leap),
             settled: false,
         }
     }
@@ -75,10 +121,10 @@ impl Key {
 /// Keep the much larger predecessor records in pages, one per reached state.
 #[derive(Default)]
 pub(super) struct RouteLabels {
-    index: HashMap<u32, u32>,
+    index: HashMap<u32, u32, QuickHash>,
     pages: Vec<Vec<Label>>,
     // Restriction prefixes, via points and other states without a single slot.
-    special: HashMap<Key, Label>,
+    special: HashMap<Key, Label, QuickHash>,
 }
 
 /// A small request grows just its first page.
@@ -153,6 +199,12 @@ impl Labels for RouteLabels {
         label.settled = true;
         true
     }
+
+    fn bytes(&self) -> usize {
+        self.pages.len() * PAGE * size_of::<Label>()
+            + map_bytes(&self.index)
+            + map_bytes(&self.special)
+    }
 }
 
 impl Backtrack for RouteLabels {
@@ -188,6 +240,11 @@ impl Labels for Bounded {
     fn settle(&mut self, key: Key, _: State, cost: Cost) -> bool {
         self.0[&key].iter().any(|l| l.cost == cost)
     }
+
+    fn bytes(&self) -> usize {
+        // Most states have a single label.
+        map_bytes(&self.0) + self.0.len() * size_of::<Label>()
+    }
 }
 
 impl Backtrack for Bounded {
@@ -207,9 +264,12 @@ pub(crate) struct Lean {
     slots: usize,
     dense: Vec<Cost>,
     touched: Vec<u32>,
-    sparse: HashMap<Key, Cost>,
+    sparse: HashMap<Key, Cost, QuickHash>,
     pub(super) goals: Vec<Option<Cost>>,
 }
+
+/// A search gets a full table once it has reached one in this many of the graph's roads.
+const DENSE_SHARE: usize = 8;
 
 const UNSET: Cost = Cost {
     weight: u64::MAX,
@@ -263,7 +323,7 @@ impl Labels for Lean {
             *slot = Some(cost);
             return true;
         }
-        if self.dense.is_empty() && self.sparse.len() >= (self.slots / 8).max(1) {
+        if self.dense.is_empty() && self.sparse.len() >= (self.slots / DENSE_SHARE).max(1) {
             self.promote();
         }
         let old = if !self.dense.is_empty()
@@ -294,6 +354,18 @@ impl Labels for Lean {
         } else {
             self.sparse.get(&key) == Some(&cost)
         }
+    }
+
+    fn bytes(&self) -> usize {
+        // Count the full table a little before it is allocated, because that is one big step.
+        let full = !self.dense.is_empty() || self.sparse.len() >= self.slots / DENSE_SHARE / 2;
+        map_bytes(&self.sparse)
+            + self.touched.capacity() * size_of::<u32>()
+            + if full {
+                self.slots * size_of::<Cost>()
+            } else {
+                0
+            }
     }
 }
 

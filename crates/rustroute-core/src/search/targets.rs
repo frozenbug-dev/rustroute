@@ -40,6 +40,14 @@ impl Targets {
         }
     }
 
+    pub(super) fn positions(&self) -> impl Iterator<Item = Position> + '_ {
+        let (single, many) = match self {
+            Self::One(to) => (Some(*to), None),
+            Self::Many { positions, .. } => (None, Some(positions.keys().copied())),
+        };
+        single.into_iter().chain(many.into_iter().flatten())
+    }
+
     pub(super) fn at(&self, pos: Position) -> Option<u32> {
         match self {
             Self::One(to) => (*to == pos).then_some(0),

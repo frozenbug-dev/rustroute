@@ -741,6 +741,18 @@ impl Live {
     }
 
     /// Turns closed for `mode`.
+    /// Every arc that costs something else than without live data, for any mode, and every arc
+    /// that a changed turn leads into.
+    pub(crate) fn changed_arcs<'a>(&'a self, graph: &'a Graph) -> impl Iterator<Item = ArcId> + 'a {
+        let wet = self.wet.iter();
+        self.arcs
+            .keys()
+            .copied()
+            .chain(self.turns.keys().map(|&(_, to)| to))
+            .chain(wet.flat_map(|s| [s.arc(false), s.arc(true)]))
+            .filter(|a| (a.segment().0 as usize) < graph.segments().len())
+    }
+
     pub(crate) fn closed_turns(&self, mode: Mode) -> impl Iterator<Item = (ArcId, ArcId)> + '_ {
         self.turns
             .iter()

@@ -54,6 +54,14 @@ description = "Measure graph construction and three Bucharest routes"
 depends = ["data:romania"]
 run = "python3 bench/measure.py data/in/romania.osm.pbf 26.0975,44.435 26.0874,44.446"
 
+[tasks."bench:routing"]
+description = "Measure routes, matrices, load and memory of a server on Romania"
+depends = ["data:romania"]
+run = [
+  "test -f data/out/romania.rr || target/release/rustroute build data/in/romania.osm.pbf -o data/out/romania.rr --sort-mib 512",
+  "python3 bench/routing.py data/out/romania.rr",
+]
+
 [tasks.viewer]
 description = "Route viewer on :8090 (TanStack Start), answering from rustroute serve (start serve:romania first; RUSTROUTE_SERVE for other servers)"
 dir = "viewer"

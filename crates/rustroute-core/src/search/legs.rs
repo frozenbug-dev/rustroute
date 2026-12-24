@@ -59,7 +59,7 @@ impl Policy<'_> {
         search.vias = vias;
         let (settled, found) = self.explore(&mut search, from, &Targets::One(to), cancel)?;
         ensure!(found != 0, RouteError::NoPath);
-        self.split_legs(search.path(self), &snaps, settled, explain)
+        self.split_legs(search.path(self)?, &snaps, settled, explain)
     }
 
     fn split_legs(

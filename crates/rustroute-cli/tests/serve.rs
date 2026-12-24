@@ -243,6 +243,30 @@ fn answers_equal_the_cli_and_errors_map_to_status_codes() {
 }
 
 #[test]
+fn a_search_over_the_memory_limit_answers_503_and_the_server_lives_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = graph(dir.path());
+    let server = Server::start(&g, &["--search-memory-mib", "0"]);
+    for (path, body) in [
+        ("/route", BIKE.to_owned()),
+        (
+            "/matrix",
+            json!({"schema": 1, "mode": "bike", "radius_m": 5, "stop_behavior": "reset_at_service",
+                "stops": [{"id": "a", "location": [0, 0]}, {"id": "b", "location": [0.002, 0]}]})
+            .to_string(),
+        ),
+    ] {
+        let (status, body) = server.call("POST", path, &body);
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (503, Some("search_too_large"))
+        );
+    }
+    let (status, _) = server.call("GET", "/health", "");
+    assert_eq!(status, 200);
+}
+
+#[test]
 fn a_full_queue_answers_503_at_once() {
     let dir = tempfile::tempdir().unwrap();
     let g = graph(dir.path());

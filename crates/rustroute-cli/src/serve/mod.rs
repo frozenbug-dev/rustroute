@@ -24,7 +24,7 @@ use axum::{
 use clap::Args;
 use jiff::Timestamp;
 use rustroute_core::{
-    Graph, Mode, Policy, Profile, TripContext,
+    Graph, Mode, Policy, Profile, SearchMemory, TripContext,
     live::{Live, Report, Store},
 };
 use serde_json::json;
@@ -60,6 +60,11 @@ pub(super) struct ServeArgs {
     /// Upper bound on any search. A request may ask for less with `?timeout_ms=`.
     #[arg(long, default_value_t = 10_000)]
     timeout_ms: u64,
+    /// Memory in MiB for the roads that running searches have looked at, all together. A search
+    /// that needs more gets 503. Only requests with their own profile, trip context or departure
+    /// time come near it, because the others leap over most roads.
+    #[arg(long, default_value_t = 8192)]
+    search_memory_mib: usize,
     /// Time allowed to receive a request body.
     #[arg(long, default_value_t = 5_000)]
     read_timeout_ms: u64,
@@ -121,6 +126,7 @@ struct AppState {
     sources: Sources,
     timeout: Duration,
     read_timeout: Duration,
+    memory: Arc<SearchMemory>,
     max_body: usize,
     draining: AtomicBool,
     cancel: Arc<AtomicBool>,
@@ -239,6 +245,7 @@ async fn serve(args: &ServeArgs) -> Result<()> {
         },
         timeout: Duration::from_millis(args.timeout_ms),
         read_timeout: Duration::from_millis(args.read_timeout_ms),
+        memory: Arc::new(SearchMemory::new(args.search_memory_mib << 20)),
         max_body: args.max_body,
         draining: AtomicBool::new(false),
         cancel: Arc::new(AtomicBool::new(false)),

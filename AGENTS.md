@@ -82,6 +82,8 @@ Then open e.g. `http://127.0.0.1:8090/?graph=romania&mode=car&a=21.2809,46.1691&
 - **State.** What the search remembers at each step: the arc it arrived on, how far into a turn restriction it is, and whether it is allowed to be in a restricted destination area. Two visits to the same arc can be different states.
 - **Weight, duration, distance.** Weight is what the search minimises (by default equal to duration, but profiles add penalties). Duration is the estimated travel time in milliseconds, distance the length in millimetres.
 - **A\* and Dijkstra.** The search algorithms. Routes use A\*, which is guided toward the destination by a **potential** (an estimate of the remaining cost). The estimate must never be too high (it must be **admissible**), otherwise A\* can return a wrong route. Matrices use plain Dijkstra.
+- **Cell.** A piece of the road network with few roads into and out of it, at most 512 vertices at the finest of four levels. The graph file holds the exact cost of the best way from every road into a cell to every road out of it.
+- **Leap.** A step of the search from a road into a cell straight to a road out of it, using those stored costs. Expanded into the roads it stands for once the route is found.
 - **Snapping.** Moving the user's clicked point onto the nearest usable road, on its own side of the street for walks and rides. `--connected` makes sure that road is connected to the rest of the network (not an isolated island).
 - **Traversal.** One arc of the finished route, with when and where it is entered.
 - **Steps / guidance.** Turn-by-turn instructions ("turn left onto…", "take the 2nd exit").
@@ -103,19 +105,21 @@ Then open e.g. `http://127.0.0.1:8090/?graph=romania&mode=car&a=21.2809,46.1691&
 
 **1. Build (once per extract), in `rustroute-osm`.** The PBF is read in passes. Every road's node references are written out and sorted by node with an external sort: when the data does not fit the memory budget (`--sort-mib`), sorted chunks are spilled to disk and merged. Walking the sorted list shows where roads meet, which gives vertices and segments. Turn restriction relations are matched to the segments they mention. The result is saved atomically as an RR file (written to a temporary file, then renamed).
 
+The finished graph is then numbered by place and cut into nested **cells**, and the best ways through every cell are priced for each mode's built-in rules (`partition.rs`, `cells.rs`).
+
 **2. Open.** The RR file is mapped, not read: its fixed-width tables are used straight from the file, and the kernel reads the pages a query touches. Derived tables (adjacency lists, the spatial index for snapping, which roads are connected) are in the file too. Only the turn restriction automaton is rebuilt on open.
 
 **3. Prepare the query.** A `Policy` is made from the mode, profile, trip context and live data. It answers access (may this mode use this arc, make this turn?) and costing (how long does it take, how much does it weigh?).
 
 **4. Snap.** The start and end points are moved onto the nearest usable arcs.
 
-**5. Search.** A\* explores states from the start to the end. Every step goes through `Policy::transition`. Ties are broken by weight, then duration, then distance, so results are deterministic.
+**5. Search.** A\* explores states from the start to the end. Every step goes through `Policy::transition`. Ties are broken by weight, then duration, then distance, so results are deterministic. A search with the built-in rules does not follow every road: when it enters a cell without a destination in it, it leaps to the roads that leave the cell, at the coarsest level it can. The costs are exactly those of the plain search. A profile, a trip context or a departure time changes what roads cost, so those searches follow every road, and live data only closes off the cells it touches.
 
 **6. Describe.** The found route is fixed now. Two things are computed on top of it, and neither can change it:
 - **Guidance** (`guidance.rs`) replays the route through the same transitions to produce steps and lane hints.
 - **Lanes** (`lanes.rs`) pick a strip for every traversal and draw the line inside that strip, with smooth curves at lane changes and junctions.
 
-**Matrices and exports** use the same policy and transitions (with Dijkstra and many targets), so a matrix cell always equals the route between the same two points.
+**Matrices and exports** use the same policy and transitions (with Dijkstra, many targets and the same leaps; exports list every road), so a matrix cell always equals the route between the same two points.
 
 ## Where to start for common changes
 
@@ -163,6 +167,8 @@ Most changes happen here. The modules, grouped by what they are for:
   - `spatial.rs`: snapping points to the nearest usable road (`detour`: what counts against a place across a road).
   - `spatial_index.rs`: the packed R-tree behind snapping. Only segment IDs and parent boxes are kept; a segment's own box is recomputed from its shape.
   - `search.rs`: the A\* route search, `Route` and `Cost`.
+  - `cells.rs`: the priced ways through cells: working them out (`price_level`), using them (`leap`) and expanding them again (`retrace`).
+  - `partition.rs`: cuts the network into nested cells with inertial flows.
   - `matrix.rs`: the many-target Dijkstra behind matrices and exports, and the search `State`.
 - **Guidance and lane geometry**: describing a route that has already been found.
   - `guidance.rs`: turn-by-turn steps and lane hints.
@@ -258,14 +264,14 @@ So never let a result depend on hash-map iteration order, thread timing or an un
 - **A query only pays for what it explores.** Never add a pass over the whole graph per request. Work that is the same for many requests belongs in `Policy`, which `serve` builds once and shares (`Prebuilt`).
 - **Keep A\* admissible.** The potential assumes the fastest possible travel. So a preference must be a *penalty* on what is avoided (factor ≥ 1), never a *discount* on what is preferred. The bike's cycleway preference and the pedestrian's sidewalk preference work this way. Live data and predictions may only slow things down. `bench/astar_check.py` must show identical costs for A\* and Dijkstra.
 - **Guidance and lanes may be slower per step, but must stay linear in route length.** They only run on the one found route. The lane Viterbi costs states × lanes², so keep the lane sets small.
-- **Measure performance changes.** Build Romania and time some routes before and after (wall time and peak memory), check that routes did not change unless intended, and write notable numbers in the commit message or `docs/scale.md`. For reference, on the 32-thread development machine:
+- **Measure performance changes.** Build Romania and run `bench/routing.py` before and after: `--compare` puts both runs side by side and fails if any cost differs. Do not run anything else meanwhile, and write notable numbers in the commit message or `docs/scale.md`. For reference, on the 32-thread development machine:
 
   | | Time | Memory |
   |---|---|---|
-  | Romania build | about 11 s | about 0.5 GB peak |
-  | Cold CLI route (mostly loading the graph) | 1.2–1.3 s | about 0.39 GB |
-  | Warm `serve` route in a city | 5–12 ms | |
-  | Warm `serve` route, 65 km, with steps and lanes | 45–55 ms | |
+  | Romania build | about 14 s | about 1.1 GB peak |
+  | Cold CLI route in a city | 0.1 s | about 0.13 GB |
+  | Warm `serve` car route, 2–5 km / 80–150 km / 500–800 km | 1 / 5 / 10 ms | |
+  | Warm `serve` car matrix, 10×10 / 100×100 stops in a city | 3 / 42 ms | |
 
 ### Routing rules that must hold
 
@@ -289,6 +295,7 @@ mise run smoke:monaco   # builds Monaco with different threads and sort budgets 
 mise run fmt            # format Rust and TOML
 mise run fix            # apply clippy's fixes, then format
 mise run bench:romania  # time the build and three Bucharest routes
+mise run bench:routing  # time routes, matrices and load on a Romania server (see bench/routing.py to compare two versions)
 mise run serve:romania  # the HTTP server on :8091 with live data (serve:monaco for the small extract)
 mise run viewer         # the viewer on :8090, answering from that server
 ```
@@ -325,9 +332,11 @@ Read the section for the part you are changing.
 
 - A search state holds the incoming arc, the longest active turn restriction prefix and the destination-access phase. Minimise weight, then duration, then distance. Suffix links keep overlapping restrictions correct.
 - Routes, matrices and exports all go through `Policy::transition`. Matrices use `Policy::explore` with many targets. Keep a single search implementation so matrix cells equal routes.
-- Routes run A\* (`search.rs`, `Potential`). The potential uses the policy's top speed, the profile's largest speed factor and smallest weight factor. The bike's facility bias, the car's main road bias and the pedestrian's walk bias (`policy.rs`, `bias`, `car_bias`, `walk_bias`) must never go below 1. Matrices stay on Dijkstra.
+- Routes run A\* (`search.rs`, `Potential`). The potential uses the policy's top speed, the profile's largest speed factor and smallest weight factor. The bike's facility bias, the car's main road bias and the pedestrian's walk bias (`policy.rs`, `bias`, `car_bias`, `walk_bias`) must never go below 1. Matrices have no potential.
 - Turn times, lights and stop signs are charged in `Policy::junction_delay`, for cars only. They depend on the incoming arc, so `merge_arrivals` must stay off for cars. Lights that follow another within 70 m are free; `Graph::find_repeated_lights` lists them on open, because a query cannot look back along a one-way road.
-- Every search takes a `Cancel` (a deadline and a flag) and checks it every 4,096 settled states.
+- Leaps must never change a cost. A search leaps over a cell only if none of the places it looks for lies in it (`Policy::opened`), nor a destination-only area of such a place, nor anything live data changed (`changed_cells`). The prices are worked out through `Policy::transition` with `default_policy`, and a policy leaps only if it is built from the same (`Policy::leaps`). If you change what a default policy allows or costs, the fingerprint must notice: see `Graph::default_rules` and `RULES`.
+- A new rule that makes a transition depend on more than the incoming arc and the restriction history breaks the stored prices, because `Crossing` holds nothing else. `leaping_over_cells_costs_the_same_as_following_every_road` compares both searches on random networks; extend its `town` when you add a kind of rule. `--search dijkstra` turns leaps off too, so `astar_check.py` makes the same comparison on real graphs.
+- Every search takes a `Cancel` (a deadline, a flag and a memory limit shared by all searches of a server) and checks it every 4,096 settled states.
 - Keep the schema 1 contracts in `schemas/` in line with the CLI and the integration tests.
 
 ### Guidance

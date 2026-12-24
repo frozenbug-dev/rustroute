@@ -4,17 +4,18 @@ mod legs;
 mod potential;
 mod targets;
 
-pub(super) use labels::Lean;
 use labels::{Backtrack, Bounded, Key, Labels, RouteLabels};
+pub(super) use labels::{Lean, QuickHash};
 pub(super) use targets::Targets;
 
 pub(super) use potential::Bounds;
 use potential::Potential;
 
+pub(super) use super::spatial::Position;
 use super::{
     ArcId, Cancel, Coord, Explanation, Graph, Mode, Policy, RouteError, Snap, Span, VertexId,
-    policy::{Approach, Phase},
-    spatial::Position,
+    cells::{Crossing, Price},
+    policy::{Approach, Claim, Phase},
 };
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -90,6 +91,17 @@ pub struct Cost {
     pub mm: u64,
 }
 
+impl Cost {
+    /// The sum with a step inside a cell, far too small to overflow.
+    pub(super) fn plus(self, other: Self) -> Self {
+        Self {
+            weight: self.weight + other.weight,
+            ms: self.ms + other.ms,
+            mm: self.mm + other.mm,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Step {
     arc: ArcId,
@@ -97,6 +109,9 @@ pub(super) struct Step {
     end: u32,
     ms: u64,
     weight: u64,
+    /// One more than the level of the cell that this leaps over, up to the end of `arc`. Zero
+    /// for a step along `arc` alone.
+    leap: u8,
 }
 
 /// Only weight has a potential. Use the actual duration and distance
@@ -115,6 +130,8 @@ struct Search<L> {
     labels: L,
     potential: Option<Potential>,
     limit_mm: u64,
+    /// Leap over whole cells where the policy allows it.
+    leaps: bool,
     vias: Vec<Position>,
     // Best weight to each interior waypoint, separately for both directions.
     via_costs: Vec<Option<[u64; 2]>>,
@@ -127,6 +144,7 @@ impl<L: Labels> Search<L> {
             labels,
             potential,
             limit_mm: u64::MAX,
+            leaps: true,
             vias: Vec::new(),
             via_costs: Vec::new(),
         }
@@ -155,6 +173,18 @@ impl<L: Labels> Search<L> {
         } else {
             base
         };
+        self.offer(policy, from, to, cost, step);
+        Ok(())
+    }
+
+    fn offer(
+        &mut self,
+        policy: &Policy<'_>,
+        from: State,
+        to: State,
+        cost: Cost,
+        step: Option<Step>,
+    ) {
         if cost.mm <= self.limit_mm && self.labels.offer(policy.key(to), cost, from, step) {
             let h = self
                 .potential
@@ -168,21 +198,59 @@ impl<L: Labels> Search<L> {
                 state: to,
             }));
         }
-        Ok(())
+    }
+
+    /// Offer every way out of a cell, from the state that entered it.
+    fn leap(
+        &mut self,
+        policy: &Policy<'_>,
+        (from, via, base): (State, u8, Cost),
+        (level, exits, prices): (usize, &[Crossing], &[Price]),
+    ) {
+        for (exit, &price) in exits.iter().zip(prices) {
+            let Some(cost) = crate::cells::cost(price) else {
+                continue;
+            };
+            let length = policy.graph.segment(exit.arc).length_mm;
+            let (start, end) = if exit.arc.reverse() {
+                (length, 0)
+            } else {
+                (0, length)
+            };
+            let step = Step {
+                arc: exit.arc,
+                start,
+                end,
+                ms: cost.ms,
+                weight: cost.weight,
+                leap: level as u8 + 1,
+            };
+            let to = State::Arrival(exit.arc, exit.history, Phase::Public, via);
+            self.offer(policy, from, to, base.plus(cost), Some(step));
+        }
     }
 }
 
 impl<L: Backtrack> Search<L> {
     /// Backtracking visits the last traversal first. In a bounded search the
     /// distance identifies which nondominated label was used at each state.
-    fn path(&self, policy: &Policy<'_>) -> Vec<(State, Step)> {
-        let mut label = self.labels.label(Key::Exact(State::Goal(0)), self.limit_mm);
+    fn path(&self, policy: &Policy<'_>) -> Result<Vec<(State, Step)>> {
+        let mut state = State::Goal(0);
+        let mut label = self.labels.label(Key::Exact(state), self.limit_mm);
         let mut steps = Vec::new();
         loop {
             let before = label.previous;
+            // A search with a distance limit does not leap.
             let mm = label.cost.mm - label.span.map_or(0, |(_, a, b)| u64::from(a.abs_diff(b)));
             let prev = self.labels.label(policy.key(before), mm);
-            if let Some((arc, start, end)) = label.span {
+            if let Some(level) = label.leap.checked_sub(1) {
+                let way = policy.expand_leap(usize::from(level), before, state)?;
+                debug_assert_eq!(
+                    way.iter().map(|(_, s)| s.weight).sum::<u64>(),
+                    label.cost.weight - prev.cost.weight
+                );
+                steps.extend(way.into_iter().rev());
+            } else if let Some((arc, start, end)) = label.span {
                 steps.push((
                     before,
                     Step {
@@ -191,12 +259,14 @@ impl<L: Backtrack> Search<L> {
                         end,
                         ms: label.cost.ms - prev.cost.ms,
                         weight: label.cost.weight - prev.cost.weight,
+                        leap: 0,
                     },
                 ));
             }
             if before == State::Start {
-                return steps;
+                return Ok(steps);
             }
+            state = before;
             label = prev;
         }
     }
@@ -207,18 +277,43 @@ impl<L: Backtrack> Search<L> {
         locations: [[f64; 2]; 2],
         settled: usize,
         explain: bool,
-    ) -> Route {
+    ) -> Result<Route> {
         let trace = self
-            .path(policy)
+            .path(policy)?
             .into_iter()
             .rev()
             .map(|(before, step)| policy.traversal(before, step, explain))
             .collect();
-        policy.describe(trace, locations, settled, State::Start)
+        Ok(policy.describe(trace, locations, settled, State::Start))
     }
 }
 
 impl Policy<'_> {
+    /// The steps along the roads that a leap stands for.
+    fn expand_leap(&self, level: usize, from: State, to: State) -> Result<Vec<(State, Step)>> {
+        let (State::Arrival(a, h, _, via), State::Arrival(b, k, ..)) = (from, to) else {
+            bail!("a leap between places that are not on roads");
+        };
+        let ends = [(a, h), (b, k)].map(|(arc, history)| Crossing { arc, history });
+        let way = self.retrace(level, ends[0], ends[1])?;
+        let steps = way.windows(2).map(|pair| {
+            let ((before, base), (after, total)) = (pair[0], pair[1]);
+            let length = self.graph.segment(after.arc).length_mm;
+            let reverse = after.arc.reverse();
+            let step = Step {
+                arc: after.arc,
+                start: if reverse { length } else { 0 },
+                end: if reverse { 0 } else { length },
+                ms: total.ms - base.ms,
+                weight: total.weight - base.weight,
+                leap: 0,
+            };
+            let state = State::Arrival(before.arc, before.history, Phase::Public, via);
+            (state, step)
+        });
+        Ok(steps.collect())
+    }
+
     fn traversal(&self, before: State, step: Step, explain: bool) -> Traversal {
         Traversal {
             arc: step.arc,
@@ -378,7 +473,7 @@ impl Policy<'_> {
         if found == 0 {
             bail!(RouteError::NoPath)
         }
-        Ok(search.result(self, locations, settled, explain))
+        search.result(self, locations, settled, explain)
     }
 
     /// Reuse the matrix snaps when the unrestricted optimum exceeded the budget.
@@ -386,6 +481,8 @@ impl Policy<'_> {
         let to = b.position(self.graph);
         let mut search = Search::new(Bounded::default(), Potential::new(self, to));
         search.limit_mm = limit_mm;
+        // The stored ways are the least-weight ones, and a shorter one may be needed.
+        search.leaps = false;
         let (settled, found) = self.explore(
             &mut search,
             a.position(self.graph),
@@ -395,7 +492,7 @@ impl Policy<'_> {
         if found == 0 {
             return Ok(None);
         }
-        let mut r = search.result(self, [a.location, b.location], settled, false);
+        let mut r = search.result(self, [a.location, b.location], settled, false)?;
         r.snaps = Some([a, b]);
         Ok(Some(r))
     }
@@ -454,7 +551,10 @@ impl Policy<'_> {
         cancel: &Cancel,
     ) -> Result<(usize, usize)> {
         let graph = self.graph;
+        let places = targets.positions().chain(search.vias.iter().copied());
+        let open = search.leaps.then(|| self.opened(places)).flatten();
         search.relax(self, State::Start, State::Start, Cost::default(), None)?;
+        let mut claim = Claim::new(cancel);
         let mut settled = 0;
         let mut found = 0;
         while let Some(Reverse(Entry {
@@ -482,8 +582,21 @@ impl Policy<'_> {
                 continue;
             }
             settled += 1;
-            if (settled == 1 || settled % 4096 == 0) && cancel.raised() {
-                bail!(RouteError::Cancelled);
+            if settled == 1 || settled % 4096 == 0 {
+                if cancel.raised() {
+                    bail!(RouteError::Cancelled);
+                }
+                let queue = search.queue.capacity() * size_of::<Reverse<Entry>>();
+                if !claim.raise(queue + search.labels.bytes()) {
+                    bail!(RouteError::SearchTooLarge);
+                }
+            }
+            if let State::Arrival(arc, history, Phase::Public, via) = state
+                && let Some(open) = &open
+                && let Some(ways) = self.leap(open, arc, history)
+            {
+                search.leap(self, (state, via, cost), ways);
+                continue;
             }
             let (position, mut via) = match state {
                 State::Start => (from, 0),
@@ -569,6 +682,7 @@ impl Policy<'_> {
                 end,
                 ms,
                 weight,
+                leap: 0,
             })
         };
         // Visit all ordered interior points on this traversal, offering a reversal

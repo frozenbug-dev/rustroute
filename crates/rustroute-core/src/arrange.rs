@@ -69,15 +69,13 @@ impl Graph {
         // Worked out from the old numbers, if at all.
         self.spatial = std::sync::OnceLock::new();
         self.components = Default::default();
+        self.cells = None;
         Ok(self)
     }
 
-    /// Finish an imported graph for saving: number it by place.
+    /// Finish an imported graph for saving: number it by place and price the ways through its
+    /// cells, which long routes and matrices use. Takes about as long as the import itself.
     pub fn optimize(self) -> Result<Self> {
-        let mut order: Vec<_> = (0..self.vertices().len() as u32).collect();
-        order.par_sort_by_cached_key(|&i| {
-            crate::spatial_index::morton(self.vertices()[i as usize].coord)
-        });
-        self.arrange(&order, |_| 0)
+        self.default_cells()
     }
 }

@@ -110,8 +110,8 @@ struct ErrorBody {
 #[derive(Serialize, ToSchema)]
 struct ErrorDetail {
     /// Machine-readable: `invalid_request`, `unauthorized`, `forbidden`, `not_found`,
-    /// `live_disabled`, `rebuild_required`, `overloaded`, `cancelled`, or a routing failure
-    /// such as `no_path` or `no_origin_snap`.
+    /// `live_disabled`, `rebuild_required`, `overloaded`, `search_too_large`, `cancelled`, or a
+    /// routing failure such as `no_path` or `no_origin_snap`.
     code: String,
     message: String,
 }
@@ -150,6 +150,9 @@ impl ApiError {
         match e.downcast_ref::<RouteError>() {
             Some(RouteError::Cancelled) => {
                 Self::new(StatusCode::GATEWAY_TIMEOUT, "cancelled", message)
+            }
+            Some(RouteError::SearchTooLarge) => {
+                Self::new(StatusCode::SERVICE_UNAVAILABLE, "search_too_large", message)
             }
             Some(RouteError::RebuildRequired) => {
                 Self::new(StatusCode::CONFLICT, "rebuild_required", message)
@@ -261,6 +264,7 @@ where
     let cancel = Cancel {
         deadline: Some(started + timeout),
         flag: Some(Arc::clone(&state.cancel)),
+        memory: Some(Arc::clone(&state.memory)),
     };
     let state = Arc::clone(state);
     let result = tokio::task::spawn_blocking(move || {

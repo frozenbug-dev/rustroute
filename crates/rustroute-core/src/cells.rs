@@ -1,0 +1,937 @@
+//! Shortcuts through whole cells of the network, so that a long route does not look at every
+//! street on its way.
+//!
+//! `partition.rs` cuts the vertices into nested cells. For every road into a cell and every road
+//! out of it, the graph keeps the exact cost of the best way through. A search that enters a
+//! cell without a destination in it then goes straight to the roads that leave it, at the
+//! coarsest level where that holds. Afterwards every such leap is searched again, inside its
+//! cell only, for the roads it stands for.
+//!
+//! The costs come from `Policy::transition` and hold for the built-in rules alone. A search with
+//! other rules does not use them, and one with live data stays off the cells it affects.
+use crate::{
+    ArcId, Graph, Mode, Policy, VertexId,
+    access::MODES,
+    policy::{Approach, Phase},
+    search::{Cost, Position},
+    table::Table,
+};
+use anyhow::{Context, Result, ensure};
+use bytemuck::{Pod, Zeroable};
+use rayon::prelude::*;
+use std::{
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap, HashSet},
+    path::Path,
+};
+
+/// The most vertices in a cell of each level, finest first.
+const SIZES: [u32; 4] = [512, 1 << 13, 1 << 17, 1 << 21];
+/// Cells priced before their costs are written out. Bounds the memory for a big graph.
+const BATCH: usize = 1 << 12;
+
+/// A state on a road from one cell into another: the arc and the turn restrictions under way.
+/// Always on a public road, because a destination-only one leads nowhere but to its own area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Pod, Zeroable)]
+#[repr(C)]
+pub(crate) struct Crossing {
+    pub arc: ArcId,
+    pub history: u32,
+}
+
+/// Weight, milliseconds and millimetres. A weight of `u32::MAX` means there is no way.
+pub(crate) type Price = [u32; 3];
+const NO_WAY: Price = [u32::MAX; 3];
+
+pub(super) fn cost(price: Price) -> Option<Cost> {
+    let [weight, ms, mm] = price.map(u64::from);
+    (price != NO_WAY).then_some(Cost { weight, ms, mm })
+}
+
+fn price(cost: Cost) -> Result<Price> {
+    let fit = |n: u64| {
+        u32::try_from(n)
+            .ok()
+            .filter(|&n| n != u32::MAX)
+            .context("the cost of crossing a cell exceeds u32")
+    };
+    Ok([fit(cost.weight)?, fit(cost.ms)?, fit(cost.mm)?])
+}
+
+/// Where the rows of a cell start. One more at the end of the table closes the last cell.
+#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
+#[repr(C)]
+pub(crate) struct Row {
+    prices: u64,
+    entries: u32,
+    exits: u32,
+}
+
+/// The ways through every cell of one level, for one mode.
+#[derive(Debug, Default)]
+pub(crate) struct Level {
+    pub rows: Table<Row>,
+    /// Roads into each cell, sorted within it.
+    pub entries: Table<Crossing>,
+    pub exits: Table<Crossing>,
+    /// For each entry of a cell, the price up to the end of each of its exits.
+    pub prices: Table<Price>,
+}
+
+impl Level {
+    /// The exits of a cell and what they cost from this entry.
+    fn through(&self, cell: u32, from: Crossing) -> Option<(&[Crossing], &[Price])> {
+        let (row, end) = (self.rows[cell as usize], self.rows[cell as usize + 1]);
+        let entries = &self.entries[row.entries as usize..end.entries as usize];
+        let i = entries.binary_search(&from).ok()?;
+        let exits = &self.exits[row.exits as usize..end.exits as usize];
+        let start = row.prices as usize + i * exits.len();
+        Some((exits, &self.prices[start..start + exits.len()]))
+    }
+
+    fn fits(&self, cells: usize, arcs: usize) -> bool {
+        let inside = |c: &Crossing| (c.arc.0 as usize) < arcs;
+        self.rows.len() == cells + 1
+            && self.rows.windows(2).all(|w| {
+                let exits = u64::from(w[1].exits.wrapping_sub(w[0].exits));
+                let entries = u64::from(w[1].entries.wrapping_sub(w[0].entries));
+                w[0].exits <= w[1].exits
+                    && w[0].entries <= w[1].entries
+                    && w[0].prices.checked_add(entries * exits) == Some(w[1].prices)
+            })
+            && self.rows.last().is_some_and(|end| {
+                end.entries as usize == self.entries.len()
+                    && end.exits as usize == self.exits.len()
+                    && end.prices as usize == self.prices.len()
+            })
+            && self.entries.par_iter().all(inside)
+            && self.exits.par_iter().all(inside)
+    }
+}
+
+/// The ways through all cells, for one mode.
+#[derive(Debug, Default)]
+pub(crate) struct Overlay {
+    pub levels: Vec<Level>,
+    /// Destination-only areas that lie in more than one cell, as (cell, area) and as
+    /// (area, cell), both sorted. A trip may enter such an area far from its destination.
+    pub areas_by_cell: Table<[u32; 2]>,
+    pub areas_by_area: Table<[u32; 2]>,
+}
+
+/// The cells of a graph. `Vertex::cell` has the finest one.
+#[derive(Debug, Default)]
+pub(crate) struct Cells {
+    /// For each coarser level, the cell that a finest cell lies in.
+    pub up: Vec<Table<u32>>,
+    pub modes: [Overlay; 3],
+}
+
+/// Cells to search road by road, because something in them differs from the stored prices or
+/// is a place the search looks for. One set per level.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Open(Vec<HashSet<u32>>);
+
+impl Open {
+    fn contains(&self, level: usize, cell: u32) -> bool {
+        self.0.get(level).is_some_and(|cells| cells.contains(&cell))
+    }
+}
+
+fn rows_of(pairs: &[[u32; 2]], key: u32) -> impl Iterator<Item = u32> {
+    let start = pairs.partition_point(|p| p[0] < key);
+    pairs[start..]
+        .iter()
+        .take_while(move |p| p[0] == key)
+        .map(|p| p[1])
+}
+
+impl Cells {
+    /// The cell of `level` that a finest cell lies in.
+    fn cell(&self, level: usize, finest: u32) -> u32 {
+        level
+            .checked_sub(1)
+            .map_or(finest, |up| self.up[up][finest as usize])
+    }
+
+    fn levels(&self) -> usize {
+        self.up.len() + 1
+    }
+
+    fn count(&self, level: usize, finest: usize) -> usize {
+        let last = finest.checked_sub(1);
+        last.map_or(0, |last| self.cell(level, last as u32) as usize + 1)
+    }
+
+    fn open(&self, set: &mut Open, finest: u32) {
+        set.0.resize_with(self.levels(), HashSet::new);
+        for (level, cells) in set.0.iter_mut().enumerate() {
+            cells.insert(self.cell(level, finest));
+        }
+    }
+
+    /// Whether every number that points into another table points inside it.
+    pub(crate) fn fits(&self, graph: &Graph) -> bool {
+        let finest = finest_cells(graph);
+        self.up
+            .iter()
+            .all(|up| up.len() == finest && up.windows(2).all(|w| w[0] == w[1] || w[0] + 1 == w[1]))
+            && self.modes.iter().all(|m| {
+                m.levels.len() == self.levels()
+                    && m.levels.iter().enumerate().all(|(level, l)| {
+                        l.fits(self.count(level, finest), graph.segments().len() * 2)
+                    })
+                    && m.areas_by_cell.is_sorted()
+                    && m.areas_by_area.is_sorted()
+                    && m.areas_by_area.iter().all(|p| (p[1] as usize) < finest)
+            })
+    }
+}
+
+fn finest_cells(graph: &Graph) -> usize {
+    // Vertices are ordered by cell.
+    graph.vertices().last().map_or(0, |v| v.cell as usize + 1)
+}
+
+impl Graph {
+    /// Number the graph by cells and price the ways through them. Vertices within a cell are in
+    /// Morton order, so that neighbours in space are neighbours in the tables at every scale.
+    pub(super) fn with_cells(self, sizes: &[u32]) -> Result<Self> {
+        let links = self
+            .segments()
+            .par_iter()
+            // Most long trips are by car, so cut few roads for cars and rather more paths.
+            .map(|s| {
+                let car = s.speeds.iter().any(|row| row[Mode::Car as usize] != 0);
+                (s.from.0, s.to.0, if car { 2 } else { 1 })
+            })
+            .collect();
+        let coords: Vec<_> = self.vertices().par_iter().map(|v| v.coord).collect();
+        let mut nest = crate::partition::partition(&coords, links, sizes);
+        nest.leaves.par_iter_mut().for_each(|leaf| {
+            leaf.sort_by_cached_key(|&v| (crate::spatial_index::morton(coords[v as usize]), v));
+        });
+        drop(coords);
+        let mut cell = Vec::with_capacity(self.vertices().len());
+        for (i, leaf) in nest.leaves.iter().enumerate() {
+            cell.resize(cell.len() + leaf.len(), i as u32);
+        }
+        let mut graph = self.arrange(&nest.leaves.concat(), |v| cell[v])?;
+        drop(cell);
+        let up = nest
+            .uppers
+            .iter()
+            // One cell for everything has no way through it.
+            .filter(|counts| counts.len() > 1)
+            .map(|counts| {
+                let numbered = counts.iter().enumerate();
+                numbered
+                    .flat_map(|(i, &n)| std::iter::repeat_n(i as u32, n as usize))
+                    .collect()
+            })
+            .collect();
+        drop(nest);
+        let mut cells = Cells {
+            up,
+            ..Cells::default()
+        };
+        for mode in MODES {
+            cells.modes[mode as usize] = price_mode(&graph, &cells, mode)?;
+        }
+        graph.cells = Some(cells);
+        Ok(graph)
+    }
+
+    /// The cells of a graph big enough to have any use for them.
+    pub(super) fn default_cells(self) -> Result<Self> {
+        self.with_cells(&SIZES)
+    }
+
+    pub(crate) fn finest_cell(&self, v: VertexId) -> u32 {
+        self.vertices()[v.0 as usize].cell
+    }
+
+    /// The finest cells that an arc leaves and enters.
+    fn crossed(&self, arc: ArcId) -> (u32, u32) {
+        let (tail, head) = self.segment(arc).ends(arc.reverse());
+        (self.finest_cell(tail), self.finest_cell(head))
+    }
+}
+
+/// Everything a trip of this mode may do in each cell, priced from the finest level up.
+fn price_mode(graph: &Graph, cells: &Cells, mode: Mode) -> Result<Overlay> {
+    let policy = graph.default_policy(mode);
+    let histories = policy.histories();
+    // Every state on a road between two finest cells, which are all there are on any level.
+    let mut crossings: Vec<Crossing> = (0..graph.segments().len() as u32 * 2)
+        .into_par_iter()
+        .map(ArcId)
+        .filter(|&arc| {
+            let (from, to) = graph.crossed(arc);
+            from != to && policy.public(arc)
+        })
+        .flat_map_iter(|arc| {
+            let known = histories.get(&arc).map_or(&[0][..], Vec::as_slice);
+            known.iter().map(move |&history| Crossing { arc, history })
+        })
+        .collect();
+    crossings.par_sort_unstable();
+    let finest = finest_cells(graph);
+    let dir = graph.data.dir.as_deref();
+    let mut overlay = Overlay::default();
+    (overlay.areas_by_cell, overlay.areas_by_area) = areas(graph, &policy);
+    for level in 0..cells.levels() {
+        crossings.retain(|c| {
+            let (from, to) = graph.crossed(c.arc);
+            cells.cell(level, from) != cells.cell(level, to)
+        });
+        let count = cells.count(level, finest);
+        let next = price_level(&policy, cells, &overlay, level, count, &crossings, dir)?;
+        tracing::debug!(
+            ?mode,
+            level,
+            cells = count,
+            entries = next.entries.len(),
+            prices = next.prices.len(),
+            "priced cells"
+        );
+        overlay.levels.push(next);
+    }
+    Ok(overlay)
+}
+
+fn price_level(
+    policy: &Policy<'_>,
+    cells: &Cells,
+    finer: &Overlay,
+    level: usize,
+    count: usize,
+    crossings: &[Crossing],
+    dir: Option<&Path>,
+) -> Result<Level> {
+    let graph = policy.graph;
+    let sorted = |entering: bool| {
+        let mut rows: Vec<(u32, Crossing)> = crossings
+            .par_iter()
+            .map(|&c| {
+                let (from, to) = graph.crossed(c.arc);
+                (cells.cell(level, if entering { to } else { from }), c)
+            })
+            .collect();
+        rows.par_sort_unstable();
+        rows
+    };
+    let (entries, exits) = (sorted(true), sorted(false));
+    let mut rows = Vec::with_capacity(count + 1);
+    let mut row = Row::default();
+    for cell in 0..=count as u32 {
+        rows.push(row);
+        let own = |all: &[(u32, Crossing)], start: u32| {
+            all[start as usize..].partition_point(|e| e.0 == cell) as u32
+        };
+        let (a, b) = (own(&entries, row.entries), own(&exits, row.exits));
+        row.entries += a;
+        row.exits += b;
+        row.prices += u64::from(a) * u64::from(b);
+    }
+    let mut prices = Table::new_in(dir)?;
+    let all: Vec<u32> = (0..count as u32).collect();
+    for batch in all.chunks(BATCH) {
+        let found: Vec<Vec<Price>> = batch
+            .par_iter()
+            .map_init(
+                || Local::new(policy, cells, finer),
+                |local, &cell| {
+                    let (a, b) = (rows[cell as usize], rows[cell as usize + 1]);
+                    local.scope(level, cell);
+                    let mut found = Vec::with_capacity((b.prices - a.prices) as usize);
+                    for (_, from) in &entries[a.entries as usize..b.entries as usize] {
+                        local.run(*from, None)?;
+                        for (_, to) in &exits[a.exits as usize..b.exits as usize] {
+                            found.push(local.cost(*to).map_or(Ok(NO_WAY), price)?);
+                        }
+                    }
+                    Ok(found)
+                },
+            )
+            .collect::<Result<_>>()?;
+        for cell in found {
+            prices.extend(&cell)?;
+        }
+    }
+    let keep = |rows: Vec<(u32, Crossing)>| -> Result<Table<Crossing>> {
+        let mut table = Table::new_in(dir)?;
+        table.reserve_exact(rows.len())?;
+        for (_, c) in rows {
+            table.push(c)?;
+        }
+        Ok(table)
+    };
+    Ok(Level {
+        rows: rows.into(),
+        entries: keep(entries)?,
+        exits: keep(exits)?,
+        prices,
+    })
+}
+
+/// The destination-only areas in more than one cell, by cell and by area.
+fn areas(graph: &Graph, policy: &Policy<'_>) -> (Table<[u32; 2]>, Table<[u32; 2]>) {
+    fn root(parent: &mut HashMap<u32, u32>, v: u32) -> u32 {
+        let mut top = v;
+        while let Some(&next) = parent.get(&top)
+            && next != top
+        {
+            top = next;
+        }
+        let mut at = v;
+        while let Some(next) = parent.insert(at, top)
+            && next != top
+        {
+            at = next;
+        }
+        top
+    }
+    let mut parent = HashMap::new();
+    for (i, s) in graph.segments().iter().enumerate() {
+        if policy.destination_only(crate::SegmentId(i as u32)) {
+            let (a, b) = (root(&mut parent, s.from.0), root(&mut parent, s.to.0));
+            parent.insert(a.max(b), a.min(b));
+        }
+    }
+    let mut vertices: Vec<u32> = parent.keys().copied().collect();
+    vertices.sort_unstable();
+    let mut by_area: Vec<[u32; 2]> = vertices
+        .into_iter()
+        .map(|v| [root(&mut parent, v), graph.finest_cell(VertexId(v))])
+        .collect();
+    by_area.sort_unstable();
+    by_area.dedup();
+    let by_area: Vec<_> = by_area
+        .chunk_by(|a, b| a[0] == b[0])
+        .filter(|area| area.len() > 1)
+        .flatten()
+        .copied()
+        .collect();
+    let mut by_cell: Vec<_> = by_area.iter().map(|&[area, cell]| [cell, area]).collect();
+    by_cell.sort_unstable();
+    (by_cell.into(), by_area.into())
+}
+
+const UNSEEN: Cost = Cost {
+    weight: u64::MAX,
+    ms: u64::MAX,
+    mm: u64::MAX,
+};
+
+/// A search that stays inside one cell. It works out the roads or finer leaps from each state
+/// once, however many searches of the same cell pass it.
+struct Local<'p, 'g> {
+    policy: &'p Policy<'g>,
+    cells: &'p Cells,
+    overlay: &'p Overlay,
+    level: usize,
+    cell: u32,
+    numbers: HashMap<Crossing, u32, crate::search::QuickHash>,
+    states: Vec<Crossing>,
+    /// Range in `hops` for each state, once worked out.
+    rows: Vec<Option<(u32, u32)>>,
+    hops: Vec<(u32, Cost)>,
+    costs: Vec<Cost>,
+    from: Vec<u32>,
+    source: u32,
+    queue: BinaryHeap<Reverse<(Cost, u32)>>,
+}
+
+impl<'p, 'g> Local<'p, 'g> {
+    fn new(policy: &'p Policy<'g>, cells: &'p Cells, overlay: &'p Overlay) -> Self {
+        Self {
+            policy,
+            cells,
+            overlay,
+            level: 0,
+            cell: 0,
+            numbers: HashMap::default(),
+            states: Vec::new(),
+            rows: Vec::new(),
+            hops: Vec::new(),
+            costs: Vec::new(),
+            from: Vec::new(),
+            source: 0,
+            queue: BinaryHeap::new(),
+        }
+    }
+
+    /// Search inside this cell from now on.
+    fn scope(&mut self, level: usize, cell: u32) {
+        (self.level, self.cell) = (level, cell);
+        self.numbers.clear();
+        self.states.clear();
+        self.rows.clear();
+        self.hops.clear();
+        self.costs.clear();
+        self.from.clear();
+    }
+
+    fn number(&mut self, state: Crossing) -> u32 {
+        let next = self.states.len() as u32;
+        let id = *self.numbers.entry(state).or_insert(next);
+        if id == next {
+            self.states.push(state);
+            self.rows.push(None);
+            self.costs.push(UNSEEN);
+            self.from.push(u32::MAX);
+        }
+        id
+    }
+
+    /// Everywhere to go from a state, or nowhere once it has left the cell.
+    fn hops(&mut self, id: u32) -> Result<(u32, u32)> {
+        if let Some(row) = self.rows[id as usize] {
+            return Ok(row);
+        }
+        let start = self.hops.len() as u32;
+        let state = self.states[id as usize];
+        let (policy, graph) = (self.policy, self.policy.graph);
+        let head = graph.segment(state.arc).ends(state.arc.reverse()).1;
+        let finest = graph.finest_cell(head);
+        if self.cells.cell(self.level, finest) == self.cell {
+            if let Some(finer) = self.level.checked_sub(1) {
+                let (exits, prices) = self.overlay.levels[finer]
+                    .through(self.cells.cell(finer, finest), state)
+                    .context("a cell without one of its entries")?;
+                for (&exit, &price) in exits.iter().zip(prices) {
+                    if let Some(cost) = cost(price) {
+                        let to = self.number(exit);
+                        self.hops.push((to, cost));
+                    }
+                }
+            } else if policy.pass(head) {
+                for &arc in graph.outgoing(head) {
+                    let approach = Approach::Junction(state.arc);
+                    // A destination-only road does not lead back out to a public one.
+                    let Ok((metric, history, Phase::Public)) =
+                        policy.transition(approach, state.history, Phase::Public, arc)
+                    else {
+                        continue;
+                    };
+                    let mm = graph.segment(arc).length_mm;
+                    let (ms, weight) = metric.cost(0, mm);
+                    let to = self.number(Crossing { arc, history });
+                    let mm = u64::from(mm);
+                    self.hops.push((to, Cost { weight, ms, mm }));
+                }
+            }
+        }
+        let row = (start, self.hops.len() as u32);
+        self.rows[id as usize] = Some(row);
+        Ok(row)
+    }
+
+    /// Find the cost of every state in reach, or stop at `goal`.
+    fn run(&mut self, source: Crossing, goal: Option<Crossing>) -> Result<()> {
+        self.costs.fill(UNSEEN);
+        self.queue.clear();
+        let source = self.number(source);
+        let goal = goal.map(|g| self.number(g));
+        self.source = source;
+        self.costs[source as usize] = Cost::default();
+        self.queue.push(Reverse((Cost::default(), source)));
+        while let Some(Reverse((here, id))) = self.queue.pop() {
+            if here != self.costs[id as usize] {
+                continue;
+            }
+            if goal == Some(id) {
+                break;
+            }
+            let (start, end) = self.hops(id)?;
+            for i in start as usize..end as usize {
+                let (to, step) = self.hops[i];
+                let total = here.plus(step);
+                if total < self.costs[to as usize] {
+                    self.costs[to as usize] = total;
+                    self.from[to as usize] = id;
+                    self.queue.push(Reverse((total, to)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn cost(&self, state: Crossing) -> Option<Cost> {
+        let id = *self.numbers.get(&state)?;
+        Some(self.costs[id as usize]).filter(|&c| c != UNSEEN)
+    }
+
+    /// The states on the way found to `goal`, from the source on, with their costs.
+    fn path(&self, goal: Crossing) -> Vec<(Crossing, Cost)> {
+        let mut path = Vec::new();
+        let mut id = self.numbers[&goal];
+        loop {
+            let cost = self.costs[id as usize];
+            path.push((self.states[id as usize], cost));
+            if id == self.source {
+                break;
+            }
+            id = self.from[id as usize];
+        }
+        path.reverse();
+        path
+    }
+}
+
+impl<'g> Policy<'g> {
+    fn overlay(&self) -> Option<(&'g Cells, &'g Overlay)> {
+        let cells = self.graph.cells.as_ref()?;
+        self.leaps()
+            .then(|| (cells, &cells.modes[self.mode as usize]))
+    }
+
+    /// The cells a search for these places must look into road by road. `None` when it cannot
+    /// leap over any.
+    pub(super) fn opened(&self, places: impl Iterator<Item = Position>) -> Option<Open> {
+        let (cells, overlay) = self.overlay()?;
+        let mut open = Open::default();
+        let mut seen = HashSet::new();
+        let mut opened = |v: VertexId| {
+            let finest = self.graph.finest_cell(v);
+            if !seen.insert(finest) {
+                return;
+            }
+            cells.open(&mut open, finest);
+            for area in rows_of(&overlay.areas_by_cell, finest) {
+                for cell in rows_of(&overlay.areas_by_area, area) {
+                    cells.open(&mut open, cell);
+                }
+            }
+        };
+        for place in places {
+            match place {
+                Position::Node(v) => opened(v),
+                Position::Interior(id, _) => {
+                    let s = &self.graph.segments()[id.0 as usize];
+                    opened(s.from);
+                    opened(s.to);
+                }
+            }
+        }
+        Some(open)
+    }
+
+    /// The roads out of the cell that `arc` leads into, and what they cost, at the coarsest
+    /// level where that cell is not open. `None` where the search has to go on road by road.
+    pub(super) fn leap(
+        &self,
+        open: &Open,
+        arc: ArcId,
+        history: u32,
+    ) -> Option<(usize, &'g [Crossing], &'g [Price])> {
+        let (from, to) = self.graph.crossed(arc);
+        if from == to {
+            return None;
+        }
+        let (cells, overlay) = self.overlay()?;
+        for level in (0..cells.levels()).rev() {
+            let cell = cells.cell(level, to);
+            let changed = |c: &std::sync::Arc<Open>| c.contains(level, cell);
+            if cell != cells.cell(level, from)
+                && !open.contains(level, cell)
+                && !self.changed.as_ref().is_some_and(changed)
+            {
+                let (exits, prices) =
+                    overlay.levels[level].through(cell, Crossing { arc, history })?;
+                return Some((level, exits, prices));
+            }
+        }
+        None
+    }
+
+    /// The states along the way that a leap stands for, both ends included, with their costs
+    /// from the first.
+    pub(super) fn retrace(
+        &self,
+        level: usize,
+        from: Crossing,
+        to: Crossing,
+    ) -> Result<Vec<(Crossing, Cost)>> {
+        let (cells, overlay) = self.overlay().context("a leap without cells")?;
+        let mut local = Local::new(self, cells, overlay);
+        local.scope(level, cells.cell(level, self.graph.crossed(from.arc).1));
+        local.run(from, Some(to))?;
+        let path = local.path(to);
+        ensure!(path[0].0 == from, "a leap that cannot be retraced");
+        let Some(finer) = level.checked_sub(1) else {
+            return Ok(path);
+        };
+        let parts: Vec<Vec<(Crossing, Cost)>> = path
+            .par_windows(2)
+            .map(|pair| {
+                let ((a, before), (b, after)) = (pair[0], pair[1]);
+                let mut part = self.retrace(finer, a, b)?;
+                for (_, cost) in &mut part {
+                    *cost = cost.plus(before);
+                }
+                debug_assert_eq!(part.last(), Some(&(b, after)));
+                Ok(part)
+            })
+            .collect::<Result<_>>()?;
+        let mut all = vec![path[0]];
+        for part in parts {
+            all.extend_from_slice(&part[1..]);
+        }
+        Ok(all)
+    }
+
+    /// Cells in which live data changes what an arc or a turn costs. Both are paid at the
+    /// vertex where the arc starts, and so is a U-turn there, which depends on what is open.
+    pub(super) fn changed_cells(&self, arcs: impl Iterator<Item = ArcId>) -> Open {
+        let mut open = Open::default();
+        if let Some(cells) = &self.graph.cells {
+            for arc in arcs {
+                cells.open(&mut open, self.graph.crossed(arc).0);
+            }
+        }
+        open
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Coord, GraphBuilder, Restriction, SegmentId, Span,
+        access::{Facts, LIGHT},
+        live::{Feed, Live, Revision},
+    };
+
+    /// Numbers that look random and are the same on every run.
+    struct Dice(u64);
+    impl Dice {
+        fn roll(&mut self, sides: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) % sides
+        }
+    }
+
+    const SIDE: u32 = 14;
+
+    /// A town of crooked streets with every kind of rule the router knows, in cells of a few
+    /// vertices each.
+    fn town(seed: u64) -> Graph {
+        let mut dice = Dice(seed);
+        let mut b = GraphBuilder::default();
+        let kinds: [&[(&str, &str)]; 8] = [
+            &[("highway", "residential")],
+            &[("highway", "primary"), ("maxspeed", "70")],
+            &[("highway", "secondary"), ("oneway", "yes")],
+            &[("highway", "service"), ("access", "destination")],
+            &[("highway", "footway")],
+            &[("highway", "cycleway")],
+            &[("highway", "track")],
+            &[("highway", "residential"), ("oneway", "yes")],
+        ];
+        let classes: Vec<u32> = kinds
+            .iter()
+            .map(|tags| {
+                let owned = tags.iter().map(|&(k, v)| (k.to_owned(), v.to_owned()));
+                b.add_class(&owned.collect::<Facts>()).unwrap()
+            })
+            .collect();
+        for v in 0..SIDE * SIDE {
+            let mut place = |n: u32| (n * 9_000 + dice.roll(5_000) as u32) as i32;
+            let at = Coord {
+                lat_e7: 450_000_000 + place(v / SIDE),
+                lon_e7: 260_000_000 + place(v % SIDE),
+            };
+            let pass = match dice.roll(30) {
+                0 => 0b110,
+                1 => 0,
+                2 | 3 => 0b111 | LIGHT[0] | LIGHT[1],
+                _ => 0b111,
+            };
+            b.vertex(i64::from(v), at, pass).unwrap();
+        }
+        let mut way = 0;
+        for v in 0..SIDE * SIDE {
+            for (there, to) in [
+                (v % SIDE + 1 < SIDE, v + 1),
+                (v / SIDE + 1 < SIDE, v + SIDE),
+            ] {
+                if !there || dice.roll(12) == 0 {
+                    continue;
+                }
+                // Mostly plain streets, and destination-only ones next to each other.
+                let private = (v / 3 + v / SIDE / 3).is_multiple_of(5) && dice.roll(3) > 0;
+                let class = if private { 3 } else { dice.roll(16) as usize };
+                let class = classes.get(class).unwrap_or(&classes[0]);
+                let (from, to) = if dice.roll(2) == 0 { (v, to) } else { (to, v) };
+                way += 1;
+                let span = Span {
+                    way,
+                    first: 0,
+                    last: 1,
+                };
+                b.classified_segment(VertexId(from), VertexId(to), span, &[], *class)
+                    .unwrap();
+            }
+        }
+        let mut graph = b.build().unwrap();
+        let mut rules = Vec::new();
+        while rules.len() < 60 {
+            // A walk of two to four arcs, forbidden or compulsory.
+            let mut arcs = vec![ArcId(dice.roll(graph.segments().len() as u64 * 2) as u32)];
+            for _ in 0..=dice.roll(3) {
+                let last = arcs[arcs.len() - 1];
+                let next = graph.outgoing(graph.segment(last).ends(last.reverse()).1);
+                if next.is_empty() {
+                    break;
+                }
+                arcs.push(next[dice.roll(next.len() as u64) as usize]);
+            }
+            if arcs.len() > 1 && graph.segment(arcs[0]).enabled(arcs[0].reverse()) {
+                rules.push(Restriction {
+                    relation: rules.len() as i64,
+                    modes: crate::ALL,
+                    only: dice.roll(4) == 0,
+                    arcs,
+                    condition: None,
+                });
+            }
+        }
+        graph.set_restrictions(rules).unwrap();
+        graph.with_cells(&[6, 24, 70]).unwrap()
+    }
+
+    fn places(dice: &mut Dice, graph: &Graph, count: usize) -> Vec<Coord> {
+        (0..count)
+            .map(|_| {
+                let shape = graph.shape(SegmentId(dice.roll(graph.segments().len() as u64) as u32));
+                // On a road, at one of its ends, or somewhere between.
+                let share = dice.roll(4) as i32;
+                let between = |a: i32, b: i32| a + (b - a) / 3 * share;
+                Coord {
+                    lat_e7: between(shape[0].lat_e7, shape[1].lat_e7),
+                    lon_e7: between(shape[0].lon_e7, shape[1].lon_e7),
+                }
+            })
+            .collect()
+    }
+
+    /// Compare every search with one that looks at every road. Returns how many found a way.
+    fn compare(graph: &Graph, live: Option<&std::sync::Arc<Live>>, seed: u64) -> usize {
+        let mut dice = Dice(seed);
+        let mut found = 0;
+        for mode in MODES {
+            let policy = |leap| {
+                let policy = graph.default_policy(mode).with_acceleration(leap);
+                match live {
+                    Some(live) => policy.with_live(std::sync::Arc::clone(live)),
+                    None => policy,
+                }
+            };
+            let (quick, plain) = (policy(true), policy(false));
+            assert!(quick.leaps() && !plain.leaps());
+            let stops = places(&mut dice, graph, 24);
+            let all: Vec<usize> = (0..stops.len()).collect();
+            let costs = |p: &Policy<'_>| p.matrix(&stops, &all, &all, 100.).unwrap().cells;
+            let cells = costs(&quick);
+            assert_eq!(cells, costs(&plain), "{mode:?} matrix, seed {seed}");
+            for (i, row) in cells.iter().enumerate() {
+                for (j, cell) in row.iter().enumerate() {
+                    let route = quick.route(stops[i], stops[j], 100., false, false);
+                    let Some(cost) = cell.cost else {
+                        assert!(route.is_err());
+                        continue;
+                    };
+                    found += 1;
+                    let route = route.unwrap();
+                    let total = Cost {
+                        weight: route.weight,
+                        ms: route.duration_ms,
+                        mm: route.distance_mm,
+                    };
+                    assert_eq!(total, cost, "{mode:?} {i} to {j}, seed {seed}");
+                    // The roads that leaps stand for join up.
+                    for pair in route.trace.windows(2) {
+                        let end = |t: &crate::Traversal| graph.segment(t.arc).ends(t.reverse);
+                        assert_eq!(end(&pair[0]).1, end(&pair[1]).0);
+                    }
+                }
+            }
+            for via in stops.chunks(4) {
+                let through = |p: &Policy<'_>| {
+                    let legs = p.route_through(via, 100., false, false, &p.cancel).ok()?;
+                    Some(
+                        legs.iter()
+                            .map(|l| (l.weight, l.duration_ms))
+                            .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1)),
+                    )
+                };
+                assert_eq!(
+                    through(&quick),
+                    through(&plain),
+                    "{mode:?} via, seed {seed}"
+                );
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn leaping_over_cells_costs_the_same_as_following_every_road() {
+        let mut found = 0;
+        for seed in 0..12 {
+            let graph = town(seed);
+            assert!(graph.cells.as_ref().unwrap().fits(&graph));
+            let leaps = &graph.cells.as_ref().unwrap().modes[0].levels;
+            assert!(leaps.len() == 3 && !leaps[2].entries.is_empty());
+            found += compare(&graph, None, seed);
+        }
+        assert!(found > 5_000, "only {found} pairs are connected");
+    }
+
+    #[test]
+    fn live_data_opens_the_cells_it_changes() {
+        for seed in 20..28 {
+            let graph = town(seed);
+            let feed = Feed::parse(
+                br#"{"schema":1,"source":"test","issued_at":"2026-12-24T10:00:00Z","observations":[
+                {"id":"a","type":"closure","way":40,"direction":"both","modes":["car","bike","walk"],
+                 "observed_at":"2026-12-24T09:59:00Z","valid_until":"2026-12-24T12:00:00Z"},
+                {"id":"b","type":"speed","way":90,"direction":"both","speed_kmh":3,"modes":["car"],
+                 "observed_at":"2026-12-24T09:59:00Z","valid_until":"2026-12-24T12:00:00Z"},
+                {"id":"c","type":"closure","way":200,"direction":"both","modes":["car"],
+                 "observed_at":"2026-12-24T09:59:00Z","valid_until":"2026-12-24T12:00:00Z"}]}"#,
+            )
+            .unwrap();
+            let revision = Revision {
+                schema: 1,
+                revision: 1,
+                parent: None,
+                published_at: feed.issued_at.clone(),
+                sources: vec![],
+                observations: feed.observations,
+            };
+            let at = "2026-12-24T11:00:00Z".parse().unwrap();
+            let live = Live::compile(&graph, &revision, at);
+            assert!(live.report().closed_arcs > 0 && live.report().speed_arcs > 0);
+            compare(&graph, Some(&std::sync::Arc::new(live)), seed);
+        }
+    }
+
+    #[test]
+    fn cells_survive_saving_and_are_dropped_with_new_restrictions() {
+        let graph = town(3);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("town.rr");
+        graph.save(&path).unwrap();
+        let mut saved = Graph::verify(&path).unwrap();
+        assert!(saved.cells.is_some());
+        compare(&saved, None, 3);
+        saved.set_restrictions(vec![]).unwrap();
+        assert!(saved.cells.is_none());
+    }
+}

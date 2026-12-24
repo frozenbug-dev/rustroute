@@ -1,12 +1,14 @@
 //! A directed routing graph with shared shapes and turn-aware snapshot search.
 pub mod access;
 mod arrange;
+mod cells;
 mod condition;
 pub mod export;
 pub mod guidance;
 pub mod lanes;
 pub mod live;
 mod matrix;
+mod partition;
 mod policy;
 mod policy_groups;
 pub mod predict;
@@ -29,7 +31,9 @@ use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
 pub use condition::{Purpose, TripContext};
 pub use matrix::{Cell, CellStatus, Matrix, State, Transition};
-pub use policy::{Cancel, Coverage, Explanation, Phase, Policy, Rejection, RouteError};
+pub use policy::{
+    Cancel, Coverage, Explanation, Phase, Policy, Rejection, RouteError, SearchMemory,
+};
 pub use profile::{Profile, Push, Turn};
 use rayon::prelude::*;
 pub use search::{Cost, Route, Traversal};
@@ -144,7 +148,7 @@ pub struct Span {
 pub struct Vertex {
     pub node: i64,
     pub coord: Coord,
-    // The cell of the finest level in `cells.rs`, for searches that skip whole cells.
+    // The cell of the finest level in `cells.rs`.
     cell: u32,
     /// Modes that may pass, in the low three bits, then the traffic lights and stop signs of
     /// `access::LIGHT` and `access::STOP`.
@@ -496,6 +500,7 @@ impl GraphBuilder {
             by_place: false,
             components: Default::default(),
             repeated_lights: Table::default(),
+            cells: None,
         };
         graph.repeated_lights = graph.find_repeated_lights().into();
         Ok(graph)
@@ -605,6 +610,8 @@ pub struct Graph {
     // Sorted arcs ending at a light of the same junction as the light before it, which costs
     // a car no second wait.
     repeated_lights: Table<ArcId>,
+    // The ways through whole cells. `None` for a graph that was not numbered by them.
+    cells: Option<cells::Cells>,
 }
 
 impl Graph {
@@ -723,6 +730,8 @@ impl Graph {
             }
         }
         self.rules = rules;
+        // Priced with the old ones.
+        self.cells = None;
         Ok(())
     }
     pub fn set_diagnostics(&mut self, diagnostics: Diagnostics) {

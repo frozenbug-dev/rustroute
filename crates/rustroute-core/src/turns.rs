@@ -125,6 +125,22 @@ impl Turns {
         Ok(t)
     }
 
+    /// Every prefix that can be under way on the last arc it names, `0` included where none is.
+    pub(super) fn histories(&self) -> HashMap<ArcId, Vec<u32>> {
+        let mut all = HashMap::<_, Vec<_>>::new();
+        for (&(_, arc), &id) in &self.next {
+            all.entry(arc).or_default().push(id);
+        }
+        for (&arc, ids) in &mut all {
+            // A prefix of just this arc is under way whenever no longer one is.
+            if !self.next.contains_key(&(0, arc)) {
+                ids.push(0);
+            }
+            ids.sort_unstable();
+        }
+        all
+    }
+
     pub(super) fn via(&self, id: SegmentId) -> bool {
         self.via.contains(&id)
     }

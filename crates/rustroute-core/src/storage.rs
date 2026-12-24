@@ -7,7 +7,8 @@
 mod old;
 
 use crate::{
-    ArcId, BarrierUse, Coord, Diagnostics, Graph, GraphBuilder, Segment, Vertex,
+    ArcId, BarrierUse, Coord, Diagnostics, Graph, GraphBuilder, Mode, Segment, Vertex,
+    cells::{Cells, Level, Overlay},
     policy_groups::Group,
     search,
     spatial_index::Index,
@@ -62,6 +63,21 @@ pub(crate) enum Section {
     IndexBoxes = 22,
     /// One per mode.
     Components = 23,
+    /// The cells of each coarser level, one part per level.
+    CellsUp = 24,
+    /// The ways through cells, one part per mode and level.
+    CellRows = 25,
+    CellEntries = 26,
+    CellExits = 27,
+    CellPrices = 28,
+    /// One part per mode.
+    AreasByCell = 29,
+    AreasByArea = 30,
+}
+
+/// The part of a table that exists per mode and level of cells.
+fn part(mode: Mode, level: usize) -> u32 {
+    mode as u32 * 16 + level as u32
 }
 
 /// The small values of a graph.
@@ -209,7 +225,11 @@ impl Sections {
     }
 
     pub(crate) fn table<T: Pod>(&self, kind: Section) -> Result<Table<T>> {
-        self.find(kind, 0)?
+        self.part(kind, 0)
+    }
+
+    fn part<T: Pod>(&self, kind: Section, part: u32) -> Result<Table<T>> {
+        self.find(kind, part)?
             .with_context(|| format!("graph without {kind:?}"))
     }
 
@@ -243,6 +263,56 @@ impl TagStore {
         store.pair_ends = s.table(kinds[2])?;
         store.bytes = s.table(kinds[3])?;
         Ok(store)
+    }
+}
+
+impl Cells {
+    fn write(&self, w: &mut Writer<'_>) -> Result<()> {
+        for (level, up) in self.up.iter().enumerate() {
+            w.section(Section::CellsUp, level as u32, up)?;
+        }
+        for mode in crate::access::MODES {
+            let overlay = &self.modes[mode as usize];
+            for (level, l) in overlay.levels.iter().enumerate() {
+                let part = part(mode, level);
+                w.section(Section::CellRows, part, &l.rows)?;
+                w.section(Section::CellEntries, part, &l.entries)?;
+                w.section(Section::CellExits, part, &l.exits)?;
+                w.section(Section::CellPrices, part, &l.prices)?;
+            }
+            let mode = mode as u32;
+            w.section(Section::AreasByCell, mode, &overlay.areas_by_cell)?;
+            w.section(Section::AreasByArea, mode, &overlay.areas_by_area)?;
+        }
+        Ok(())
+    }
+
+    /// `None` for a graph saved without cells.
+    fn read(s: &Sections) -> Result<Option<Self>> {
+        if s.entry(Section::CellRows, 0).is_none() {
+            return Ok(None);
+        }
+        let mut cells = Self::default();
+        while let Some(up) = s.find(Section::CellsUp, cells.up.len() as u32)? {
+            cells.up.push(up);
+        }
+        for mode in crate::access::MODES {
+            let levels = (0..=cells.up.len()).map(|level| {
+                let part = part(mode, level);
+                Ok(Level {
+                    rows: s.part(Section::CellRows, part)?,
+                    entries: s.part(Section::CellEntries, part)?,
+                    exits: s.part(Section::CellExits, part)?,
+                    prices: s.part(Section::CellPrices, part)?,
+                })
+            });
+            cells.modes[mode as usize] = Overlay {
+                levels: levels.collect::<Result<_>>()?,
+                areas_by_cell: s.part(Section::AreasByCell, mode as u32)?,
+                areas_by_area: s.part(Section::AreasByArea, mode as u32)?,
+            };
+        }
+        Ok(Some(cells))
     }
 }
 
@@ -307,6 +377,9 @@ impl Graph {
         }
         for mode in crate::access::MODES {
             w.section(Section::Components, mode as u32, self.connected(mode))?;
+        }
+        if let Some(cells) = &self.cells {
+            cells.write(&mut w)?;
         }
         if let Some(order) = &self.node_order {
             w.section(Section::NodeOrder, 0, order)?;
@@ -406,6 +479,7 @@ impl Graph {
             components: Default::default(),
             barrier_use: s.table::<BarrierUse>(Section::BarrierUse)?,
             repeated_lights: s.table(Section::RepeatedLights)?,
+            cells: None,
         };
         ensure!(
             graph.offsets.len() == vertices + 1
@@ -428,6 +502,7 @@ impl Graph {
                     graph.components[mode as usize] = ids.into();
                 }
             }
+            graph.cells = Cells::read(s)?;
         } else {
             tracing::warn!(
                 "the graph was built with other routing rules: rebuild it to open and route faster"
@@ -471,7 +546,9 @@ impl Graph {
                 && barriers
                 && arcs
                 && orders
-                && ascending(&self.offsets, self.arcs.len()),
+                && ascending(&self.offsets, self.arcs.len())
+                && self.vertices().is_sorted_by_key(|v| v.cell)
+                && self.cells.as_ref().is_none_or(|c| c.fits(self)),
             "graph tables that do not fit each other"
         );
         Ok(())
