@@ -7,6 +7,7 @@
 //! arrows do not serve the routed movement. A movement no lane's arrows serve keeps every
 //! lane open: the route's legality comes from restrictions, so the tags are presumed wrong.
 
+mod streets;
 mod walk;
 
 use serde::Serialize;
@@ -14,7 +15,8 @@ use serde::Serialize;
 use crate::access::{FactsRef, hierarchy};
 use crate::guidance::{modifier, signed, tiers};
 use crate::section::{CrossSection, Direction, Strip};
-use crate::{ArcId, Mode, Policy, Route};
+use crate::{ArcId, Coord, Mode, Policy, Route};
+use streets::Streets;
 
 /// Lanes whose arrows do not serve the routed movement. High, but finite: tags can be wrong.
 const WRONG_ARROW: f64 = 8.;
@@ -246,7 +248,7 @@ fn tagged(facts: FactsRef<'_>) -> bool {
 }
 
 impl Policy<'_> {
-    fn lane_options(&self, arc: ArcId) -> Options {
+    fn lane_options(&self, streets: &mut Streets<'_>, arc: ArcId) -> Options {
         let graph = self.graph;
         let Some(facts) = graph.facts(arc.segment()) else {
             return Options {
@@ -257,7 +259,7 @@ impl Policy<'_> {
                 walk_left: None,
             };
         };
-        let section = CrossSection::read(facts);
+        let section = streets.section(arc.segment());
         let mut lanes = Vec::new();
         let mut two_way = false;
         let mut walk_left = None;
@@ -346,10 +348,11 @@ impl Policy<'_> {
                 conflicts: 0,
             };
         }
+        let mut streets = Streets::new(graph);
         let mut options: Vec<Options> = route
             .trace
             .iter()
-            .map(|t| self.lane_options(t.arc))
+            .map(|t| self.lane_options(&mut streets, t.arc))
             .collect();
         if self.mode == Mode::Walk {
             let sides = walk::sides(graph, route, &options);
@@ -870,6 +873,28 @@ impl Policy<'_> {
                 start_from[i + 1] = Some(here);
             }
         }
+        let slips = if self.mode == Mode::Car {
+            slip_lanes(&mut streets, route)
+        } else {
+            Vec::new()
+        };
+        // Where the traversal's first and last lanes hold for longer than a lane change.
+        let mut holds = vec![[CHANGE_DRAW_M; 2]; n];
+        for s in &slips {
+            // The slip road's line follows the lane beside the motorway instead.
+            start_from[s.link] = start_from[s.link].filter(|_| !s.exit);
+            end_at[s.link] = end_at[s.link].filter(|_| s.exit);
+            let Some((offset, hold)) = s.lane else {
+                continue;
+            };
+            if s.exit {
+                end_at[s.link - 1] = Some(offset);
+                holds[s.link - 1][1] = hold;
+            } else {
+                start_from[s.link + 1] = Some(offset);
+                holds[s.link + 1][0] = hold;
+            }
+        }
         let mut parts = Vec::with_capacity(n);
         for i in 0..n {
             let start = if i == 0 { 0 } else { route.ends[i - 1] };
@@ -886,11 +911,29 @@ impl Policy<'_> {
                 to
             };
             let from = start_from[i].unwrap_or(from);
-            let xy: Vec<[f64; 2]> = points
-                .iter()
-                .map(|p| [p[0] * M_PER_DEG_LON * lat, p[1] * M_PER_DEG_LAT])
-                .collect();
-            parts.push(offset_line(&xy, from, to, end_at[i].unwrap_or(to)));
+            let flat = |p: [f64; 2]| [p[0] * M_PER_DEG_LON * lat, p[1] * M_PER_DEG_LAT];
+            let xy: Vec<[f64; 2]> = points.iter().copied().map(flat).collect();
+            let mut line = offset_line(&xy, from, to, end_at[i].unwrap_or(to), holds[i]);
+            for s in slips.iter().filter(|s| s.link == i) {
+                let Some((main, offset)) = &s.beside else {
+                    continue;
+                };
+                let main: Vec<[f64; 2]> = main.iter().map(|c| flat(c.position())).collect();
+                if !s.exit {
+                    line.reverse();
+                }
+                line = densify(
+                    &line,
+                    2. * streets::SLIP_LANE,
+                    f64::INFINITY,
+                    CHANGE_SAMPLE_M,
+                );
+                streets::beside(&mut line, &main, *offset);
+                if !s.exit {
+                    line.reverse();
+                }
+            }
+            parts.push(line);
         }
         let mut geometry: Vec<[f64; 2]> = join(parts)
             .into_iter()
@@ -906,6 +949,65 @@ impl Policy<'_> {
     }
 }
 
+/// A slip road on the route, and the lane rustile draws for it beside the motorway.
+struct SlipLane {
+    /// The slip road's traversal. The motorway is before it on an exit, else after it.
+    link: usize,
+    exit: bool,
+    /// The added lane on the motorway's traversal: its offset to the right of travel, and
+    /// how far it reaches from the slip road. `None` where the lane is on the map or absent.
+    lane: Option<(f64, f64)>,
+    /// The motorway past the slip road, away from it, and the offset to its right of the
+    /// lane that the slip road's first metres run in.
+    beside: Option<(Vec<Coord>, f64)>,
+}
+
+fn slip_lanes(streets: &mut Streets<'_>, route: &Route) -> Vec<SlipLane> {
+    let graph = streets.graph();
+    let is_link = |arc: ArcId| {
+        graph
+            .facts(arc.segment())
+            .and_then(|f| f.get("highway"))
+            .is_some_and(|h| h.ends_with("_link"))
+    };
+    let mut out = Vec::new();
+    for (i, pair) in route.trace.windows(2).enumerate() {
+        let (a, b) = (pair[0].arc, pair[1].arc);
+        let exit = is_link(b);
+        if is_link(a) == exit {
+            continue;
+        }
+        let (link, main) = if exit { (b, a) } else { (a, b) };
+        let vertex = graph.segment(a).ends(a.reverse()).1;
+        let Some(slip) = streets
+            .slip(vertex)
+            .filter(|s| s.link == link.segment() && s.lane.0 == main.segment())
+        else {
+            continue;
+        };
+        let lane = streets.extras(slip.lane.0)[slip.lane.1].map(|e| {
+            let offset = if main.reverse() { -e.offset } else { e.offset };
+            (offset, e.length)
+        });
+        let beside = streets.extras(slip.through.0)[slip.through.1].map(|e| {
+            let mut shape = graph.shape(slip.through.0).to_vec();
+            if slip.through.1 == 1 {
+                shape.reverse();
+                (shape, -e.offset)
+            } else {
+                (shape, e.offset)
+            }
+        });
+        out.push(SlipLane {
+            link: i + usize::from(exit),
+            exit,
+            lane,
+            beside,
+        });
+    }
+    out
+}
+
 /// Pieces shorter than this whose strip jumps out and back are drawn in line.
 const SPIKE_MM: u32 = 12_000;
 const SPIKE_SAME_M: f64 = 0.5;
@@ -916,22 +1018,32 @@ const M_PER_DEG_LON: f64 = 111_320.;
 
 /// Offset a polyline in local metres to the right by `from` metres at its start, easing to
 /// `to` metres over [`CHANGE_DRAW_M`], and from `to` to `end` over the same distance before
-/// its end.
-fn offset_line(xy: &[[f64; 2]], from: f64, to: f64, end: f64) -> Vec<[f64; 2]> {
+/// its end. `holds` says how far from the start the first change is over, and how far from
+/// the end the second one begins.
+fn offset_line(xy: &[[f64; 2]], from: f64, to: f64, end: f64, holds: [f64; 2]) -> Vec<[f64; 2]> {
     if xy.len() < 2 {
         return xy.to_vec();
     }
     let total = cumulative(xy).last().copied().unwrap_or(0.);
+    // One added lane from an entry to the next exit: stay in it.
+    let to = if (from - end).abs() < 0.01 && holds[0] + holds[1] > total {
+        from
+    } else {
+        to
+    };
     let (starts, ends) = ((from - to).abs() > 1e-3, (end - to).abs() > 1e-3);
     let share = if starts && ends { 0.4 } else { 0.8 };
     let ease = CHANGE_DRAW_M.min(total * share).max(1e-9);
+    // Where the first change is over and where the second one begins.
+    let over = holds[0].min(total * share).max(ease);
+    let begins = total - holds[1].min(total * share).max(ease);
     // Sample the changes densely so their curves survive sparse OSM vertices.
     let owned;
     let xy = if starts || ends {
         owned = densify(
             xy,
-            if starts { ease } else { 0. },
-            if ends { total - ease } else { f64::INFINITY },
+            if starts { over } else { 0. },
+            if ends { begins } else { f64::INFINITY },
             CHANGE_SAMPLE_M,
         );
         &owned[..]
@@ -967,8 +1079,8 @@ fn offset_line(xy: &[[f64; 2]], from: f64, to: f64, end: f64) -> Vec<[f64; 2]> {
             };
             // Smoothstep: a cubic with flat ends, so the change leaves and joins each lane
             // parallel to it.
-            let t = (along[k] / ease).min(1.);
-            let u = ((along[k] - (total - ease)) / ease).clamp(0., 1.);
+            let t = ((along[k] - (over - ease)) / ease).clamp(0., 1.);
+            let u = ((along[k] - begins) / ease).clamp(0., 1.);
             let d = from + (to - from) * smooth(t) + (end - to) * smooth(u);
             [xy[k][0] + n[0] * d, xy[k][1] + n[1] * d]
         })
@@ -1110,8 +1222,8 @@ mod tests {
     #[test]
     fn join_bridges_a_lane_shift_without_folding_back() {
         // Heading east 1.6 m left of the line, then after a bend 1.6 m right of it.
-        let a = offset_line(&[[0., 0.], [30., 0.]], -1.6, -1.6, -1.6);
-        let b = offset_line(&[[30., 0.], [50., 10.]], 1.6, 1.6, 1.6);
+        let a = offset_line(&[[0., 0.], [30., 0.]], -1.6, -1.6, -1.6, [CHANGE_DRAW_M; 2]);
+        let b = offset_line(&[[30., 0.], [50., 10.]], 1.6, 1.6, 1.6, [CHANGE_DRAW_M; 2]);
         let line = join(vec![a, b]);
         assert!(
             line.windows(2).all(|w| w[1][0] >= w[0][0] - 1e-9),
@@ -1125,8 +1237,8 @@ mod tests {
             "{line:?}"
         );
         // Meeting ends are left alone.
-        let c = offset_line(&[[0., 0.], [10., 0.]], 1., 1., 1.);
-        let d = offset_line(&[[10., 0.], [20., 0.]], 1., 1., 1.);
+        let c = offset_line(&[[0., 0.], [10., 0.]], 1., 1., 1., [CHANGE_DRAW_M; 2]);
+        let d = offset_line(&[[10., 0.], [20., 0.]], 1., 1., 1., [CHANGE_DRAW_M; 2]);
         assert_eq!(
             join(vec![c, d]),
             vec![[0., -1.], [10., -1.], [10., -1.], [20., -1.]]

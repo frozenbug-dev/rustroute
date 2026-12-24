@@ -22,7 +22,7 @@ pub enum Direction {
 use Direction::{Backward, Both, Forward};
 
 impl Direction {
-    fn reverse(self) -> Self {
+    pub(crate) fn reverse(self) -> Self {
         match self {
             Forward => Backward,
             Backward => Forward,
@@ -55,7 +55,7 @@ impl Strip {
         }
     }
 
-    fn travel(self) -> bool {
+    pub(crate) fn travel(self) -> bool {
         self.traffic().is_some() || self == Self::Turn
     }
 
@@ -82,6 +82,22 @@ pub struct CrossSection {
     pub parts: Vec<Part>,
     /// Metres from the left edge to the OSM line.
     pub line_offset: f64,
+    /// A `placement` tag says where the line runs, so `line_offset` is not a guess.
+    #[serde(skip)]
+    pub placed: bool,
+    #[serde(skip)]
+    pub class: RoadClass,
+}
+
+/// Which roads merge and part at speed, with lanes to match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RoadClass {
+    /// One carriageway of a motorway or trunk road.
+    Fast,
+    /// A slip road: `highway=*_link`.
+    Link,
+    #[default]
+    Other,
 }
 
 struct Tags<'a>(FactsRef<'a>);
@@ -487,7 +503,18 @@ impl CrossSection {
             }
         }
         let line_offset = placement(&parts, oneway, &t);
-        Some(Self { parts, line_offset })
+        Some(Self {
+            parts,
+            line_offset,
+            placed: t.get("placement").is_some() || t.get("placement:forward").is_some(),
+            class: if highway != class {
+                RoadClass::Link
+            } else if oneway.is_some() && matches!(class, "motorway" | "trunk") {
+                RoadClass::Fast
+            } else {
+                RoadClass::Other
+            },
+        })
     }
 
     fn path(t: &Tags<'_>, highway: &str, oneway: Option<Direction>) -> Option<Self> {
@@ -545,6 +572,8 @@ impl CrossSection {
                 vec![part(strip, width)]
             },
             line_offset: width / 2.,
+            placed: false,
+            class: RoadClass::Other,
         })
     }
 
@@ -553,6 +582,83 @@ impl CrossSection {
     pub fn offset(&self, i: usize) -> f64 {
         let start: f64 = self.parts[..i].iter().map(|p| p.width).sum();
         start + self.parts[i].width / 2. - self.line_offset
+    }
+
+    /// The one direction traffic takes on a carriageway, or none on a two-way road.
+    pub(crate) fn oneway(&self) -> Option<Direction> {
+        let mut directions = self.parts.iter().filter_map(|p| p.strip.traffic());
+        let first = directions.next().filter(|&d| d != Both)?;
+        directions.all(|d| d == first).then_some(first)
+    }
+
+    pub(crate) fn lanes(&self, direction: Direction) -> usize {
+        self.parts
+            .iter()
+            .filter(|p| p.strip.traffic() == Some(direction))
+            .count()
+    }
+
+    /// Metres from the OSM line to the centre of a lane added outside the outermost one, on
+    /// the left or right of the way.
+    pub(crate) fn outside(&self, left: bool) -> f64 {
+        (0..self.parts.len())
+            .filter(|&i| self.parts[i].strip.travel())
+            .map(|i| self.offset(i) * if left { -1. } else { 1. } + self.parts[i].width)
+            .fold(0., f64::max)
+    }
+
+    /// Outer lanes that only turn off or end, on the left and right of the way: their
+    /// number and width. A lane that turns across oncoming traffic does not count, as the
+    /// road usually widens to both sides for it.
+    pub(crate) fn pockets(&self) -> [(usize, f64); 2] {
+        const RIGHT: [&str; 4] = ["right", "slight_right", "sharp_right", "merge_to_left"];
+        const LEFT: [&str; 4] = ["left", "slight_left", "sharp_left", "merge_to_right"];
+        let mut result = [(0, 0.); 2];
+        if self.placed {
+            return result;
+        }
+        let only = |p: &&&Part, allowed: &[&str]| {
+            p.turn
+                .as_deref()
+                .is_some_and(|t| t.split(';').all(|v| allowed.contains(&v.trim())))
+        };
+        let sum = |(n, w): (usize, f64), p: &&Part| (n + 1, w + p.width);
+        let oneway = self.oneway();
+        for direction in [Forward, Backward] {
+            // Lanes from left to right as the driver sees them.
+            let mut lanes: Vec<&Part> = self
+                .parts
+                .iter()
+                .filter(|p| p.strip.traffic() == Some(direction))
+                .collect();
+            if direction == Backward {
+                lanes.reverse();
+            }
+            let right = lanes.iter().rev().take_while(|p| only(p, &RIGHT));
+            let right = right.fold((0, 0.), sum);
+            let left = if oneway.is_some() {
+                let left = lanes.iter().take_while(|p| only(p, &LEFT));
+                left.fold((0, 0.), sum)
+            } else {
+                (0, 0.)
+            };
+            // Without a lane that carries on there is nothing to line up.
+            if left.0 + right.0 >= lanes.len() {
+                continue;
+            }
+            for (pocket, on_right) in [(left, false), (right, true)] {
+                if pocket.0 > 0 {
+                    result[usize::from(on_right == (direction == Forward))] = pocket;
+                }
+            }
+        }
+        result
+    }
+
+    /// Whether the roads at its ends can move this one sideways.
+    pub(crate) fn has_pockets(&self) -> bool {
+        self.pockets().iter().any(|p| p.0 > 0)
+            || (self.class == RoadClass::Fast && !self.placed && self.parts.len() > 2)
     }
 }
 

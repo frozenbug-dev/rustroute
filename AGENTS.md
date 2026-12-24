@@ -174,7 +174,7 @@ Most changes happen here. The modules, grouped by what they are for:
   - `guidance.rs`: turn-by-turn steps and lane hints.
   - `speed_limits.rs`: the posted limits along a car route. They come from the policy's resolved tags (`Access::limit`), never from the expected driving speed.
   - `section.rs`: street cross-sections from tags, kept in sync with rustile's parser.
-  - `lanes.rs`: picks a lane for every traversal and draws the route inside it. `lanes/walk.rs` picks the side of the road a walk is on.
+  - `lanes.rs`: picks a lane for every traversal and draws the route inside it. `lanes/walk.rs` picks the side of the road a walk is on. `lanes/streets.rs` knows where rustile draws turn lanes and motorway entry and exit lanes.
 - **Time-dependent data**: costs that change over time.
   - `live.rs`: live traffic, closures, turn delays and weather.
   - `predict.rs`: departure-time routing with typical speeds.
@@ -351,6 +351,8 @@ Read the section for the part you are changing.
 ### Cross-sections and lanes
 
 - `section.rs` mirrors rustile's `CrossSection::read`; `section-vectors.json` holds expected results produced by rustile itself. Change both parsers together and regenerate the vectors.
+- `lanes/streets.rs` mirrors rustile's `lanes.rs`: which ways move sideways beside a turn lane (`shift`) and the lanes added at motorway slip roads (`extras`). Change both together. To compare them, write both sets of shifts for Romania to files: 600 of the 601 ways rustile shifts agree and the last is not in the routing graph; one more is shifted only here, because it meets its neighbour at almost exactly the 35° limit for "straight on".
+- The graph lists only the arcs that leave a vertex, so a one-way road that arrives there is missing from `outgoing`. `Streets::ends` finds every road through the spatial index.
 - `lanes.rs` picks one strip per traversal with a Viterbi pass (`lane_path`). Everything is a cost, never a permission: lanes whose arrows don't fit the turn, lanes closed by per-lane access tags (`access:lanes`, `motor_vehicle:lanes`, …), lane changes, late changes before a junction, extra lanes, and keeping right where a lane is picked. Per-lane lists are indexed over the travel lanes in the direction of travel. The cost values and their reasons are in `docs/lanes.md`; keep it updated.
 - For walking, `lanes/walk.rs` finds the sidewalk (or road edge) on each side (`strips`) and picks a side per traversal (`sides`): the side the requested points are on, with as few road crossings as possible. On a roundabout, the outside is worked out from which way the path turns, so it works in both left- and right-hand traffic countries.
 
