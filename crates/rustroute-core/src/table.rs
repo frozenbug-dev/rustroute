@@ -84,20 +84,6 @@ impl<T: Pod> Table<T> {
         })
     }
 
-    /// A table of `len` zeroed rows.
-    pub(crate) fn zeroed_in(dir: Option<&Path>, len: usize) -> Result<Self> {
-        Ok(match dir {
-            None => Self::Heap(vec![T::zeroed(); len]),
-            Some(dir) => {
-                let mut rows = Scratch::new(dir)?;
-                // A new file reads as zeros.
-                rows.reserve(len)?;
-                rows.len = len;
-                Self::Scratch(rows)
-            }
-        })
-    }
-
     /// Rows `bytes` of a graph file, whose offset must suit the row's alignment.
     pub(crate) fn mapped(map: &Arc<Mmap>, start: usize, bytes: usize) -> Result<Self> {
         let end = start.checked_add(bytes).context("graph section overflow")?;
@@ -226,8 +212,6 @@ mod tests {
             (scratch[1], scratch[39_999], scratch.len()),
             (9, 39_999, 40_003)
         );
-        let zeros = Table::<u32>::zeroed_in(Some(dir.path()), 100_000).unwrap();
-        assert!(zeros.len() == 100_000 && zeros.iter().all(|&v| v == 0));
     }
 
     #[test]

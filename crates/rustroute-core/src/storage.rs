@@ -428,6 +428,7 @@ impl Graph {
                 Ok(())
             })?;
             graph.check_references()?;
+            crate::turns::check(&graph, &graph.rules)?;
         }
         Ok(graph)
     }
@@ -494,7 +495,8 @@ impl Graph {
                     .all(|t| t.len() == segments),
             "graph tables of different sizes"
         );
-        graph.turns = crate::turns::Turns::compile(&graph, &graph.rules)?;
+        graph.turns = crate::turns::Turns::compile(&graph.rules)?;
+        graph.resolve_defaults();
         if graph.default_rules() == meta.default_rules {
             for mode in crate::access::MODES {
                 if let Some(ids) = s.find::<u32>(Section::Components, mode as u32)? {

@@ -212,12 +212,14 @@ impl Graph {
             leaf.sort_by_cached_key(|&v| (crate::spatial_index::morton(coords[v as usize]), v));
         });
         drop(coords);
+        tracing::debug!(cells = nest.leaves.len(), "cut the network into cells");
         let mut cell = Vec::with_capacity(self.vertices().len());
         for (i, leaf) in nest.leaves.iter().enumerate() {
             cell.resize(cell.len() + leaf.len(), i as u32);
         }
         let mut graph = self.arrange(&nest.leaves.concat(), |v| cell[v])?;
         drop(cell);
+        tracing::debug!("numbered the graph by place");
         let up = nest
             .uppers
             .iter()

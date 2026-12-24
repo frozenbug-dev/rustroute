@@ -46,11 +46,36 @@ pub(super) struct Turns {
     via: HashSet<SegmentId>,
 }
 
+/// Whether each restriction names a chain of arcs that exist and follow each other.
+pub(super) fn check(graph: &Graph, rules: &[Restriction]) -> Result<()> {
+    for rule in rules {
+        ensure!(
+            rule.arcs.len() >= 2 && (1..=ALL).contains(&rule.modes),
+            "invalid restriction {}",
+            rule.relation
+        );
+        let mut last = None;
+        for &arc in &rule.arcs {
+            let s = graph
+                .segments()
+                .get(arc.segment().0 as usize)
+                .context("invalid restriction arc")?;
+            let (from, to) = s.ends(arc.reverse());
+            ensure!(
+                s.enabled(arc.reverse()) && last.is_none_or(|v| v == from),
+                "broken restriction chain {}",
+                rule.relation
+            );
+            last = Some(to);
+        }
+    }
+    Ok(())
+}
+
 impl Turns {
-    pub(super) fn compile<'a>(
-        graph: &Graph,
-        rules: impl IntoIterator<Item = &'a Restriction>,
-    ) -> Result<Self> {
+    /// The rules must have passed [`check`]. That is not repeated here, because it looks up
+    /// roads all over the graph, which takes long when they have to come from a disk.
+    pub(super) fn compile<'a>(rules: impl IntoIterator<Item = &'a Restriction>) -> Result<Self> {
         let mut t = Self {
             nodes: vec![Prefix::default()],
             next: HashMap::new(),
@@ -58,8 +83,9 @@ impl Turns {
         };
         let mut children = vec![Vec::new()];
         for rule in rules {
+            // A damaged file is not checked when it is opened.
             ensure!(
-                rule.arcs.len() >= 2 && (1..=ALL).contains(&rule.modes),
+                rule.arcs.len() >= 2,
                 "invalid restriction {}",
                 rule.relation
             );
@@ -68,19 +94,8 @@ impl Turns {
                     .iter()
                     .map(|a| a.segment()),
             );
-            let mut last = None;
             let mut state = 0;
-            for &arc in &rule.arcs {
-                let s = graph
-                    .segments()
-                    .get(arc.segment().0 as usize)
-                    .context("invalid restriction arc")?;
-                let (from, to) = s.ends(arc.reverse());
-                ensure!(
-                    s.enabled(arc.reverse()) && last.is_none_or(|v| v == from),
-                    "broken restriction chain {}",
-                    rule.relation
-                );
+            for (i, &arc) in rule.arcs.iter().enumerate() {
                 let child = if let Some(&id) = t.next.get(&(state, arc)) {
                     id
                 } else {
@@ -91,11 +106,10 @@ impl Turns {
                     children.push(Vec::new());
                     id
                 };
-                if rule.only && last.is_some() {
+                if rule.only && i > 0 {
                     t.nodes[state as usize].only |= rule.modes;
                     t.nodes[child as usize].allowed |= rule.modes;
                 }
-                last = Some(to);
                 state = child;
             }
             if !rule.only {

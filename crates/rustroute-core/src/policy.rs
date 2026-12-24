@@ -603,6 +603,22 @@ impl Graph {
         hash.finalize().into()
     }
 
+    /// Resolve the built-in rules of all modes at once, on all cores. `default_classes` cannot do
+    /// that when it is first asked: a worker waiting for its own lock would never finish.
+    pub(super) fn resolve_defaults(&self) {
+        for mode in access::MODES {
+            let snapshot = crate::condition::Snapshot::default();
+            let default = Profile::new(mode);
+            let classes = self
+                .groups
+                .par_iter()
+                .map(|g| Class::resolve(self.group_facts(g), &default, &snapshot))
+                .collect();
+            // Keeps what is there if a query was faster, which is the same.
+            let _ = self.defaults[mode as usize].set(classes);
+        }
+    }
+
     /// Every group of road classes under the built-in rules of `mode`, resolved once.
     fn default_classes(&self, mode: Mode) -> &[Class] {
         self.defaults[mode as usize].get_or_init(|| {
@@ -732,7 +748,7 @@ impl Graph {
                 .enumerate()
                 .filter(|(i, _)| inactive.binary_search(i).is_err())
                 .map(|(_, r)| r);
-            Some(Turns::compile(self, active)?)
+            Some(Turns::compile(active)?)
         };
         Ok(Policy {
             graph: self,

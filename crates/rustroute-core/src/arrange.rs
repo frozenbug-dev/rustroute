@@ -61,7 +61,7 @@ impl Graph {
             }
         }
         (self.offsets, self.arcs) = self.data.adjacency()?;
-        self.turns = crate::turns::Turns::compile(&self, &self.rules)?;
+        self.turns = crate::turns::Turns::compile(&self.rules)?;
         self.node_order = crate::order_unless_sorted(self.vertices(), |v| v.node);
         self.way_order = crate::order_unless_sorted(self.segments(), |s| s.span.way);
         self.repeated_lights = self.find_repeated_lights().into();

@@ -302,12 +302,14 @@ pub fn build(path: &Path, options: &BuildOptions<'_>) -> Result<Graph> {
     join(nodes, &mut ways, &mut builder, &anchors, &mut stats)?;
     tracing::info!(elapsed = ?start.elapsed(), runs = stats.runs, "resolved nodes");
     segments(ways, &mut builder, &mut stats)?;
+    tracing::info!(elapsed = ?start.elapsed(), "cut ways into segments");
     let mut graph = builder.build()?;
     ensure!(
         !graph.segments().is_empty(),
         "no routable segments in input"
     );
     restriction::resolve(&mut graph, &restrictions)?;
+    tracing::info!(elapsed = ?start.elapsed(), "connected segments");
     let graph = graph.optimize()?;
     let d = graph.diagnostics();
     tracing::info!(

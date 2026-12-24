@@ -268,8 +268,8 @@ So never let a result depend on hash-map iteration order, thread timing or an un
 
   | | Time | Memory |
   |---|---|---|
-  | Romania build | about 14 s | about 1.1 GB peak |
-  | Cold CLI route in a city | 0.1 s | about 0.13 GB |
+  | Romania build | about 14 s | about 1.2 GB peak |
+  | CLI route, including opening the graph | 0.02–0.1 s | about 0.13 GB |
   | Warm `serve` car route, 2–5 km / 80–150 km / 500–800 km | 1 / 5 / 10 ms | |
   | Warm `serve` car matrix, 10×10 / 100×100 stops in a city | 3 / 42 ms | |
 

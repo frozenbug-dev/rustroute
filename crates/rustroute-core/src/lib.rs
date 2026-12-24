@@ -506,10 +506,12 @@ impl GraphBuilder {
         Ok(graph)
     }
 
-    /// The arcs leaving each vertex: where its row starts, and all rows after each other.
+    /// The arcs leaving each vertex: where its row starts, and all rows after each other. Always
+    /// on the heap, because rows are filled in random order: in a file the kernel would write
+    /// the same pages to disk again and again.
     fn adjacency(&self) -> Result<(Table<u32>, Table<ArcId>)> {
-        let mut starts = Table::zeroed_in(self.dir.as_deref(), self.vertices.len() + 1)?;
-        let offsets = starts.make_mut();
+        let mut starts = vec![0_u32; self.vertices.len() + 1];
+        let offsets = &mut starts;
         for s in self.segments.iter() {
             for rev in [false, true] {
                 if s.enabled(rev) {
@@ -528,8 +530,8 @@ impl GraphBuilder {
             end += *offset;
             *offset = end;
         }
-        let mut rows = Table::zeroed_in(self.dir.as_deref(), end as usize)?;
-        let arcs = rows.make_mut();
+        let mut rows = vec![ArcId(0); end as usize];
+        let arcs = &mut rows;
         // Fill each row from its end, which leaves its start behind.
         for (i, s) in self.segments.iter().enumerate().rev() {
             for rev in [true, false] {
@@ -540,7 +542,7 @@ impl GraphBuilder {
                 }
             }
         }
-        Ok((starts, rows))
+        Ok((starts.into(), rows.into()))
     }
 }
 
@@ -721,7 +723,8 @@ impl Graph {
             !self.legacy() || rules.iter().all(|r| r.condition.is_none()),
             RouteError::RebuildRequired
         );
-        self.turns = turns::Turns::compile(self, &rules)?;
+        turns::check(self, &rules)?;
+        self.turns = turns::Turns::compile(&rules)?;
         let segments = self.data.segments.make_mut();
         for (list, active) in [(&self.rules, false), (&rules, true)] {
             for rule in list {
