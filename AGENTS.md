@@ -339,6 +339,9 @@ Read the section for the part you are changing.
 - Every search takes a `Cancel` (a deadline, a flag and a memory limit shared by all searches of a server) and checks it every 4,096 settled states.
 - Keep the schema 1 contracts in `schemas/` in line with the CLI and the integration tests.
 
+- Ferries are ways with `route=ferry` and no `highway`. Their speed depends on the length of the way, which is known only after the node join, so `build.rs` gives them a class of their own then, with the made-up tags `ferry:kph` and `ferry:wait_min` (`Tags::crossing`). The wait is charged on the arc that leaves a port (`Policy::boarding`), never by the arc before it, so that `merge_arrivals` and the stored prices stay right.
+- A ferry can be faster than any road of a mode. Its weight factor (`Tags::ferry_bias`) hides that from the A* potential, except in departure-time searches, which use `Bounds::ferry_kph`. `a_faster_ferry_that_leaves_the_other_way_is_found` guards both; the random networks in `cells.rs` do not, because their potential is always weak.
+
 ### Guidance
 
 - `guidance.rs` replays the route's exact states through `Policy::transition`, so it knows which turns were legal at each junction. It never changes the route.

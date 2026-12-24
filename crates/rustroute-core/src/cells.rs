@@ -734,7 +734,7 @@ mod tests {
     fn town_with(seed: u64, limit: u32) -> Graph {
         let mut dice = Dice(seed);
         let mut b = GraphBuilder::default();
-        let kinds: [&[(&str, &str)]; 8] = [
+        let kinds: [&[(&str, &str)]; 9] = [
             &[("highway", "residential")],
             &[("highway", "primary"), ("maxspeed", "70")],
             &[("highway", "secondary"), ("oneway", "yes")],
@@ -743,6 +743,12 @@ mod tests {
             &[("highway", "cycleway")],
             &[("highway", "track")],
             &[("highway", "residential"), ("oneway", "yes")],
+            // Faster than anything a bike or a pedestrian meets on land.
+            &[
+                ("route", "ferry"),
+                ("ferry:kph", "60"),
+                ("ferry:wait_min", "2"),
+            ],
         ];
         let classes: Vec<u32> = kinds
             .iter()
@@ -902,6 +908,37 @@ mod tests {
             found += compare(&graph, None, seed);
         }
         assert!(found > 5_000, "only {found} pairs are connected");
+    }
+
+    #[test]
+    fn the_earliest_arrival_may_be_by_a_ferry_faster_than_any_road() {
+        let mut aboard = 0;
+        for seed in 60..68 {
+            let graph = town(seed);
+            let mut dice = Dice(seed);
+            for mode in MODES {
+                let depart = "2026-12-24T10:00:00Z".parse().unwrap();
+                let hours = 24 * 3_600_000;
+                let prediction =
+                    crate::predict::Prediction::new(&graph, mode, depart, hours, None, None);
+                let prediction = std::sync::Arc::new(prediction.unwrap());
+                let policy = |quick| {
+                    let policy = graph.default_policy(mode).with_acceleration(quick);
+                    policy.with_prediction(prediction.clone()).unwrap()
+                };
+                let (quick, plain) = (policy(true), policy(false));
+                for ends in places(&mut dice, &graph, 60).chunks(2) {
+                    let route = |p: &Policy<'_>| p.route(ends[0], ends[1], 100., false, false);
+                    let (a, b) = (route(&quick), route(&plain));
+                    assert_eq!(a.is_ok(), b.is_ok());
+                    if let (Ok(a), Ok(b)) = (a, b) {
+                        assert_eq!(a.duration_ms, b.duration_ms, "{mode:?}, seed {seed}");
+                        aboard += usize::from(a.trace.iter().any(|t| t.ferry));
+                    }
+                }
+            }
+        }
+        assert!(aboard > 50, "only {aboard} routes take a ferry");
     }
 
     #[test]

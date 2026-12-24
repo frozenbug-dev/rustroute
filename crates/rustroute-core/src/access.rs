@@ -24,6 +24,22 @@ fn cruise(limit: u8) -> u8 {
 /// its class.
 const ROUGH_KPH: [u8; 4] = [u8::MAX, 50, 40, 25];
 
+/// Speed in km/h of each mode's fastest road by class. A ferry may be faster, see
+/// [`Tags::ferry_bias`].
+const ROAD_KPH: [u8; 3] = [104, 18, 5];
+/// The tags that a build adds to a ferry, see [`Tags::crossing`].
+const FERRY_KPH: &str = "ferry:kph";
+const FERRY_WAIT: &str = "ferry:wait_min";
+/// Speed in km/h of a ferry without a usable `duration`, by the length in metres it is for: a
+/// little above the median of the 2,200 ferry ways in Europe that have one, which includes
+/// casting off and mooring.
+const CROSSING_KPH: [(u64, u8); 4] = [(4_000, 10), (15_000, 15), (30_000, 20), (u64::MAX, 30)];
+/// No ferry is faster. A `duration` that says so is wrong: some give 15 seconds for 60 km.
+const FASTEST_FERRY_KPH: f64 = 100.;
+/// The wait for a ferry in minutes. Ferries on long crossings leave less often and board longer
+/// in advance, so the wait is as long as the crossing, within these bounds.
+const WAIT_MIN: [f64; 2] = [5., 30.];
+
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct Access {
     pub speed: [u8; 2],
@@ -92,15 +108,86 @@ impl<'a> Tags<'a> {
         surface.max(grade).max(smoothness)
     }
 
+    /// Whether this is a ferry line. One mapped on a road as well counts as a ferry.
+    pub fn ferry(self) -> bool {
+        self.get("route") == Some("ferry")
+    }
+
+    /// The tags that say how fast a ferry of this length is and how long one waits for it, for a
+    /// build to add to [`Self::facts`]. The speed of a road follows from its class, but a ferry
+    /// has a `duration`, which says nothing without the length of the way.
+    pub fn crossing(self, length_mm: u64) -> [(String, String); 2] {
+        let metres = length_mm as f64 / 1000.;
+        let default = CROSSING_KPH
+            .iter()
+            .find(|(longest, _)| length_mm / 1000 <= *longest)
+            .map_or(0, |c| c.1);
+        let kph = self
+            .get("duration")
+            .and_then(minutes)
+            .map(|minutes| metres / minutes * 0.06)
+            // A cable ferry over a river really is that slow. A long way is not: its duration is
+            // that of a whole line, of which it is a part.
+            .filter(|&kph| kph <= FASTEST_FERRY_KPH && (kph >= 1. || metres < 1_000.))
+            .map_or(default, |kph| kph.round().max(1.) as u8);
+        let wait = (metres / f64::from(kph) * 0.06).clamp(WAIT_MIN[0], WAIT_MIN[1]);
+        [
+            (FERRY_KPH.to_owned(), kph.to_string()),
+            (FERRY_WAIT.to_owned(), wait.round().to_string()),
+        ]
+    }
+
+    fn ferry_kph(self) -> u8 {
+        self.get(FERRY_KPH)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(CROSSING_KPH[0].1)
+            .max(1)
+    }
+
+    /// How long one waits for this ferry. `None` for a road.
+    pub(crate) fn ferry_wait_ms(self) -> Option<u32> {
+        let minutes = self.get(FERRY_WAIT).and_then(|v| v.parse().ok());
+        self.ferry()
+            .then(|| 60_000 * minutes.unwrap_or(WAIT_MIN[0] as u32).min(24 * 60))
+    }
+
+    /// Weight factor for a ferry that is faster than any road of this mode, so that a metre on
+    /// it weighs no less than on the best road. Otherwise A* would have to expect a pedestrian
+    /// to move at the speed of a ship everywhere, and look at far more roads. It also stops a
+    /// walk from riding a ferry along the coast.
+    pub(crate) fn ferry_bias(self, mode: Mode) -> f64 {
+        (f64::from(self.ferry_kph()) / f64::from(ROAD_KPH[mode as usize])).max(1.)
+    }
+
+    /// Whether a mode may board when no tag names it. Untagged ferries take everyone. One that
+    /// lists who else may board, such as `foot=yes`, takes only those.
+    fn boards(self, mode: Mode) -> bool {
+        let none = |keys: &[&str]| keys.iter().all(|k| self.get(k).is_none());
+        let carries_cars = ["motorcar", "motor_vehicle", "vehicle"]
+            .iter()
+            .any(|k| self.get(k).is_some_and(|v| v != "no" && v != "private"));
+        match mode {
+            Mode::Car => none(&["foot", "bicycle"]) || self.get("vehicle").is_some(),
+            Mode::Bike => {
+                none(&["foot"]) || carries_cars || self.get("bicycle") == Some("dismount")
+            }
+            Mode::Walk => true,
+        }
+    }
+
     pub fn conditional(self) -> bool {
         self.0.iter().any(|t| t.0.ends_with(":conditional"))
     }
 
     pub fn facts(self) -> Facts {
+        let ferry = self.ferry();
         self.0
             .iter()
             .filter(|(k, _)| {
                 let root = k.split(':').next().unwrap_or_default();
+                if ferry && (*k == "route" || root == "highway") {
+                    return *k == "route";
+                }
                 // Guidance and cross-sections: names and lane layout, without every name:*
                 // translation. The section keys mirror rustile's strip parser.
                 matches!(*k, "name" | "ref" | "layer" | "bridge" | "tunnel")
@@ -419,7 +506,30 @@ impl<'a> Tags<'a> {
         Some(defaults)
     }
 
+    fn ferry_access(self, mode: Mode, purpose: Purpose) -> Access {
+        let mut access = Access::default();
+        // Nobody walks against a one-way line.
+        let directions = self.directions(if mode == Mode::Walk { Mode::Bike } else { mode }, "");
+        for (i, dir) in [":forward", ":backward"].into_iter().enumerate() {
+            let boards = self.boards(mode);
+            let allowed = match self.get("bicycle") {
+                Some("dismount") if mode == Mode::Bike => Some(false),
+                _ => self.allowed(mode, dir, boards, purpose),
+            };
+            if directions[i]
+                && let Some(destination) = allowed
+            {
+                access.speed[i] = self.ferry_kph();
+                access.destination[i] = destination;
+            }
+        }
+        access
+    }
+
     fn way_access(self, mode: Mode, purpose: Purpose) -> Option<Access> {
+        if self.ferry() {
+            return Some(self.ferry_access(mode, purpose));
+        }
         let defaults = self.defaults()?;
         let mut access = Access::default();
         let m = mode as usize;
@@ -457,7 +567,11 @@ impl<'a> Tags<'a> {
 
     /// Retain potential directions at import. Every query resolves actual permission.
     pub fn potential(self) -> Option<Speeds> {
-        let defaults = self.defaults()?;
+        let defaults = if self.ferry() {
+            [self.ferry_kph(); 3]
+        } else {
+            self.defaults()?
+        };
         let mut speeds = [[0; 3]; 2];
         for mode in MODES {
             let m = mode as usize;
@@ -512,6 +626,35 @@ fn supported_value(key: &str, value: &str) -> bool {
                 | "use_sidepath"
         ),
     }
+}
+
+/// The minutes in a `duration`: `20`, `1:30`, `01:30:00` or `PT1H30M`.
+fn minutes(value: &str) -> Option<f64> {
+    let number = |v: &str| v.parse::<u32>().ok().map(f64::from);
+    let value = value.trim();
+    let total = if let Some(mut rest) = value.strip_prefix("PT") {
+        let mut total = 0.;
+        while !rest.is_empty() {
+            let end = rest.find(|c: char| !c.is_ascii_digit())?;
+            let minutes = match &rest[end..=end] {
+                "H" => 60.,
+                "M" => 1.,
+                "S" => 1. / 60.,
+                _ => return None,
+            };
+            total += number(&rest[..end])? * minutes;
+            rest = &rest[end + 1..];
+        }
+        total
+    } else {
+        match value.split(':').collect::<Vec<_>>()[..] {
+            [m] => number(m)?,
+            [h, m] => number(h)? * 60. + number(m)?,
+            [h, m, s] => number(h)? * 60. + number(m)? + number(s)? / 60.,
+            _ => return None,
+        }
+    };
+    (total > 0.).then_some(total)
 }
 
 fn limit(value: &str) -> Option<u8> {
@@ -731,6 +874,70 @@ mod tests {
             Mode::Bike.bit() | Mode::Walk.bit()
         );
     }
+    #[test]
+    fn ferries_take_who_their_tags_say() {
+        let takes = |tags: &[(&str, &str)]| {
+            let all = [&[("route", "ferry"), ("ferry:kph", "20")], tags].concat();
+            let resolve = |mode| Tags(&all).resolve(mode, &Snapshot::default(), false);
+            MODES.map(|mode| resolve(mode).speed == [20; 2])
+        };
+        assert_eq!(takes(&[]), [true; 3]);
+        assert_eq!(takes(&[("foot", "yes")]), [false, false, true]);
+        assert_eq!(
+            takes(&[("foot", "yes"), ("bicycle", "yes")]),
+            [false, true, true]
+        );
+        assert_eq!(
+            takes(&[("foot", "yes"), ("bicycle", "dismount")]),
+            [false, true, true]
+        );
+        assert_eq!(
+            takes(&[("foot", "yes"), ("motor_vehicle", "yes")]),
+            [true; 3]
+        );
+        assert_eq!(takes(&[("motor_vehicle", "no")]), [false, true, true]);
+        assert_eq!(
+            takes(&[("motorcar", "yes"), ("foot", "no")]),
+            [true, true, false]
+        );
+        assert_eq!(
+            takes(&[("vehicle", "no"), ("foot", "yes")]),
+            [false, false, true]
+        );
+        assert_eq!(takes(&[("access", "private")]), [false; 3]);
+        let oneway = Tags(&[("route", "ferry"), ("oneway", "yes")]);
+        let walk = oneway.resolve(Mode::Walk, &Snapshot::default(), false);
+        assert_eq!(walk.speed, [10, 0]);
+        // Bus routes and the like are not ferries, and a road keeps only its own tags.
+        let road = Tags(&[("highway", "primary"), ("route", "bus")]);
+        assert_eq!(road.facts().view().keys().collect::<Vec<_>>(), ["highway"]);
+        let both = Tags(&[("highway", "primary"), ("route", "ferry")]);
+        assert_eq!(both.facts().view().keys().collect::<Vec<_>>(), ["route"]);
+    }
+
+    #[test]
+    fn a_crossing_takes_its_duration_unless_that_makes_no_sense() {
+        let crossing = |km: f64, duration: &str| {
+            let tags = [("route", "ferry"), ("duration", duration)];
+            let [(_, kph), (_, wait)] = Tags(&tags).crossing((km * 1e6) as u64);
+            (kph.parse::<u8>().unwrap(), wait.parse::<u8>().unwrap())
+        };
+        // Dover to Calais.
+        assert_eq!(crossing(42., "01:30"), (28, 30));
+        for same in ["1:30", "90", "01:30:00", "PT1H30M", "PT90M"] {
+            assert_eq!(crossing(42., same), (28, 30), "{same}");
+        }
+        assert_eq!(crossing(4., "00:20"), (12, 20));
+        // A cable ferry, slower than walking.
+        assert_eq!(crossing(0.05, "00:05"), (1, 5));
+        // Seconds taken for hours, a part of a longer line, and nonsense.
+        assert_eq!(crossing(60., "00:00:15"), (30, 30));
+        assert_eq!(crossing(2., "05:00"), (10, 12));
+        for unknown in ["", "0", "1,5", "PT", "PT5", "P1D", "soon", "::"] {
+            assert_eq!(crossing(20., unknown), (20, 30), "{unknown}");
+        }
+    }
+
     #[test]
     fn unknown_speed_conditions_keep_the_road_open_at_its_usual_limit() {
         let trunk = |k: &'static str, v: &'static str| {

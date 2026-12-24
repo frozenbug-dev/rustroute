@@ -10,6 +10,10 @@ use crate::tags::TagStore;
 pub(crate) struct Bounds {
     top_kph: u8,
     deficit_mm: u64,
+    /// The top speed when weight is time alone, as in a search for the earliest arrival: a ferry
+    /// faster than any road then counts in full. Zero in graphs from before there were ferries.
+    #[serde(default)]
+    ferry_kph: u8,
 }
 
 /// Scaling down the estimate keeps long segments out of the rounding budget.
@@ -20,30 +24,44 @@ impl Bounds {
         // Speed rows are fixed when the graph is built, but policies read speeds from the tags
         // with the current rules. Take the faster of both, so a graph built before a speed was
         // raised still gets an admissible potential.
-        let classes: Vec<[u8; 3]> = classes
+        let classes: Vec<([u8; 3], Option<[f64; 3]>)> = classes
             .iter()
             .map(|facts| {
-                let now = Tags(&access::pairs(facts)).potential().unwrap_or_default();
-                std::array::from_fn(|m| now[0][m].max(now[1][m]))
+                let pairs = access::pairs(facts);
+                let tags = Tags(&pairs);
+                let now = tags.potential().unwrap_or_default();
+                let bias = access::MODES.map(|mode| tags.ferry_bias(mode));
+                (
+                    std::array::from_fn(|m| now[0][m].max(now[1][m])),
+                    tags.ferry().then_some(bias),
+                )
             })
             .collect();
-        let fastest = |s: &crate::Segment, m: usize| {
-            let class = (s.class as usize)
+        let class = |s: &crate::Segment| {
+            (s.class as usize)
                 .checked_sub(1)
-                .and_then(|c| classes.get(c));
+                .and_then(|c| classes.get(c))
+        };
+        let fastest = |s: &crate::Segment, m: usize| {
             s.speeds[0][m]
                 .max(s.speeds[1][m])
-                .max(class.map_or(0, |c| c[m]))
+                .max(class(s).map_or(0, |c| c.0[m]))
         };
+        let bias = |s: &crate::Segment, m: usize| class(s).and_then(|c| c.1).map_or(1., |b| b[m]);
         // Include explicit grants on otherwise closed road classes and the fastest
         // permitted push. Conditional rows already include the uncapped class speed.
         let mut bounds = GRANTED_KPH.map(|top_kph| Self {
             top_kph,
             deficit_mm: 0,
+            ferry_kph: top_kph,
         });
         for s in segments {
             for (m, b) in bounds.iter_mut().enumerate() {
-                b.top_kph = b.top_kph.max(fastest(s, m));
+                let speed = fastest(s, m);
+                // By weight, a fast ferry is no faster than the best road.
+                let weighed = (f64::from(speed) / bias(s, m)).round() as u8;
+                b.top_kph = b.top_kph.max(weighed);
+                b.ferry_kph = b.ferry_kph.max(speed);
             }
         }
         for s in segments {
@@ -53,8 +71,12 @@ impl Bounds {
             for (m, b) in bounds.iter_mut().enumerate() {
                 let speed = fastest(s, m).max(GRANTED_KPH[m]);
                 let min_ms = length * 36 / (10 * u64::from(speed));
-                let paid = min_ms * u64::from(b.top_kph) * 1000 / 36;
-                b.deficit_mm += upper.saturating_sub(paid).div_ceil(100);
+                let weight = (min_ms as f64 * bias(s, m)) as u64;
+                let deficit = |least: u64, top_kph: u8| {
+                    let paid = least * u64::from(top_kph) * 1000 / 36;
+                    upper.saturating_sub(paid).div_ceil(100)
+                };
+                b.deficit_mm += deficit(weight, b.top_kph).max(deficit(min_ms, b.ferry_kph));
             }
         }
         bounds
@@ -115,7 +137,10 @@ impl Potential {
         if !policy.time_bound_applies() {
             return None;
         }
-        let bounds = policy.graph.bounds[policy.mode as usize];
+        let mut bounds = policy.graph.bounds[policy.mode as usize];
+        if policy.prediction.is_some() {
+            bounds.top_kph = bounds.top_kph.max(bounds.ferry_kph);
+        }
         let goal = Target::new(policy.graph, to);
         // Price the remaining legs once. At an interior waypoint allow departure
         // from either end for free, even if the actual route has to turn back.
@@ -152,5 +177,71 @@ impl Potential {
             .get(usize::from(via))
             .unwrap_or(&self.goal)
             .from(here, self.bounds)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{ALL, Coord, GraphBuilder, Mode, Span, access::Tags, predict::Prediction};
+    use std::sync::Arc;
+
+    /// A path of 20 km along the coast, and a port 1 km the other way with a ferry to its end
+    /// that is much faster than walking.
+    #[test]
+    fn a_faster_ferry_that_leaves_the_other_way_is_found() {
+        let mut b = GraphBuilder::default();
+        let at = |km: i32, north: i32| Coord {
+            lat_e7: north * 10_000,
+            lon_e7: km * 90_000,
+        };
+        let mut vertex = |id, place| b.vertex(id, place, ALL).unwrap();
+        let start = vertex(1, at(0, 0));
+        let port = vertex(2, at(-1, 0));
+        let end = vertex(3, at(20, 0));
+        let mut way = |id, from, to, tags: &[(&str, &str)]| {
+            let class = b.add_class(&Tags(tags).facts()).unwrap();
+            let span = Span {
+                way: id,
+                first: 0,
+                last: 1,
+            };
+            b.classified_segment(from, to, span, &[], class).unwrap();
+        };
+        way(1, start, end, &[("highway", "footway")]);
+        way(2, start, port, &[("highway", "footway")]);
+        // As a build would add them. `facts` leaves out tags of that name found on a way.
+        let ferry: crate::access::Facts = [
+            ("route", "ferry"),
+            ("ferry:kph", "50"),
+            ("ferry:wait_min", "5"),
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .into();
+        let class = b.add_class(&ferry).unwrap();
+        let span = Span {
+            way: 3,
+            first: 0,
+            last: 1,
+        };
+        b.classified_segment(port, end, span, &[], class).unwrap();
+        let graph = b.build().unwrap();
+
+        // Both agree by weight, where the ferry counts like a walk of the same length.
+        let depart = "2026-12-24T10:00:00Z".parse().unwrap();
+        let prediction = Prediction::new(&graph, Mode::Walk, depart, 86_400_000, None, None);
+        let prediction = Arc::new(prediction.unwrap());
+        let [quick, plain] = [true, false].map(|quick| {
+            let policy = || graph.default_policy(Mode::Walk).with_acceleration(quick);
+            let route = |policy: crate::Policy<'_>| {
+                let route = policy.route(at(0, 0), at(20, 0), 10., false, false);
+                let route = route.unwrap();
+                (route.weight, route.trace.iter().any(|t| t.ferry))
+            };
+            let timed = policy().with_prediction(Arc::clone(&prediction)).unwrap();
+            (route(policy()), route(timed))
+        });
+        assert_eq!(quick, plain);
+        assert!(!quick.0.1, "a detour to a ferry along the coast");
+        assert!(quick.1.1, "the ferry arrives hours earlier");
     }
 }

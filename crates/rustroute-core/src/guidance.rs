@@ -156,6 +156,9 @@ impl Graph {
 
     /// A readable description for an unnamed way, from its highway class.
     fn kind(&self, arc: ArcId) -> String {
+        if self.ferry(arc) {
+            return "the ferry".to_owned();
+        }
         let highway = self.highway(arc);
         match highway {
             "service" => "the service road".to_owned(),
@@ -194,6 +197,28 @@ impl Graph {
         self.facts(arc.segment())
             .and_then(|f| f.get("highway"))
             .unwrap_or_default()
+    }
+
+    fn ferry(&self, arc: ArcId) -> bool {
+        self.facts(arc.segment())
+            .is_some_and(|f| f.get("route").is_some())
+    }
+
+    /// Going on board, ashore, or from one ferry to another.
+    fn ferry_maneuver(&self, j: &Junction) -> Option<&'static str> {
+        match (self.ferry(j.in_arc), self.ferry(j.out_arc)) {
+            (false, true) => Some("ferry"),
+            (true, false) => Some("disembark"),
+            // Lines share their way at sea, where nobody changes ships.
+            (true, true) => {
+                let port = j
+                    .roads
+                    .iter()
+                    .any(|r| r.arc.is_some_and(|a| !self.ferry(a)));
+                (port && !self.same_road(j.in_arc, j.out_arc)).then_some("ferry")
+            }
+            (false, false) => None,
+        }
     }
 
     fn driving_maneuver(&self, j: &Junction) -> Option<(&'static str, &'static str)> {
@@ -553,6 +578,20 @@ impl Policy<'_> {
                 }
                 (false, false) => {
                     let (pushed, pushing) = (route.trace[k].push, route.trace[k + 1].push);
+                    let ferry = graph.ferry_maneuver(j);
+                    if let Some(kind) = ferry {
+                        maneuvers.push(Pending {
+                            kind,
+                            modifier: None,
+                            junction: Some(k),
+                            exit: None,
+                            first: k + 1,
+                            named: k + 1,
+                        });
+                    }
+                    if ferry.is_some() || graph.ferry(j.in_arc) {
+                        continue;
+                    }
                     let action = if pushed != pushing {
                         Some((
                             if pushing { "dismount" } else { "remount" },
@@ -745,6 +784,9 @@ fn instruction(
 ) -> String {
     match kind {
         "depart" => format!("Head {} on {road}", compass(after)),
+        "ferry" if road == "the ferry" => "Take the ferry".to_owned(),
+        "ferry" => format!("Take the ferry {road}"),
+        "disembark" => format!("Leave the ferry and continue on {road}"),
         "roundabout" => {
             format!(
                 "At the roundabout, take the {} exit onto {road}",
@@ -812,10 +854,13 @@ fn collapse(steps: &mut Vec<Step>) {
             continue;
         }
         let mergeable = a.distance_mm < SHORT_STEP_MM
-            && !matches!(a.maneuver.kind, "roundabout" | "dismount" | "remount")
+            && !matches!(
+                a.maneuver.kind,
+                "roundabout" | "dismount" | "remount" | "ferry" | "disembark"
+            )
             && !matches!(
                 b.maneuver.kind,
-                "roundabout" | "fork" | "arrive" | "dismount" | "remount"
+                "roundabout" | "fork" | "arrive" | "dismount" | "remount" | "ferry" | "disembark"
             )
             && b.name.is_some()
             // Back onto the same road (a jog), or onto the previous road (a U-turn through a

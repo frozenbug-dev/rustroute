@@ -167,13 +167,17 @@ pub(crate) struct Class {
     mask: u64,
     /// Base weight factor of the mode, in `profile::SCALE` units.
     bias: u64,
+    /// How long one waits for it, if it is a ferry.
+    ferry_wait_ms: Option<u32>,
 }
 
 /// The mode's base weight factor in `profile::SCALE` units. A bike prefers its own
 /// infrastructure: riding in mixed traffic weighs more per second, so a cycleway wins over
 /// a somewhat shorter road. Never below 1, so A* stays admissible.
 fn bias(mode: Mode, facts: FactsRef<'_>) -> u64 {
-    let factor = if mode == Mode::Walk {
+    let factor = if facts.get("route").is_some() {
+        Tags(&access::pairs(facts)).ferry_bias(mode)
+    } else if mode == Mode::Walk {
         walk_bias(facts)
     } else if mode == Mode::Car {
         car_bias(facts)
@@ -387,7 +391,8 @@ fn push_speed(facts: FactsRef<'_>, speed: u8) -> u8 {
         highway,
         "footway" | "pedestrian" | "path" | "steps" | "sidewalk" | "corridor" | "living_street"
     );
-    if facts.get("bicycle").is_some_and(|v| v == "no") && !walkway {
+    // Not on a ferry either: its crew decides whether it takes bikes.
+    if facts.get("route").is_some() || facts.get("bicycle").is_some_and(|v| v == "no") && !walkway {
         return 0;
     }
     if highway == "steps" {
@@ -475,6 +480,7 @@ impl Class {
             pushes,
             mask: 0,
             bias: bias(profile.base, facts),
+            ferry_wait_ms: Tags(&access::pairs(facts)).ferry_wait_ms(),
         }
     }
 }
@@ -594,6 +600,9 @@ impl Graph {
                     hash.update(flags);
                 }
                 hash.update(class.bias.to_le_bytes());
+                if let Some(wait) = class.ferry_wait_ms {
+                    hash.update(wait.to_le_bytes());
+                }
             }
             for facts in self.data.barriers.iter() {
                 let access = Tags(&access::pairs(facts)).resolve(mode, &snapshot, true);
@@ -910,6 +919,31 @@ impl Policy<'_> {
         turn + control
     }
 
+    /// How long one waits for the ferry this arc is part of. `None` for a road.
+    fn ferry_wait_ms(&self, arc: ArcId) -> Option<u32> {
+        let group = self.graph.segment(arc).group as usize;
+        self.classes[group.checked_sub(1)?].ferry_wait_ms
+    }
+
+    pub(super) fn ferry(&self, arc: ArcId) -> bool {
+        self.ferry_wait_ms(arc).is_some()
+    }
+
+    /// The wait before this arc, if it is a ferry that leaves a port with it. Charged by where
+    /// the arc starts and not by how one gets there, so that a search need not remember it.
+    /// Staying on board while the ship calls at a port costs a wait too.
+    fn boarding(&self, arc: ArcId) -> u64 {
+        let Some(wait) = self.ferry_wait_ms(arc) else {
+            return 0;
+        };
+        let tail = self.graph.segment(arc).ends(arc.reverse()).0;
+        let leaving = self.graph.outgoing(tail);
+        // Where lines only meet or part at sea there are several ways on and no road. With a
+        // single way on, a one-way lane leads onto the ship.
+        let port = leaving.len() == 1 || leaving.iter().any(|&other| !self.ferry(other));
+        if port { u64::from(wait) } else { 0 }
+    }
+
     /// With no active restriction prefix, two arrivals at a vertex have the same legal
     /// continuations at the same cost. Not for a car, whose turns take time.
     pub(super) fn merge_arrivals(&self) -> bool {
@@ -1079,6 +1113,7 @@ impl Policy<'_> {
         if let Some(prev) = approach.junction() {
             metric.delay += self.junction_delay(prev, arc);
         }
+        metric.delay += self.boarding(arc);
         if pushing {
             if !incoming.is_some_and(|p| self.pushes(p)) {
                 metric.penalty += self.push.map_or(0, |p| u64::from(p.dismount_ms));

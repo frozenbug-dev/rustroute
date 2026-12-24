@@ -287,3 +287,52 @@ fn the_route_is_drawn_in_the_lane_its_movement_needs() {
     assert_eq!(first["kind"]["kind"], "cycle_lane");
     assert_eq!(first["offset_m"], 2.25);
 }
+
+#[test]
+fn ferries_reach_islands_and_are_announced() {
+    let f = Fixture::new();
+    let r = f.route("0.25,0", "0.272,0");
+    covers(&r);
+    let texts: Vec<&str> = steps(&r)
+        .iter()
+        .map(|s| s["instruction"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "Head east on Quay",
+            "Take the ferry Blue Star",
+            "Leave the ferry and continue on Island Road",
+            "You have arrived",
+        ]
+    );
+    assert_eq!(kinds(&r)[1].0, "ferry");
+    assert_eq!(kinds(&r)[2].0, "disembark");
+    // Two ways of 1.1 km at 11 km/h, and one wait of six minutes, not one for each way.
+    let minutes = steps(&r)[1]["duration_ms"].as_u64().unwrap() as f64 / 60_000.;
+    assert!((17.9..18.4).contains(&minutes), "{minutes}");
+    let aboard = |r: &Value| {
+        let trace = r["trace"].as_array().unwrap();
+        trace.iter().filter(|t| t["ferry"] == true).count()
+    };
+    assert_eq!(aboard(&r), 2);
+
+    // The passenger line parts from the car ferry at sea, where nobody changes ships.
+    let walk = f.route_by("0.25,0", "0.261,0.011", "walk");
+    assert_eq!(aboard(&walk), 2);
+    assert_eq!(kinds(&walk).iter().filter(|k| k.0 == "ferry").count(), 1);
+
+    let refused = |from: &str, to: &str, mode: &str, code: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_rustroute"))
+            .current_dir(f.0.path())
+            .args(["route", "graph.rr", "--radius-m", "50", "--mode", mode])
+            .args(["--from", from, "--to", to])
+            .output()
+            .unwrap();
+        let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(body["error"]["code"], code);
+    };
+    refused("0.25,0", "0.261,0.011", "car", "no_path");
+    // Nobody starts a trip at sea.
+    refused("0.256,0", "0.272,0", "walk", "no_origin_snap");
+}

@@ -72,7 +72,7 @@ impl Coord {
     fn valid(self) -> bool {
         self.lat_e7.unsigned_abs() <= 900_000_000 && self.lon_e7.unsigned_abs() <= 1_800_000_000
     }
-    pub(crate) fn distance_mm(self, other: Self) -> u64 {
+    pub fn distance_mm(self, other: Self) -> u64 {
         let a = self.lat().to_radians();
         let b = other.lat().to_radians();
         let h = ((b - a) * 0.5).sin().powi(2)

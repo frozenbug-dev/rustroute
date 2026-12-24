@@ -94,6 +94,8 @@ enum Value {
 #[cfg_attr(feature = "openapi", schema(as = PredicateField))]
 enum Field {
     Highway,
+    /// `ferry` on a ferry line, missing on a road.
+    Route,
     Surface,
     Smoothness,
     Tracktype,
@@ -130,6 +132,7 @@ impl Field {
     fn value(self, facts: FactsRef<'_>) -> Option<&str> {
         let key = match self {
             Self::Highway => "highway",
+            Self::Route => "route",
             Self::Surface => "surface",
             Self::Smoothness => "smoothness",
             Self::Tracktype => "tracktype",

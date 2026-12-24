@@ -38,6 +38,24 @@ A standalone `bike.json` can include named polygons. The example coordinates use
 }
 ```
 
+## Ferries
+
+Ways tagged `route=ferry` are part of the network for every mode, so routes reach islands and cross straits.
+
+- **Who may board** follows the usual access tags. Without any, a ferry takes everyone. One that only lists `foot` or `bicycle` takes no cars, because most of those are passenger lines, and bikes need `bicycle=yes` or `dismount`, a car ferry, or a line that does not mention `foot`.
+- **Speed** comes from `duration` and the length of the way, worked out when the graph is built. Without a `duration`, or with one that makes no sense, it is 10 km/h up to 4 km, 15 up to 15 km, 20 up to 30 km and 30 beyond.
+- **Waiting** is added each time a ferry leaves a port: as long as the crossing takes, but at least 5 and at most 30 minutes. Timetables, `interval`, `opening_hours` and seasons are not used, so check that a ferry runs.
+- **Weight.** A car takes a ferry when that saves time. On foot or by bike, a metre on a ferry weighs at least as much as a metre on the best path, so a walk uses a ferry to cross water and not to save its legs along a coast. With a departure time only time counts, for every mode.
+- Trips never start or end at sea: points snap to roads only.
+
+To avoid ferries, forbid them, or give them a `penalty_ms` or a `weight_factor`:
+
+```json
+{"schema": 1, "base": "car", "rules": [{"id": "no-ferries", "when": {"field": "route", "eq": "ferry"}, "forbid": true}]}
+```
+
+Ferry routes mapped only as a relation, with no `route=ferry` on their ways, are not found, and neither are car trains.
+
 ## Matching rules
 
 A profile has up to 64 ordered rules. IDs are unique, nonblank and at most 64 UTF-8 bytes. Omitted IDs become `rule-1`, `rule-2` and so on. Each `when` uses exactly one of `eq`, `in` (1–64 values) or `missing: true`. Matching is exact and case sensitive. Text values are limited to 128 UTF-8 bytes.
@@ -45,6 +63,7 @@ A profile has up to 64 ordered rules. IDs are unique, nonblank and at most 64 UT
 | Field | Values |
 |---|---|
 | `highway`, `surface`, `smoothness`, `tracktype`, `toll`, `lit`, `junction` | OSM tag strings. Only these fields support `missing`. |
+| `route` | `ferry` on a ferry line. Missing on every road, so `missing: true` matches those. |
 | `way` | Integer OSM way ID, covering all its segments and directions |
 | `facility` | `cycleway` for a dedicated way, then `track` or `lane` for recognized cycleway tags on either side. The fallback is `mixed_traffic`. This is a coarse way classification without lane or side selection. |
 | `turn` | `straight`, `left`, `right` or `uturn` at entry to the outgoing arc. The angle comes from adjacent shape pieces. Under 30° counts as straight and 150° or more counts as a U-turn. The first traversal has no turn. |

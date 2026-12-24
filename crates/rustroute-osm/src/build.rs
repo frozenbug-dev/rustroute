@@ -5,9 +5,12 @@ use super::{
 };
 use anyhow::{Context, Result, ensure};
 use osmpbf::{BlobDecode, BlobReader, Element, Way};
-use rustroute_core::{ALL, Coord, Graph, GraphBuilder, Span, VertexId, access::Tags};
+use rustroute_core::{
+    ALL, Coord, Graph, GraphBuilder, Span, VertexId,
+    access::{Facts, Tags},
+};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
@@ -26,6 +29,9 @@ pub struct BuildOptions<'a> {
 const NODE: i64 = i64::MIN;
 const SPLIT: i64 = 1 << 48;
 const SHAPE: i64 = -1;
+/// Stands for the class of a ferry, which depends on the length of the way and so is only known
+/// once its nodes are. Real classes start at one.
+const FERRY: u32 = 0;
 
 fn pack(lat: i32, lon: i32) -> i64 {
     (i64::from(lat) << 32) | i64::from(lon as u32)
@@ -37,7 +43,40 @@ fn unpack(value: i64) -> Coord {
     }
 }
 
+/// A ferry way, until its length is known.
+struct Ferry {
+    facts: Facts,
+    duration: Option<String>,
+}
+
+impl Ferry {
+    /// Its class at this length. `None` for a line too long for one segment, which no road
+    /// needs either.
+    fn class(&self, way: i64, points: &[Point], builder: &mut GraphBuilder) -> Result<Option<u32>> {
+        let lengths = points
+            .windows(2)
+            .map(|p| p[0].coord.distance_mm(p[1].coord));
+        let length_mm = lengths.sum();
+        if length_mm >= u64::from(u32::MAX) {
+            tracing::warn!(way, "left out a ferry of over 4,000 km");
+            return Ok(None);
+        }
+        let duration = self.duration.as_deref().map(|d| ("duration", d));
+        let tags: Vec<_> = duration.into_iter().collect();
+        let known = self.facts.view().iter();
+        let facts: Facts = known
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .chain(Tags(&tags).crossing(length_mm))
+            .collect();
+        Ok(Some(match builder.find_class(&facts) {
+            Some(class) => class,
+            None => builder.add_class(&facts)?,
+        }))
+    }
+}
+
 struct Import<'a> {
+    ferries: HashMap<i64, Ferry>,
     nodes: Sort<'a, 4>,
     builder: GraphBuilder,
     restrictions: Vec<Raw>,
@@ -63,7 +102,7 @@ impl Import<'_> {
     }
 
     fn way(&mut self, w: &Way<'_>, tags: Tags<'_>) -> Result<()> {
-        if tags.get("highway").is_none() {
+        if tags.get("highway").is_none() && !tags.ferry() {
             return Ok(());
         }
         if tags.conditional() {
@@ -71,6 +110,14 @@ impl Import<'_> {
         }
         let facts = tags.facts();
         let class = match self.builder.find_class(&facts) {
+            _ if tags.ferry() => {
+                if tags.potential().is_none() {
+                    return Ok(());
+                }
+                let duration = tags.get("duration").map(str::to_owned);
+                self.ferries.insert(w.id(), Ferry { facts, duration });
+                FERRY
+            }
             Some(class) => class,
             None if tags.potential().is_some() => self.builder.add_class(&facts)?,
             None => return Ok(()),
@@ -246,18 +293,33 @@ fn fragment(
     Ok(())
 }
 
-fn segments(ways: Sort<'_, 6>, builder: &mut GraphBuilder, stats: &mut SpillStats) -> Result<()> {
+fn segments(
+    ways: Sort<'_, 6>,
+    ferries: &HashMap<i64, Ferry>,
+    builder: &mut GraphBuilder,
+    stats: &mut SpillStats,
+) -> Result<()> {
     let mut points = Vec::<Point>::new();
     let mut shape = Vec::new();
     let mut way = NODE;
     let mut class = 0;
+    let mut cut = |builder: &mut GraphBuilder, way, points: &[Point], class| -> Result<()> {
+        let class = match ferries.get(&way) {
+            Some(_) if points.len() < 2 => None,
+            Some(ferry) if class == FERRY => ferry.class(way, points, builder)?,
+            _ => Some(class),
+        };
+        class.map_or(Ok(()), |class| {
+            fragment(builder, way, points, class, &mut shape)
+        })
+    };
     for row in ways.finish(stats)? {
         let [id, idx, node, coord, vertex, attrs] = row?;
         let index = u32::try_from(idx)?;
         if let Some(last) = points.last() {
             ensure!(id != way || last.index < index, "duplicate way {way}");
             if way != id || index - last.index != 1 {
-                fragment(builder, way, &points, class, &mut shape)?;
+                cut(builder, way, &points, class)?;
                 points.clear();
             }
         }
@@ -270,7 +332,7 @@ fn segments(ways: Sort<'_, 6>, builder: &mut GraphBuilder, stats: &mut SpillStat
             vertex: (vertex != SHAPE).then_some(VertexId(vertex as u32)),
         });
     }
-    fragment(builder, way, &points, class, &mut shape)
+    cut(builder, way, &points, class)
 }
 
 pub fn build(path: &Path, options: &BuildOptions<'_>) -> Result<Graph> {
@@ -284,6 +346,7 @@ pub fn build(path: &Path, options: &BuildOptions<'_>) -> Result<Graph> {
         .tempdir_in(options.temp_dir)?;
     let sort = options.sort_bytes / 2;
     let mut import = Import {
+        ferries: HashMap::new(),
         nodes: Sort::new(dir.path(), sort),
         builder: GraphBuilder::new_in(dir.path())?,
         restrictions: vec![],
@@ -291,6 +354,7 @@ pub fn build(path: &Path, options: &BuildOptions<'_>) -> Result<Graph> {
     };
     import.read(path)?;
     let Import {
+        ferries,
         nodes,
         mut builder,
         restrictions,
@@ -301,7 +365,7 @@ pub fn build(path: &Path, options: &BuildOptions<'_>) -> Result<Graph> {
     let mut ways = Sort::new(dir.path(), sort);
     join(nodes, &mut ways, &mut builder, &anchors, &mut stats)?;
     tracing::info!(elapsed = ?start.elapsed(), runs = stats.runs, "resolved nodes");
-    segments(ways, &mut builder, &mut stats)?;
+    segments(ways, &ferries, &mut builder, &mut stats)?;
     tracing::info!(elapsed = ?start.elapsed(), "cut ways into segments");
     let mut graph = builder.build()?;
     ensure!(

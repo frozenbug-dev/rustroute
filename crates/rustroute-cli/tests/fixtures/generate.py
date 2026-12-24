@@ -50,6 +50,10 @@ def way(n, refs, **attrs):
     return field(3, field(1, n) + tags(pairs) + field(8, deltas(refs)))
 
 
+def ferry(n, refs, **attrs):
+    return field(3, field(1, n) + tags({"route": "ferry", **attrs}) + field(8, deltas(refs)))
+
+
 def restriction(n, chain, kind, via_node=False, **attrs):
     # Deliberately put the to member first.
     roles = sid("to") + sid("via") * (len(chain) - 2) + sid("from")
@@ -147,6 +151,17 @@ ways += way(240, [240, 241], name="Push Street", oneway="no")
 ways += way(241, [241, 242], highway="footway", oneway="no")
 ways += way(242, [242, 243], name="Ride Street", oneway="no")
 ways += way(243, [241, 244, 245, 242], name="Long Way", oneway="no")
+
+# Two islands off a port. The car ferry to the first and the passenger line to the second part
+# at sea, in node 252.
+nodes += (node(250, 250, 0) + node(251, 251, 0) + node(252, 261, 0) + node(253, 271, 0) +
+          node(254, 272, 0) + node(255, 261, 10) + node(256, 261, 11))
+ways += way(250, [250, 251], name="Quay", oneway="no")
+ways += ferry(251, [251, 252], name="Blue Star", motor_vehicle="yes", foot="yes", duration="00:06")
+ways += ferry(252, [252, 253], name="Blue Star", motor_vehicle="yes", foot="yes", duration="PT6M")
+ways += way(253, [253, 254], name="Island Road", oneway="no")
+ways += ferry(254, [252, 255], name="Seagull", foot="yes")
+ways += way(255, [255, 256], name="Beach Road", oneway="no")
 
 header = blob(b"OSMHeader", field(4, b"OsmSchema-V0.6"))
 table = field(1, b"".join(field(1, s.encode()) for s in strings))

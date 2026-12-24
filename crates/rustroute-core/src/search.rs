@@ -53,6 +53,9 @@ pub struct Traversal {
     /// The rider dismounted and pushed the bike along this traversal.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub push: bool,
+    /// On board a ferry. Its first traversal after a port includes the wait for it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ferry: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub explanation: Option<Box<Explanation>>,
 }
@@ -324,6 +327,7 @@ impl Policy<'_> {
             duration_ms: step.ms,
             weight: step.weight,
             push: self.pushes(step.arc),
+            ferry: self.ferry(step.arc),
             explanation: explain.then(|| {
                 let (incoming, history, phase) = before.approach();
                 Box::new(self.explain(incoming, history, phase, step.arc, step.start))

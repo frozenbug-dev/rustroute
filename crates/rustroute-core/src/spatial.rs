@@ -178,7 +178,8 @@ impl Policy<'_> {
                         .map(|p| [near(p[0]), near(p[1])]),
                 );
             }
-            if !self.eligible(id) {
+            // A trip starts and ends on land, even if a ferry passes closer than any road.
+            if !self.eligible(id) || self.ferry(id.arc(false)) {
                 return;
             }
             let mut station = 0;

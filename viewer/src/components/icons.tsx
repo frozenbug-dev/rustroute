@@ -29,6 +29,7 @@ export const PATHS = {
   arrive: 'M6 21V4M6 4h11l-2 4 2 4H6',
   via: 'M12 3l7 9-7 9-7-9z',
   roundabout: 'M12 21v-7M8 10a4 4 0 1 1 8 0a4 4 0 1 1-8 0M14.8 7.2L19 3M15 3h4v4',
+  ferry: 'M3 14h18l-2.5 5h-13zM6 14V9h12v5M10 9V5h4v4M3 21.5c1.5 0 1.5-1 3-1s1.5 1 3 1 1.5-1 3-1 1.5 1 3 1 1.5-1 3-1 1.5 1 3 1',
   swap: 'M7 4v16M3 8l4-4 4 4M17 20V4M13 16l4 4 4-4',
   chevron: 'M6 9l6 6 6-6',
   plus: 'M12 5v14M5 12h14',
@@ -51,6 +52,7 @@ export const laneArrows = (indications: string[]) => indications.map((a) => LANE
 export function maneuverPath(m: Step['maneuver']): string {
   if (m.type === 'depart') return PATHS.depart
   if (m.type === 'arrive') return PATHS.arrive
+  if (m.type === 'ferry') return PATHS.ferry
   if (m.type === 'roundabout' || m.type === 'rotary') return PATHS.roundabout
   return LANE[TURN[m.modifier ?? ''] ?? 'through']
 }
