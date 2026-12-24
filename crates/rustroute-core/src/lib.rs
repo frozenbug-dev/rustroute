@@ -1,5 +1,6 @@
 //! A directed routing graph with shared shapes and turn-aware snapshot search.
 pub mod access;
+mod arrange;
 mod condition;
 pub mod export;
 pub mod guidance;
@@ -16,13 +17,16 @@ mod spatial;
 mod spatial_index;
 mod speed_limits;
 mod storage;
+mod table;
+mod tags;
 #[cfg(test)]
 mod tests;
 pub mod trip;
 mod turns;
 
-use access::Facts;
+use access::{Facts, FactsRef};
 use anyhow::{Context, Result, ensure};
+use bytemuck::{Pod, Zeroable};
 pub use condition::{Purpose, TripContext};
 pub use matrix::{Cell, CellStatus, Matrix, State, Transition};
 pub use policy::{Cancel, Coverage, Explanation, Phase, Policy, Rejection, RouteError};
@@ -32,10 +36,14 @@ pub use search::{Cost, Route, Traversal};
 use serde::{Deserialize, Serialize};
 pub use spatial::Snap;
 pub use speed_limits::SpeedLimit;
+use std::path::{Path, PathBuf};
+use table::Table;
+use tags::TagStore;
 pub use turns::{Restriction, TurnCondition};
 
 /// Fixed-point WGS84 degrees at OSM resolution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Pod, Zeroable)]
+#[repr(C)]
 pub struct Coord {
     pub lat_e7: i32,
     pub lon_e7: i32,
@@ -94,14 +102,17 @@ impl Mode {
 /// potential speeds used to build adjacency. Always route through a policy.
 pub type Speeds = [[u8; 3]; 2];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Pod, Zeroable)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[repr(transparent)]
 pub struct VertexId(pub u32);
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Pod, Zeroable)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[repr(transparent)]
 pub struct SegmentId(pub u32);
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Pod, Zeroable)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[repr(transparent)]
 pub struct ArcId(pub u32);
 
 impl SegmentId {
@@ -119,39 +130,53 @@ impl ArcId {
 }
 
 /// Inclusive indices in the original way's node list, before splitting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Pod, Zeroable)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[repr(C)]
 pub struct Span {
     pub way: i64,
     pub first: u32,
     pub last: u32,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
 pub struct Vertex {
     pub node: i64,
     pub coord: Coord,
+    // The cell of the finest level in `cells.rs`, for searches that skip whole cells.
+    cell: u32,
     /// Modes that may pass, in the low three bits, then the traffic lights and stop signs of
     /// `access::LIGHT` and `access::STOP`.
     pub pass: u8,
+    // Number of the tags deciding who may pass a barrier, in `GraphBuilder::barriers`. Zero for
+    // the vast majority, which have none.
+    barrier: [u8; 3],
 }
 
-#[derive(Debug)]
+impl Vertex {
+    fn barrier(&self) -> u32 {
+        let [a, b, c] = self.barrier;
+        u32::from_le_bytes([a, b, c, 0])
+    }
+}
+
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
 pub struct Segment {
     pub span: Span,
     pub from: VertexId,
     pub to: VertexId,
     pub length_mm: u32,
-    pub speeds: Speeds,
     class: u32,
-    // Derived on open, in the padding of the 48-byte segment. Zero for
-    // unclassified speed rows. The original class still drives guidance.
+    // Zero for unclassified speed rows. The original class still drives guidance.
     group: u32,
-    // Two bits for whether each arc can start a restriction, then the 7-bit headings on
-    // leaving `from` along the segment and `to` against it. Derived on open and packed, so
-    // that turns cost no memory and the segment stays at 48 bytes.
-    turning: u16,
     offset: u32,
+    // Two bits for whether each arc can start a restriction, then the 7-bit headings on
+    // leaving `from` along the segment and `to` against it, packed so that turns cost no
+    // memory and the segment stays at 48 bytes.
+    turning: u16,
+    pub speeds: Speeds,
 }
 
 impl Segment {
@@ -204,7 +229,7 @@ fn turn_angle(prev: &Segment, arrived: bool, next: &Segment, leaves: bool) -> i3
     (next.heading(leaves) - arriving + 64).rem_euclid(128) - 64
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Diagnostics {
     pub missing_refs: u64,
@@ -254,21 +279,40 @@ fn capacity(table: &'static str, used: usize, limit: u64) -> Result<()> {
 
 #[derive(Debug, Default)]
 pub struct GraphBuilder {
-    legacy: bool,
-    // Read from RR v2, whose vertices carry no traffic lights or stop signs.
-    uncontrolled: bool,
+    // The RR version it was read from, for the formats before the current one: v1 keeps no tags,
+    // and v2 neither traffic lights nor stop signs.
+    old: Option<u32>,
     limits: Limits,
-    tags: access::TagPool,
-    classes: Vec<(Facts, Speeds)>,
-    nodes: std::collections::BTreeMap<i64, Facts>,
-    vertices: Vec<Vertex>,
-    segments: Vec<Segment>,
-    points: Vec<Coord>,
+    // Where the tables grow. On the heap without one.
+    dir: Option<PathBuf>,
+    classes: TagStore,
+    // Speeds by class, needed only while segments are added.
+    potentials: Vec<Speeds>,
+    // Tags of nodes whose access depends on the trip, by node ID.
+    nodes: std::collections::BTreeMap<i64, u32>,
+    barriers: TagStore,
+    vertices: Table<Vertex>,
+    segments: Table<Segment>,
+    points: Table<Coord>,
     pub source_sha256: [u8; 32],
     pub diagnostics: Diagnostics,
 }
 
 impl GraphBuilder {
+    /// Keep the growing tables in files in `dir`, so that a graph can be built that is larger
+    /// than the memory of the machine.
+    pub fn new_in(dir: &Path) -> Result<Self> {
+        let at = Some(dir);
+        Ok(Self {
+            dir: Some(dir.to_owned()),
+            classes: TagStore::new_in(at)?,
+            vertices: Table::new_in(at)?,
+            segments: Table::new_in(at)?,
+            points: Table::new_in(at)?,
+            ..Self::default()
+        })
+    }
+
     /// Lower the table capacities, to test overflow handling on small inputs.
     #[must_use]
     pub fn with_limits(mut self, limits: Limits) -> Self {
@@ -283,25 +327,33 @@ impl GraphBuilder {
         self
     }
 
-    pub fn contextual_node(&mut self, node: i64, facts: Facts) {
-        self.nodes.insert(node, facts);
+    /// Remember the tags of a node whose access can depend on the trip.
+    pub fn contextual_node(&mut self, node: i64, facts: &Facts) -> Result<()> {
+        let set = match self.barriers.find(facts) {
+            Some(set) => set,
+            None => self.barriers.add(facts)?,
+        };
+        ensure!(
+            set < 1 << 24,
+            "capacity exceeded: the barrier table holds at most 16777215 entries"
+        );
+        self.nodes.insert(node, set);
+        Ok(())
     }
 
     /// Class zero is reserved for unclassified, manually constructed segments.
-    pub fn add_class(&mut self, mut facts: Facts) -> Result<u32> {
-        let speeds = access::Tags(&access::pairs(&facts))
+    pub fn add_class(&mut self, facts: &Facts) -> Result<u32> {
+        let speeds = access::Tags(&access::pairs(facts.view()))
             .potential()
             .context("unroutable road class")?;
         capacity("road class", self.classes.len(), self.limits.classes)?;
-        let id = u32::try_from(self.classes.len() + 1)?;
-        self.tags.share(&mut facts);
-        self.classes.push((facts, speeds));
-        Ok(id)
+        self.potentials.push(speeds);
+        self.classes.add(facts)
     }
 
-    /// The importer can reuse the graph's shared tags in its class lookup table.
-    pub fn class_facts(&self, class: u32) -> Option<&Facts> {
-        Some(&self.classes.get(class.checked_sub(1)? as usize)?.0)
+    /// The class added earlier for exactly these tags.
+    pub fn find_class(&self, facts: &Facts) -> Option<u32> {
+        self.classes.find(facts)
     }
 
     pub fn classified_segment(
@@ -312,21 +364,24 @@ impl GraphBuilder {
         interior: &[Coord],
         class: u32,
     ) -> Result<SegmentId> {
-        let speeds = self
-            .classes
+        let speeds = *self
+            .potentials
             .get(class.checked_sub(1).context("missing road class")? as usize)
-            .context("invalid road class")?
-            .1;
-        let id = self.segment(from, to, span, interior, speeds)?;
-        self.segments[id.0 as usize].class = class;
-        Ok(id)
+            .context("invalid road class")?;
+        self.add_segment(from, to, span, interior, speeds, class)
     }
 
     pub fn vertex(&mut self, node: i64, coord: Coord, pass: u8) -> Result<VertexId> {
         ensure!(coord.valid() && pass < 1 << 7, "invalid node {node}");
         capacity("vertex", self.vertices.len(), self.limits.vertices)?;
         let id = VertexId(self.vertices.len() as u32);
-        self.vertices.push(Vertex { node, coord, pass });
+        self.vertices.push(Vertex {
+            node,
+            coord,
+            cell: 0,
+            pass,
+            barrier: [0; 3],
+        })?;
         Ok(id)
     }
 
@@ -338,6 +393,18 @@ impl GraphBuilder {
         span: Span,
         interior: &[Coord],
         speeds: Speeds,
+    ) -> Result<SegmentId> {
+        self.add_segment(from, to, span, interior, speeds, 0)
+    }
+
+    fn add_segment(
+        &mut self,
+        from: VertexId,
+        to: VertexId,
+        span: Span,
+        interior: &[Coord],
+        speeds: Speeds,
+        class: u32,
     ) -> Result<SegmentId> {
         capacity("segment", self.segments.len(), self.limits.segments)?;
         let id = SegmentId(self.segments.len() as u32);
@@ -366,9 +433,9 @@ impl GraphBuilder {
             self.points.len() + interior.len() + 1,
             self.limits.shape_points,
         )?;
-        self.points.push(a);
-        self.points.extend_from_slice(interior);
-        self.points.push(b);
+        self.points.push(a)?;
+        self.points.extend(interior)?;
+        self.points.push(b)?;
         let length = self.points[offset as usize..]
             .windows(2)
             .map(|p| p[0].distance_mm(p[1]))
@@ -379,32 +446,69 @@ impl GraphBuilder {
             from,
             to,
             length_mm,
-            speeds,
-            class: 0,
+            class,
             group: 0,
-            turning: 0,
             offset,
-        });
+            turning: 0,
+            speeds,
+        })?;
         Ok(id)
     }
 
     pub fn build(mut self) -> Result<Graph> {
-        self.tags = access::TagPool::default();
+        self.classes.finish();
+        self.barriers.finish();
+        self.potentials = Vec::new();
+        for v in self.vertices.make_mut() {
+            let set = self.nodes.get(&v.node).copied().unwrap_or_default();
+            v.barrier.copy_from_slice(&set.to_le_bytes()[..3]);
+        }
         let points = &self.points;
-        self.segments.par_iter_mut().for_each(|s| {
+        self.segments.make_mut().par_iter_mut().for_each(|s| {
             let start = s.offset as usize;
             s.set_headings(&points[start..=start + (s.span.last - s.span.first) as usize]);
         });
-        let mut offsets = vec![0u32; self.vertices.len() + 1];
-        let mut last_way = i64::MIN;
-        let mut sorted_ways = true;
-        for s in &self.segments {
-            sorted_ways &= s.span.way >= last_way;
-            last_way = s.span.way;
+        let groups = policy_groups::group(&self.classes, self.segments.make_mut());
+        let (offsets, arcs) = self.adjacency()?;
+        let bounds = search::Bounds::build(&self.segments, &self.classes);
+        let mut barrier_use = vec![BarrierUse::default(); self.barriers.len()];
+        for (&node, &set) in &self.nodes {
+            let used = &mut barrier_use[set as usize - 1];
+            // Nodes come in ascending order.
+            if used.nodes == 0 {
+                used.first_node = node;
+            }
+            used.nodes += 1;
+        }
+        let mut graph = Graph {
+            barrier_use: barrier_use.into(),
+            node_order: order_unless_sorted(&self.vertices, |v| v.node),
+            way_order: order_unless_sorted(&self.segments, |s| s.span.way),
+            defaults: Default::default(),
+            groups,
+            bounds,
+            data: self,
+            offsets,
+            arcs,
+            turns: turns::Turns::default(),
+            rules: vec![],
+            spatial: std::sync::OnceLock::new(),
+            by_place: false,
+            components: Default::default(),
+            repeated_lights: Table::default(),
+        };
+        graph.repeated_lights = graph.find_repeated_lights().into();
+        Ok(graph)
+    }
+
+    /// The arcs leaving each vertex: where its row starts, and all rows after each other.
+    fn adjacency(&self) -> Result<(Table<u32>, Table<ArcId>)> {
+        let mut starts = Table::zeroed_in(self.dir.as_deref(), self.vertices.len() + 1)?;
+        let offsets = starts.make_mut();
+        for s in self.segments.iter() {
             for rev in [false, true] {
                 if s.enabled(rev) {
-                    let tail = s.ends(rev).0;
-                    offsets[tail.0 as usize + 1] += 1;
+                    offsets[s.ends(rev).0.0 as usize] += 1;
                 }
             }
         }
@@ -414,82 +518,116 @@ impl GraphBuilder {
             "capacity exceeded: the arc table holds at most {} entries",
             self.limits.arcs
         );
-        for i in 1..offsets.len() {
-            offsets[i] += offsets[i - 1];
+        let mut end = 0;
+        for offset in offsets.iter_mut() {
+            end += *offset;
+            *offset = end;
         }
-        let mut arcs = vec![ArcId(0); offsets[self.vertices.len()] as usize];
-        // Backfill each row, converting the exclusive ends into start offsets.
+        let mut rows = Table::zeroed_in(self.dir.as_deref(), end as usize)?;
+        let arcs = rows.make_mut();
+        // Fill each row from its end, which leaves its start behind.
         for (i, s) in self.segments.iter().enumerate().rev() {
             for rev in [true, false] {
                 if s.enabled(rev) {
-                    let pos = &mut offsets[s.ends(rev).0.0 as usize + 1];
+                    let pos = &mut offsets[s.ends(rev).0.0 as usize];
                     *pos -= 1;
                     arcs[*pos as usize] = SegmentId(i as u32).arc(rev);
                 }
             }
         }
-        offsets.remove(0);
-        offsets.push(arcs.len() as u32);
-        // OSM joins emit junctions by node ID before appending any extra
-        // endpoints. Manually built graphs may use any order.
-        let sorted_nodes = self
-            .vertices
-            .windows(2)
-            .position(|p| p[0].node > p[1].node)
-            .map_or(self.vertices.len(), |i| i + 1);
-        let mut graph = Graph {
-            sorted_nodes,
-            sorted_ways,
-            defaults: Default::default(),
-            groups: policy_groups::group(&self.classes, &mut self.segments),
-            bounds: search::Bounds::build(&self.segments, &self.classes),
-            data: self,
-            offsets,
-            arcs,
-            turns: turns::Turns::default(),
-            rules: vec![],
-            spatial: std::sync::OnceLock::new(),
-            components: Default::default(),
-            repeated_lights: vec![],
-        };
-        graph.repeated_lights = graph.find_repeated_lights();
-        Ok(graph)
+        Ok((starts, rows))
     }
+}
+
+/// Positions of `rows` in the order of their OSM ID, or `None` when they are in it already.
+fn order_unless_sorted<T: Pod + Sync>(
+    rows: &[T],
+    id: impl Fn(&T) -> i64 + Sync,
+) -> Option<Table<u32>> {
+    if rows.is_sorted_by_key(&id) {
+        return None;
+    }
+    let mut order: Vec<u32> = (0..rows.len() as u32).collect();
+    order.par_sort_unstable_by_key(|&i| (id(&rows[i as usize]), i));
+    Some(order.into())
+}
+
+/// Positions of the rows with this OSM ID, by binary search.
+fn rows_with<'a, T: Pod>(
+    rows: &'a [T],
+    order: Option<&'a Table<u32>>,
+    wanted: i64,
+    id: impl Fn(&T) -> i64 + 'a,
+) -> impl Iterator<Item = usize> + 'a {
+    let row = move |k: usize| order.map_or(k, |o| o[k] as usize);
+    let (mut low, mut high) = (0, rows.len());
+    while low < high {
+        let middle = low.midpoint(high);
+        if id(&rows[row(middle)]) < wanted {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    (low..rows.len())
+        .map(row)
+        .take_while(move |&i| id(&rows[i]) == wanted)
+}
+
+/// The nodes sharing one set of barrier tags, for coverage reports.
+#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
+#[repr(C)]
+struct BarrierUse {
+    nodes: u64,
+    first_node: i64,
 }
 
 #[derive(Debug)]
 pub struct Graph {
-    sorted_nodes: usize,
-    sorted_ways: bool,
+    // Vertices by node ID and segments by way ID, to find what live data names. `None` when
+    // the tables are in that order themselves.
+    node_order: Option<Table<u32>>,
+    way_order: Option<Table<u32>>,
     groups: Vec<policy_groups::Group>,
     defaults: [std::sync::OnceLock<Vec<policy::Class>>; 3],
     bounds: [search::Bounds; 3],
     data: GraphBuilder,
-    offsets: Vec<u32>,
-    arcs: Vec<ArcId>,
+    offsets: Table<u32>,
+    arcs: Table<ArcId>,
     turns: turns::Turns,
     rules: Vec<Restriction>,
     spatial: std::sync::OnceLock<spatial_index::Index>,
-    components: [std::sync::OnceLock<Vec<u32>>; 3],
+    // Whether segments are numbered by place, so that the spatial index needs no list of them.
+    by_place: bool,
+    components: [std::sync::OnceLock<Table<u32>>; 3],
+    // How often each set of barrier tags is used.
+    barrier_use: Table<BarrierUse>,
     // Sorted arcs ending at a light of the same junction as the light before it, which costs
-    // a car no second wait. Derived on open.
-    repeated_lights: Vec<ArcId>,
+    // a car no second wait.
+    repeated_lights: Table<ArcId>,
 }
 
 impl Graph {
     pub fn format_version(&self) -> u32 {
-        if self.data.legacy {
-            1
-        } else if self.data.uncontrolled {
-            2
-        } else {
-            storage::VERSION
-        }
+        self.data.old.unwrap_or(storage::VERSION)
     }
 
-    pub fn facts(&self, id: SegmentId) -> Option<&Facts> {
-        let class = self.segments().get(id.0 as usize)?.class;
-        self.data.class_facts(class)
+    /// Whether it was read from RR v1, which only holds fixed speeds.
+    fn legacy(&self) -> bool {
+        self.data.old == Some(1)
+    }
+
+    pub fn facts(&self, id: SegmentId) -> Option<FactsRef<'_>> {
+        self.data
+            .classes
+            .get(self.segments().get(id.0 as usize)?.class)
+    }
+
+    /// Positions of a way's segments.
+    fn way_rows(&self, way: i64) -> impl Iterator<Item = usize> {
+        rows_with(self.segments(), self.way_order.as_ref(), way, |s| {
+            s.span.way
+        })
     }
 
     /// Use of each fixed-width table, to plan larger builds.
@@ -573,15 +711,15 @@ impl Graph {
     }
     pub fn set_restrictions(&mut self, rules: Vec<Restriction>) -> Result<()> {
         ensure!(
-            !self.data.legacy || rules.iter().all(|r| r.condition.is_none()),
+            !self.legacy() || rules.iter().all(|r| r.condition.is_none()),
             RouteError::RebuildRequired
         );
         self.turns = turns::Turns::compile(self, &rules)?;
+        let segments = self.data.segments.make_mut();
         for (list, active) in [(&self.rules, false), (&rules, true)] {
             for rule in list {
                 let arc = rule.arcs[0];
-                self.data.segments[arc.segment().0 as usize]
-                    .set_restriction_start(arc.reverse(), active);
+                segments[arc.segment().0 as usize].set_restriction_start(arc.reverse(), active);
             }
         }
         self.rules = rules;

@@ -40,6 +40,8 @@ rustroute-core = { path = "crates/rustroute-core" }
 rustroute-osm = { path = "crates/rustroute-osm" }
 
 crc32fast = "1"
+bytemuck = { version = "1", features = ["derive"] }
+memmap2 = "0.9"
 jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
 geo = { version = "0.34", default-features = false }
 serde = { version = "1", features = ["derive"] }

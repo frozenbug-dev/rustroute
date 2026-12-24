@@ -435,17 +435,19 @@ fn layout(
         .groups
         .iter()
         .map(|group| {
-            let facts = &graph.data.classes[group.representative].0;
-            facts
-                .get("highway")
-                .and_then(|h| t.highways.get(h.as_str()))
+            graph
+                .data
+                .classes
+                .get(group.representative)
+                .and_then(|facts| facts.get("highway"))
+                .and_then(|h| t.highways.get(h))
                 .and_then(|p| index(p))
         })
         .collect();
     report.typical_classes = class_profile
         .iter()
         .zip(&graph.groups)
-        .filter_map(|(profile, group)| profile.map(|_| group.count))
+        .filter_map(|(profile, group)| profile.map(|_| group.count as usize))
         .sum();
     let mut arc_profile = HashMap::new();
     for w in &t.ways {

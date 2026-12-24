@@ -162,11 +162,11 @@ impl Graph {
             tables.push(t.finish()?);
 
             let mut t = Table::create(dir, "classes.csv", &["class", "tags_json"])?;
-            for (i, (facts, _)) in self.data.classes.iter().enumerate() {
+            for (i, facts) in self.data.classes.iter().enumerate() {
                 t.line(&format!(
                     "{},{}",
                     i + 1,
-                    text(&serde_json::to_string(facts)?)
+                    text(&serde_json::to_string(&facts)?)
                 ))?;
             }
             tables.push(t.finish()?);

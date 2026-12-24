@@ -11,7 +11,7 @@ mod walk;
 
 use serde::Serialize;
 
-use crate::access::{Facts, hierarchy};
+use crate::access::{FactsRef, hierarchy};
 use crate::guidance::{modifier, signed, tiers};
 use crate::section::{CrossSection, Direction, Strip};
 use crate::{ArcId, Mode, Policy, Route};
@@ -163,16 +163,13 @@ struct Candidate {
 /// mapped without `bus:lanes`) are closed, unless that would close them all. They stay in
 /// the section so the lanes beside them keep their places.
 fn close_lanes(
-    facts: &Facts,
+    facts: FactsRef<'_>,
     mode: Mode,
     dir: Direction,
     travel: &[usize],
     lanes: &mut [Candidate],
 ) {
-    let oneway = matches!(
-        facts.get("oneway").map(String::as_str),
-        Some("yes" | "1" | "-1")
-    );
+    let oneway = matches!(facts.get("oneway"), Some("yes" | "1" | "-1"));
     let key = match (oneway, dir) {
         (true, _) => "",
         (false, Direction::Forward) => ":forward",
@@ -242,7 +239,7 @@ impl Options {
     }
 }
 
-fn tagged(facts: &Facts) -> bool {
+fn tagged(facts: FactsRef<'_>) -> bool {
     facts
         .keys()
         .any(|k| k == "lanes" || k.starts_with("lanes:") || k.starts_with("turn:lanes"))
@@ -372,10 +369,8 @@ impl Policy<'_> {
             .iter()
             .map(|t| {
                 graph.facts(t.arc.segment()).is_some_and(|f| {
-                    matches!(
-                        f.get("highway").map(String::as_str),
-                        Some("motorway" | "trunk")
-                    ) || f.get("motorroad").is_some_and(|v| v == "yes")
+                    matches!(f.get("highway"), Some("motorway" | "trunk"))
+                        || f.get("motorroad").is_some_and(|v| v == "yes")
                 })
             })
             .collect();
@@ -449,7 +444,7 @@ impl Policy<'_> {
             let (Some(a), Some(b)) = (facts(i), facts(i + 1)) else {
                 return false;
             };
-            let tag = |f: &Facts, k: &str| f.get(k).cloned();
+            let tag = |f: FactsRef<'_>, k: &str| f.get(k).map(str::to_owned);
             tag(a, "highway") == tag(b, "highway")
                 && (tag(a, "name") == tag(b, "name")
                     || (tag(a, "ref").is_some() && tag(a, "ref") == tag(b, "ref")))

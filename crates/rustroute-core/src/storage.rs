@@ -1,155 +1,320 @@
-//! RR v3, with readers for v2 (no traffic lights or stop signs) and legacy v1. Little endian, with a CRC of everything before the trailer.
-//! Derived tables (CSR, spatial index, turn automaton) are rebuilt on open.
-use super::{
-    ArcId, Coord, Diagnostics, Graph, GraphBuilder, Restriction, SegmentId, Span, VertexId,
+//! RR v4: the graph's tables as they are in memory, each in its own section of the file, so
+//! that opening a graph maps the file instead of reading it. Little endian.
+//!
+//! The file starts with one page: the magic, the version, the file's length, the list of
+//! sections and a CRC of the page. Every section has a CRC as well. [`Graph::open`] checks the
+//! page and the small sections it decodes; [`Graph::verify`] checks every byte.
+mod old;
+
+use crate::{
+    ArcId, BarrierUse, Coord, Diagnostics, Graph, GraphBuilder, Segment, Vertex,
+    policy_groups::Group,
+    search,
+    spatial_index::Index,
+    table::{Table, map_file},
+    tags::TagStore,
 };
 use anyhow::{Context, Result, ensure};
-use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::path::Path;
+use bytemuck::Pod;
+use memmap2::Mmap;
+use rayon::prelude::*;
+use std::{
+    fs::File,
+    io::{BufWriter, Read, Seek, SeekFrom, Write},
+    path::Path,
+    sync::Arc,
+};
 use tempfile::NamedTempFile;
 
 const MAGIC: &[u8; 8] = b"RUSTROUT";
-pub(super) const VERSION: u32 = 3;
-const MAX_RECORD: u32 = 1 << 20;
+pub(super) const VERSION: u32 = 4;
+/// Sections start on a page, so that reading one table does not touch another.
+const PAGE: usize = 4096;
+const ENTRY: usize = 32;
+/// Magic, version, number of sections and file length come before the list.
+const LIST: usize = 24;
 
-// Only interned tag sets and sparse conditional records use length-prefixed JSON.
-fn write_record(w: &mut impl Write, value: &impl serde::Serialize) -> Result<()> {
-    let buf = serde_json::to_vec(value)?;
-    let len = u32::try_from(buf.len())?;
-    ensure!(len <= MAX_RECORD, "oversized graph record");
-    w.write_all(&len.to_le_bytes())?;
-    w.write_all(&buf)?;
-    Ok(())
+/// What a section holds. Numbers are part of the format: never reuse one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub(crate) enum Section {
+    Meta = 1,
+    Vertices = 2,
+    Segments = 3,
+    Points = 4,
+    Offsets = 5,
+    Arcs = 6,
+    NodeOrder = 7,
+    WayOrder = 8,
+    Groups = 9,
+    ClassEnds = 10,
+    ClassTags = 11,
+    ClassPairEnds = 12,
+    ClassBytes = 13,
+    BarrierEnds = 14,
+    BarrierTags = 15,
+    BarrierPairEnds = 16,
+    BarrierBytes = 17,
+    BarrierUse = 18,
+    Restrictions = 19,
+    RepeatedLights = 20,
+    IndexIds = 21,
+    IndexBoxes = 22,
+    /// One per mode.
+    Components = 23,
 }
 
-fn record<T: serde::de::DeserializeOwned>(r: &mut impl Read) -> Result<T> {
-    let len = number(r)?;
-    ensure!(len <= MAX_RECORD, "oversized graph record");
-    let mut buf = vec![0; len as usize];
-    r.read_exact(&mut buf)?;
-    Ok(serde_json::from_slice(&buf)?)
+/// The small values of a graph.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct Meta {
+    source_sha256: [u8; 32],
+    diagnostics: Diagnostics,
+    restrictions: u32,
+    by_place: bool,
+    /// The rules that `bounds` and the components were worked out with.
+    default_rules: [u8; 32],
+    bounds: [search::Bounds; 3],
 }
 
-struct Checked<T> {
-    stream: T,
-    hash: crc32fast::Hasher,
+#[derive(Clone, Copy, Debug)]
+struct Entry {
+    kind: u32,
+    /// Distinguishes sections of one kind, such as one table per mode.
+    part: u32,
+    start: u64,
+    len: u64,
+    crc: u32,
 }
-impl<T: Read> Read for Checked<T> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.stream.read(buf)?;
-        self.hash.update(&buf[..n]);
-        Ok(n)
+
+/// Writes sections one after the other, then the page that lists them.
+pub(crate) struct Writer<'a> {
+    out: BufWriter<&'a mut File>,
+    at: u64,
+    entries: Vec<Entry>,
+}
+
+impl Writer<'_> {
+    pub(crate) fn section<T: Pod>(&mut self, kind: Section, part: u32, rows: &[T]) -> Result<()> {
+        self.chunks(kind, part, [rows])
+    }
+
+    /// One section from several slices.
+    pub(crate) fn chunks<'r, T: Pod>(
+        &mut self,
+        kind: Section,
+        part: u32,
+        chunks: impl IntoIterator<Item = &'r [T]>,
+    ) -> Result<()> {
+        let start = self.at.next_multiple_of(PAGE as u64);
+        self.out
+            .write_all(&[0; PAGE][..(start - self.at) as usize])?;
+        let mut hash = crc32fast::Hasher::new();
+        let mut len = 0;
+        for rows in chunks {
+            // In pieces, so that a big table's pages can be dropped again behind the writer.
+            for bytes in bytemuck::cast_slice::<T, u8>(rows).chunks(1 << 20) {
+                hash.update(bytes);
+                self.out.write_all(bytes)?;
+                len += bytes.len() as u64;
+            }
+        }
+        self.at = start + len;
+        self.entries.push(Entry {
+            kind: kind as u32,
+            part,
+            start,
+            len,
+            crc: hash.finalize(),
+        });
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<()> {
+        ensure!(
+            LIST + self.entries.len() * ENTRY <= PAGE - 4,
+            "too many graph sections"
+        );
+        let mut page = Vec::with_capacity(PAGE);
+        page.extend(MAGIC);
+        page.extend(VERSION.to_le_bytes());
+        page.extend((self.entries.len() as u32).to_le_bytes());
+        page.extend(self.at.to_le_bytes());
+        for e in &self.entries {
+            page.extend(e.kind.to_le_bytes());
+            page.extend(e.part.to_le_bytes());
+            page.extend(e.start.to_le_bytes());
+            page.extend(e.len.to_le_bytes());
+            page.extend(e.crc.to_le_bytes());
+            page.extend([0; 4]);
+        }
+        page.resize(PAGE - 4, 0);
+        page.extend(crc32fast::hash(&page).to_le_bytes());
+        self.out.seek(SeekFrom::Start(0))?;
+        self.out.write_all(&page)?;
+        self.out.flush()?;
+        Ok(())
     }
 }
-impl<T: Write> Write for Checked<T> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let n = self.stream.write(buf)?;
-        self.hash.update(&buf[..n]);
-        Ok(n)
+
+/// The sections of a mapped file.
+pub(crate) struct Sections {
+    map: Arc<Mmap>,
+    entries: Vec<Entry>,
+}
+
+impl Sections {
+    fn read(file: &File) -> Result<Self> {
+        let map = map_file(file)?;
+        let page = map.get(..PAGE).context("truncated graph")?;
+        let number = |at: usize| u32::from_le_bytes(page[at..at + 4].try_into().expect("4 bytes"));
+        let long = |at: usize| u64::from_le_bytes(page[at..at + 8].try_into().expect("8 bytes"));
+        ensure!(
+            crc32fast::hash(&page[..PAGE - 4]) == number(PAGE - 4),
+            "graph checksum mismatch"
+        );
+        ensure!(long(16) == map.len() as u64, "truncated graph");
+        let count = number(12) as usize;
+        ensure!(LIST + count * ENTRY <= PAGE - 4, "invalid graph sections");
+        let entries: Vec<_> = (0..count)
+            .map(|i| LIST + i * ENTRY)
+            .map(|at| Entry {
+                kind: number(at),
+                part: number(at + 4),
+                start: long(at + 8),
+                len: long(at + 16),
+                crc: number(at + 24),
+            })
+            .collect();
+        for e in &entries {
+            ensure!(
+                e.start
+                    .checked_add(e.len)
+                    .is_some_and(|end| end <= map.len() as u64),
+                "truncated graph section"
+            );
+        }
+        Ok(Self { map, entries })
     }
-    fn flush(&mut self) -> io::Result<()> {
-        self.stream.flush()
+
+    fn entry(&self, kind: Section, part: u32) -> Option<&Entry> {
+        self.entries
+            .iter()
+            .find(|e| e.kind == kind as u32 && e.part == part)
+    }
+
+    pub(crate) fn find<T: Pod>(&self, kind: Section, part: u32) -> Result<Option<Table<T>>> {
+        self.entry(kind, part)
+            .map(|e| Table::mapped(&self.map, e.start as usize, e.len as usize))
+            .transpose()
+    }
+
+    pub(crate) fn table<T: Pod>(&self, kind: Section) -> Result<Table<T>> {
+        self.find(kind, 0)?
+            .with_context(|| format!("graph without {kind:?}"))
+    }
+
+    fn bytes(&self, e: &Entry) -> &[u8] {
+        &self.map[e.start as usize..(e.start + e.len) as usize]
+    }
+
+    /// The bytes of a section that is decoded, not mapped, after checking them.
+    fn checked(&self, kind: Section) -> Result<&[u8]> {
+        let e = self
+            .entry(kind, 0)
+            .with_context(|| format!("graph without {kind:?}"))?;
+        let bytes = self.bytes(e);
+        ensure!(crc32fast::hash(bytes) == e.crc, "graph checksum mismatch");
+        Ok(bytes)
     }
 }
-fn bytes<const N: usize>(r: &mut impl Read) -> io::Result<[u8; N]> {
-    let mut b = [0; N];
-    r.read_exact(&mut b)?;
-    Ok(b)
+
+impl TagStore {
+    fn write(&self, w: &mut Writer<'_>, kinds: [Section; 4]) -> Result<()> {
+        w.section(kinds[0], 0, &self.ends)?;
+        w.section(kinds[1], 0, &self.tags)?;
+        w.section(kinds[2], 0, &self.pair_ends)?;
+        w.section(kinds[3], 0, &self.bytes)
+    }
+
+    fn read(s: &Sections, kinds: [Section; 4]) -> Result<Self> {
+        let mut store = Self::default();
+        store.ends = s.table(kinds[0])?;
+        store.tags = s.table(kinds[1])?;
+        store.pair_ends = s.table(kinds[2])?;
+        store.bytes = s.table(kinds[3])?;
+        Ok(store)
+    }
 }
-fn number(r: &mut impl Read) -> io::Result<u32> {
-    Ok(u32::from_le_bytes(bytes(r)?))
-}
-fn coord(r: &mut impl Read) -> io::Result<Coord> {
-    Ok(Coord {
-        lat_e7: i32::from_le_bytes(bytes(r)?),
-        lon_e7: i32::from_le_bytes(bytes(r)?),
-    })
-}
-fn write_coord(w: &mut impl Write, c: Coord) -> io::Result<()> {
-    w.write_all(&c.lat_e7.to_le_bytes())?;
-    w.write_all(&c.lon_e7.to_le_bytes())
-}
+
+const CLASSES: [Section; 4] = [
+    Section::ClassEnds,
+    Section::ClassTags,
+    Section::ClassPairEnds,
+    Section::ClassBytes,
+];
+const BARRIERS: [Section; 4] = [
+    Section::BarrierEnds,
+    Section::BarrierTags,
+    Section::BarrierPairEnds,
+    Section::BarrierBytes,
+];
 
 impl Graph {
     /// Write to a private file in the same directory before publishing by rename.
     pub fn save(&self, path: &Path) -> Result<()> {
+        ensure!(
+            self.data.old.is_none_or(|version| version > 2),
+            "rebuild the graph from its PBF to save it in the current format"
+        );
         let mut file = NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
-        let mut stream = Checked {
-            stream: file.as_file_mut(),
-            hash: crc32fast::Hasher::new(),
+        file.as_file_mut().write_all(&[0; PAGE])?;
+        let mut w = Writer {
+            out: BufWriter::with_capacity(1 << 20, file.as_file_mut()),
+            at: PAGE as u64,
+            entries: Vec::new(),
         };
-        let mut w = BufWriter::new(&mut stream);
-        w.write_all(MAGIC)?;
-        w.write_all(&self.format_version().to_le_bytes())?;
-        w.write_all(&self.data.source_sha256)?;
-        let d = self.diagnostics();
-        for n in [
-            d.missing_refs,
-            d.conditional_objects,
-            d.unresolved_restrictions,
-            d.unsupported_restrictions,
-        ] {
-            w.write_all(&n.to_le_bytes())?;
+        let meta = Meta {
+            source_sha256: self.data.source_sha256,
+            diagnostics: self.data.diagnostics.clone(),
+            restrictions: u32::try_from(self.rules.len())?,
+            by_place: self.by_place,
+            default_rules: self.default_rules(),
+            bounds: self.bounds,
+        };
+        w.section(Section::Meta, 0, &serde_json::to_vec(&meta)?)?;
+        w.section(Section::Groups, 0, &self.groups)?;
+        let mut rules = Vec::new();
+        old::write_restrictions(&mut rules, &self.rules, false)?;
+        w.section(Section::Restrictions, 0, &rules)?;
+        drop(rules);
+        w.section(Section::BarrierUse, 0, &self.barrier_use)?;
+        self.data.barriers.write(&mut w, BARRIERS)?;
+        w.section(Section::RepeatedLights, 0, &self.repeated_lights)?;
+        w.section(Section::Vertices, 0, &self.data.vertices)?;
+        w.section(Section::Offsets, 0, &self.offsets)?;
+        w.section(Section::Arcs, 0, &self.arcs)?;
+        w.section(Section::Segments, 0, &self.data.segments)?;
+        w.section(Section::Points, 0, &self.data.points)?;
+        self.data.classes.write(&mut w, CLASSES)?;
+        let index = self.index();
+        w.chunks(
+            Section::IndexBoxes,
+            0,
+            index.levels.iter().map(|level| &level[..]),
+        )?;
+        if let Some(ids) = &index.ids {
+            w.section(Section::IndexIds, 0, ids)?;
         }
-        for n in [
-            self.vertices().len(),
-            self.segments().len(),
-            self.rules.len(),
-        ] {
-            w.write_all(&u32::try_from(n)?.to_le_bytes())?;
+        for mode in crate::access::MODES {
+            w.section(Section::Components, mode as u32, self.connected(mode))?;
         }
-        if !self.data.legacy {
-            w.write_all(&u32::try_from(self.data.classes.len())?.to_le_bytes())?;
-            for (facts, _) in &self.data.classes {
-                write_record(&mut w, facts)?;
-            }
-            w.write_all(&u32::try_from(self.data.nodes.len())?.to_le_bytes())?;
-            for (id, facts) in &self.data.nodes {
-                w.write_all(&id.to_le_bytes())?;
-                write_record(&mut w, facts)?;
-            }
+        if let Some(order) = &self.node_order {
+            w.section(Section::NodeOrder, 0, order)?;
         }
-        for v in self.vertices() {
-            w.write_all(&v.node.to_le_bytes())?;
-            write_coord(&mut w, v.coord)?;
-            w.write_all(&[v.pass])?;
+        if let Some(order) = &self.way_order {
+            w.section(Section::WayOrder, 0, order)?;
         }
-        for (i, s) in self.segments().iter().enumerate() {
-            w.write_all(&s.span.way.to_le_bytes())?;
-            for n in [s.span.first, s.span.last, s.from.0, s.to.0] {
-                w.write_all(&n.to_le_bytes())?;
-            }
-            if !self.data.legacy {
-                w.write_all(&s.class.to_le_bytes())?;
-            }
-            if s.class == 0 {
-                w.write_all(s.speeds.as_flattened())?;
-            }
-            let shape = self.shape(SegmentId(i as u32));
-            for &p in &shape[1..shape.len() - 1] {
-                write_coord(&mut w, p)?;
-            }
-        }
-        for rule in &self.rules {
-            w.write_all(&rule.relation.to_le_bytes())?;
-            w.write_all(&[rule.modes, u8::from(rule.only)])?;
-            if !self.data.legacy {
-                w.write_all(&[u8::from(rule.condition.is_some())])?;
-                if let Some(condition) = &rule.condition {
-                    write_record(&mut w, condition)?;
-                }
-            }
-            w.write_all(&u32::try_from(rule.arcs.len())?.to_le_bytes())?;
-            for arc in &rule.arcs {
-                w.write_all(&arc.0.to_le_bytes())?;
-            }
-        }
-        w.flush()?;
-        drop(w);
-        stream
-            .stream
-            .write_all(&stream.hash.finalize().to_le_bytes())?;
+        w.finish()?;
         file.as_file().sync_all()?;
         file.persist(path)?;
         Ok(())
@@ -161,139 +326,154 @@ impl Graph {
         Ok(file.read(&mut magic)? == 8 && &magic == MAGIC)
     }
 
+    /// Open a graph without reading its tables: their pages are read as queries need them.
+    /// Damage to a table goes unnoticed here, see [`Graph::verify`].
     pub fn open(path: &Path) -> Result<Self> {
-        let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-        let size = file
-            .metadata()?
-            .len()
-            .checked_sub(4)
-            .context("truncated graph")?;
-        let mut stream = Checked {
-            stream: file.take(size),
-            hash: crc32fast::Hasher::new(),
-        };
-        let mut r = BufReader::new(&mut stream);
-        ensure!(&bytes::<8>(&mut r)? == MAGIC, "expected rustroute graph");
-        let version = number(&mut r)?;
-        ensure!(
-            matches!(version, 1 | 2 | VERSION),
-            "unsupported graph version {version}"
-        );
-        let mut b = GraphBuilder {
-            legacy: version == 1,
-            uncontrolled: version == 2,
-            source_sha256: bytes(&mut r)?,
-            diagnostics: Diagnostics {
-                missing_refs: u64::from_le_bytes(bytes(&mut r)?),
-                conditional_objects: u64::from_le_bytes(bytes(&mut r)?),
-                unresolved_restrictions: u64::from_le_bytes(bytes(&mut r)?),
-                unsupported_restrictions: u64::from_le_bytes(bytes(&mut r)?),
-            },
-            ..GraphBuilder::default()
-        };
-        let vertices = number(&mut r)?;
-        let segments = number(&mut r)?;
-        let rules = number(&mut r)?;
-        ensure!(
-            88 + 17 * u64::from(vertices) + 28 * u64::from(segments) + 22 * u64::from(rules)
-                <= size,
-            "impossible graph counts"
-        );
-        if !b.legacy {
-            for _ in 0..number(&mut r)? {
-                b.add_class(record(&mut r)?)?;
-            }
-            for _ in 0..number(&mut r)? {
-                b.contextual_node(i64::from_le_bytes(bytes(&mut r)?), record(&mut r)?);
-            }
+        let opening = || format!("opening {}", path.display());
+        let mut file = File::open(path).with_context(opening)?;
+        let mut start = [0; 12];
+        file.read_exact(&mut start).context("truncated graph")?;
+        ensure!(&start[..8] == MAGIC, "expected rustroute graph");
+        if start[8..] == VERSION.to_le_bytes() {
+            Self::from_sections(&Sections::read(&file)?)
+        } else {
+            Self::open_old(path)
         }
-        // The remaining payload bounds the number of interior coordinates. Reserve
-        // once so growing a continent's shape table never needs two copies. Extra
-        // speed rows and turn records only make the estimate a little larger.
-        let remaining = r.get_ref().stream.limit() + r.buffer().len() as u64;
-        let fixed = 17 * u64::from(vertices) + 28 * u64::from(segments) + 22 * u64::from(rules);
-        let variable = remaining
-            .checked_sub(fixed)
-            .context("truncated graph tables")?;
-        let points = 2 * u64::from(segments) + variable / 8;
-        b.points
-            .try_reserve_exact(points.min(b.limits.shape_points) as usize)?;
-        b.vertices.try_reserve_exact(vertices as usize)?;
-        b.segments.try_reserve_exact(segments as usize)?;
-        for _ in 0..vertices {
-            b.vertex(
-                i64::from_le_bytes(bytes(&mut r)?),
-                coord(&mut r)?,
-                bytes::<1>(&mut r)?[0],
-            )?;
+    }
+
+    /// Open a graph after checking every byte and every reference between its tables.
+    pub fn verify(path: &Path) -> Result<Self> {
+        let graph = Self::open(path)?;
+        if graph.format_version() == VERSION {
+            let sections = Sections::read(&File::open(path)?)?;
+            sections.entries.par_iter().try_for_each(|e| {
+                ensure!(
+                    crc32fast::hash(sections.bytes(e)) == e.crc,
+                    "graph checksum mismatch in section {}",
+                    e.kind
+                );
+                Ok(())
+            })?;
+            graph.check_references()?;
         }
-        let mut interior = Vec::new();
-        for _ in 0..segments {
-            let span = Span {
-                way: i64::from_le_bytes(bytes(&mut r)?),
-                first: number(&mut r)?,
-                last: number(&mut r)?,
-            };
-            ensure!(span.last > span.first, "invalid source span");
-            let from = VertexId(number(&mut r)?);
-            let to = VertexId(number(&mut r)?);
-            let class = if b.legacy { 0 } else { number(&mut r)? };
-            let speeds = if class == 0 {
-                Some([bytes(&mut r)?, bytes(&mut r)?])
-            } else {
-                None
-            };
-            interior.clear();
-            for _ in 1..span.last - span.first {
-                interior.push(coord(&mut r)?);
-            }
-            if let Some(speeds) = speeds {
-                b.segment(from, to, span, &interior, speeds)?;
-            } else {
-                b.classified_segment(from, to, span, &interior, class)?;
-            }
-        }
-        let restrictions = read_restrictions(&mut r, rules, b.legacy)?;
-        ensure!(
-            r.read(&mut [0])? == 0 && stream.stream.limit() == 0,
-            "unexpected graph payload length"
-        );
-        ensure!(
-            number(stream.stream.get_mut())? == stream.hash.finalize(),
-            "graph checksum mismatch"
-        );
-        let mut graph = b.build()?;
-        graph.set_restrictions(restrictions)?;
         Ok(graph)
     }
-}
 
-fn read_restrictions(r: &mut impl Read, rules: u32, legacy: bool) -> Result<Vec<Restriction>> {
-    let mut restrictions = Vec::new();
-    for _ in 0..rules {
-        let relation = i64::from_le_bytes(bytes(r)?);
-        let [modes, only] = bytes(r)?;
-        ensure!(only <= 1, "invalid restriction type");
-        let condition = if legacy {
-            None
-        } else {
-            match bytes::<1>(r)?[0] {
-                0 => None,
-                1 => Some(record(r)?),
-                _ => anyhow::bail!("invalid conditional turn flag"),
-            }
+    fn from_sections(s: &Sections) -> Result<Self> {
+        let meta: Meta = serde_json::from_slice(s.checked(Section::Meta)?)?;
+        s.checked(Section::Groups)?;
+        let mut rules = s.checked(Section::Restrictions)?;
+        let rules = old::read_restrictions(&mut rules, meta.restrictions, false)?;
+        let data = GraphBuilder {
+            source_sha256: meta.source_sha256,
+            diagnostics: meta.diagnostics,
+            classes: TagStore::read(s, CLASSES)?,
+            barriers: TagStore::read(s, BARRIERS)?,
+            vertices: s.table::<Vertex>(Section::Vertices)?,
+            segments: s.table::<Segment>(Section::Segments)?,
+            points: s.table::<Coord>(Section::Points)?,
+            ..GraphBuilder::default()
         };
-        let mut arcs = Vec::new();
-        for _ in 0..number(r)? {
-            arcs.push(ArcId(number(r)?));
+        let (vertices, segments) = (data.vertices.len(), data.segments.len());
+        let boxes = s
+            .entry(Section::IndexBoxes, 0)
+            .context("graph without a spatial index")?;
+        let index = Index::stored(
+            s.find(Section::IndexIds, 0)?,
+            |first, count| {
+                let size = size_of::<crate::spatial_index::Bounds>();
+                ensure!(
+                    ((first + count) * size) as u64 <= boxes.len,
+                    "truncated spatial index"
+                );
+                Table::mapped(&s.map, boxes.start as usize + first * size, count * size)
+            },
+            segments,
+        )?;
+        let mut graph = Self {
+            node_order: s.find(Section::NodeOrder, 0)?,
+            way_order: s.find(Section::WayOrder, 0)?,
+            groups: s.table::<Group>(Section::Groups)?.to_vec(),
+            defaults: Default::default(),
+            bounds: meta.bounds,
+            data,
+            offsets: s.table(Section::Offsets)?,
+            arcs: s.table::<ArcId>(Section::Arcs)?,
+            turns: crate::turns::Turns::default(),
+            rules,
+            spatial: index.into(),
+            by_place: meta.by_place,
+            components: Default::default(),
+            barrier_use: s.table::<BarrierUse>(Section::BarrierUse)?,
+            repeated_lights: s.table(Section::RepeatedLights)?,
+        };
+        ensure!(
+            graph.offsets.len() == vertices + 1
+                && graph.barrier_use.len() == graph.data.barriers.len()
+                && [&graph.node_order]
+                    .into_iter()
+                    .flatten()
+                    .all(|t| t.len() == vertices)
+                && [&graph.way_order]
+                    .into_iter()
+                    .flatten()
+                    .all(|t| t.len() == segments),
+            "graph tables of different sizes"
+        );
+        graph.turns = crate::turns::Turns::compile(&graph, &graph.rules)?;
+        if graph.default_rules() == meta.default_rules {
+            for mode in crate::access::MODES {
+                if let Some(ids) = s.find::<u32>(Section::Components, mode as u32)? {
+                    ensure!(ids.len() == vertices, "graph tables of different sizes");
+                    graph.components[mode as usize] = ids.into();
+                }
+            }
+        } else {
+            tracing::warn!(
+                "the graph was built with other routing rules: rebuild it to open and route faster"
+            );
+            graph.bounds = search::Bounds::build(graph.segments(), &graph.data.classes);
         }
-        restrictions.push(Restriction {
-            relation,
-            condition,
-            modes,
-            only: only != 0,
-            arcs,
-        });
+        Ok(graph)
     }
-    Ok(restrictions)
+
+    /// Whether every number that points into another table points inside it.
+    fn check_references(&self) -> Result<()> {
+        let (vertices, segments) = (self.vertices().len(), self.segments().len());
+        let points = self.data.points.len();
+        let ascending = |ends: &[u32], last: usize| {
+            ends.is_sorted() && ends.last().is_none_or(|&end| end as usize == last)
+        };
+        let inside = |rows: &[u32], len: usize| rows.par_iter().all(|&i| (i as usize) < len);
+        let stores = [&self.data.classes, &self.data.barriers].iter().all(|t| {
+            ascending(&t.ends, t.tags.len())
+                && ascending(&t.pair_ends, t.bytes.len())
+                && inside(&t.tags, t.pair_ends.len())
+        });
+        let rows = self.segments().par_iter().all(|s| {
+            s.from.0.max(s.to.0) < vertices as u32
+                && s.span.last > s.span.first
+                && s.offset as usize + ((s.span.last - s.span.first) as usize) < points
+                && s.class as usize <= self.data.classes.len()
+                && s.group as usize <= self.groups.len()
+        });
+        let barriers = self
+            .vertices()
+            .par_iter()
+            .all(|v| v.coord.valid() && v.barrier() as usize <= self.data.barriers.len());
+        let arcs = self.arcs.par_iter().all(|a| a.0 as usize / 2 < segments);
+        let orders = [(&self.node_order, vertices), (&self.way_order, segments)]
+            .into_iter()
+            .all(|(order, len)| order.as_ref().is_none_or(|o| inside(o, len)));
+        ensure!(
+            stores
+                && rows
+                && barriers
+                && arcs
+                && orders
+                && ascending(&self.offsets, self.arcs.len()),
+            "graph tables that do not fit each other"
+        );
+        Ok(())
+    }
 }

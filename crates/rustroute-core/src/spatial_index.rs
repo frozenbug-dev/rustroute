@@ -1,14 +1,17 @@
 //! A packed R-tree over groups of nearby segments. Only the segment IDs and
 //! parent boxes stay resident. At a leaf, recover each exact box from the shape
 //! before handing the segment to snapping (including pedestrian detours).
-use crate::{Coord, Graph, SegmentId};
+use crate::{Coord, Graph, SegmentId, table::Table};
+use anyhow::{Result, ensure};
+use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
 
 /// Children per parent. At 16, boxes add about 16 / 15 bytes per segment.
 const FANOUT: usize = 16;
 
-#[derive(Clone, Copy, Debug)]
-struct Bounds {
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[repr(C)]
+pub(super) struct Bounds {
     lo: Coord,
     hi: Coord,
 }
@@ -58,11 +61,17 @@ fn spread(value: i32) -> u64 {
     (x | x << 1) & 0x5555_5555_5555_5555
 }
 
+/// Position of a point along a curve that keeps near points together.
+pub(super) fn morton(p: Coord) -> u64 {
+    spread(p.lon_e7) | (spread(p.lat_e7) << 1)
+}
+
 #[derive(Debug)]
 pub(super) struct Index {
-    ids: Vec<SegmentId>,
+    // Segments grouped by place. `None` when the graph's own order already groups them.
+    pub ids: Option<Table<SegmentId>>,
     // Bottom up. Parent i always covers children i * FANOUT .. (i + 1) * FANOUT.
-    levels: Vec<Vec<Bounds>>,
+    pub levels: Vec<Table<Bounds>>,
 }
 
 impl Graph {
@@ -89,6 +98,12 @@ impl Graph {
     }
 
     fn build_index(&self) -> Index {
+        if self.by_place {
+            return Index {
+                ids: None,
+                levels: self.box_levels(None),
+            };
+        }
         let mut order: Vec<_> = self
             .segments()
             .par_iter()
@@ -96,24 +111,33 @@ impl Graph {
             .map(|(i, segment)| {
                 let a = self.vertices()[segment.from.0 as usize].coord;
                 let b = self.vertices()[segment.to.0 as usize].coord;
-                let key = spread(a.lon_e7.midpoint(b.lon_e7))
-                    | (spread(a.lat_e7.midpoint(b.lat_e7)) << 1);
-                (key, SegmentId(i as u32))
+                let middle = Coord {
+                    lat_e7: a.lat_e7.midpoint(b.lat_e7),
+                    lon_e7: a.lon_e7.midpoint(b.lon_e7),
+                };
+                (morton(middle), SegmentId(i as u32))
             })
             .collect();
         order.par_sort_unstable();
         let ids: Vec<_> = order.into_iter().map(|(_, id)| id).collect();
-        let leaves: Vec<_> = ids
-            .par_chunks(FANOUT)
-            .map(|chunk| {
-                chunk
-                    .iter()
-                    .map(|&id| Bounds::shape(self.shape(id)))
+        Index {
+            levels: self.box_levels(Some(&ids)),
+            ids: Some(ids.into()),
+        }
+    }
+
+    fn box_levels(&self, ids: Option<&[SegmentId]>) -> Vec<Table<Bounds>> {
+        let count = self.segments().len();
+        let leaves: Vec<_> = (0..count.div_ceil(FANOUT))
+            .into_par_iter()
+            .map(|leaf| {
+                (leaf * FANOUT..((leaf + 1) * FANOUT).min(count))
+                    .map(|i| Bounds::shape(self.shape(ids.map_or(SegmentId(i as u32), |v| v[i]))))
                     .reduce(Bounds::union)
                     .unwrap()
             })
             .collect();
-        let mut levels = vec![leaves];
+        let mut levels = vec![Table::from(leaves)];
         while levels.last().unwrap().len() > FANOUT {
             let parents = levels
                 .last()
@@ -123,11 +147,33 @@ impl Graph {
                 .collect();
             levels.push(parents);
         }
-        Index { ids, levels }
+        levels
     }
 }
 
 impl Index {
+    /// An index read from a graph file, whose box counts must fit the graph.
+    pub(super) fn stored(
+        ids: Option<Table<SegmentId>>,
+        boxes: impl Fn(usize, usize) -> Result<Table<Bounds>>,
+        segments: usize,
+    ) -> Result<Self> {
+        ensure!(
+            ids.as_ref().is_none_or(|ids| ids.len() == segments),
+            "wrong size of the graph's spatial index"
+        );
+        let mut levels = Vec::new();
+        let (mut first, mut count) = (0, segments.div_ceil(FANOUT));
+        loop {
+            levels.push(boxes(first, count)?);
+            if count <= FANOUT {
+                return Ok(Self { ids, levels });
+            }
+            first += count;
+            count = count.div_ceil(FANOUT);
+        }
+    }
+
     pub(super) fn visit(&self, graph: &Graph, query: [f64; 4], mut hit: impl FnMut(SegmentId)) {
         self.descend(graph, query, self.levels.len() - 1, 0, &mut hit);
     }
@@ -149,7 +195,8 @@ impl Index {
             if level > 0 {
                 self.descend(graph, query, level - 1, start, hit);
             } else {
-                for &id in &self.ids[start..(start + FANOUT).min(self.ids.len())] {
+                for i in start..(start + FANOUT).min(graph.segments().len()) {
+                    let id = self.ids.as_ref().map_or(SegmentId(i as u32), |ids| ids[i]);
                     if Bounds::shape(graph.shape(id)).intersects(query) {
                         hit(id);
                     }

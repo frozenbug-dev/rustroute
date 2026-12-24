@@ -1,16 +1,22 @@
 //! Road classes keep all guidance tags. A policy only needs to resolve access,
 //! preferences and profile rules once for classes that differ solely in guidance.
 
-use crate::{Facts, Segment, Speeds};
+use crate::{Segment, tags::TagStore};
+use bytemuck::{Pod, Zeroable};
 use std::collections::HashMap;
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
 pub(crate) struct Group {
-    pub representative: usize,
+    /// The lowest OSM way ID using it, to name an example in reports. `i64::MAX` when unused.
+    pub first_way: i64,
+    /// The number of one of its classes.
+    pub representative: u32,
     /// Coverage and prediction reports count the original classes.
-    pub count: usize,
-    pub contextual: bool,
-    pub first_segment: Option<usize>,
+    pub count: u32,
+    /// Whether its access depends on the trip. A row in a file has no `bool`.
+    pub contextual: u32,
+    pub unused: u32,
 }
 
 // Exclude only keys known to be irrelevant to policy. In particular keep
@@ -36,33 +42,33 @@ fn guidance_only(key: &str) -> bool {
     )
 }
 
-pub(crate) fn group(classes: &[(Facts, Speeds)], segments: &mut [Segment]) -> Vec<Group> {
+pub(crate) fn group(classes: &TagStore, segments: &mut [Segment]) -> Vec<Group> {
     let mut groups = Vec::new();
     let mut index = HashMap::new();
     let mut ids = Vec::with_capacity(classes.len());
-    for (i, (facts, _)) in classes.iter().enumerate() {
+    for (i, facts) in classes.iter().enumerate() {
         let key: Vec<_> = facts.iter().filter(|(k, _)| !guidance_only(k)).collect();
         let id = *index.entry(key).or_insert_with(|| {
             let contextual = facts
                 .iter()
                 .any(|(k, v)| k.ends_with(":conditional") || v == "delivery");
             groups.push(Group {
-                representative: i,
+                representative: i as u32 + 1,
                 count: 0,
-                contextual,
-                first_segment: None,
+                contextual: contextual.into(),
+                first_way: i64::MAX,
+                unused: 0,
             });
             groups.len() as u32
         });
         groups[id as usize - 1].count += 1;
         ids.push(id);
     }
-    for (i, segment) in segments.iter_mut().enumerate() {
+    for segment in segments {
         if segment.class != 0 {
             segment.group = ids[segment.class as usize - 1];
-            groups[segment.group as usize - 1]
-                .first_segment
-                .get_or_insert(i);
+            let first = &mut groups[segment.group as usize - 1].first_way;
+            *first = segment.span.way.min(*first);
         }
     }
     groups

@@ -3,7 +3,9 @@
 //! The route is fixed first; guidance never changes it. Legality at each junction comes from
 //! replaying the exact search states (turn history and access phase), so a lane arrow that
 //! contradicts a turn restriction is reported as a conflict, never followed.
-use crate::{ArcId, Coord, Graph, Mode, Policy, Route, VertexId, access::Facts, policy::Approach};
+use crate::{
+    ArcId, Coord, Graph, Mode, Policy, Route, VertexId, access::FactsRef, policy::Approach,
+};
 use serde::Serialize;
 
 /// Distance used to sample approach and departure bearings, ignoring tiny shape kinks.
@@ -168,7 +170,7 @@ impl Graph {
 
     fn labels(&self, arc: ArcId) -> (Option<&str>, Option<&str>) {
         let facts = self.facts(arc.segment());
-        let get = |k: &str| facts.and_then(|f| f.get(k)).map(String::as_str);
+        let get = |k: &str| facts.and_then(|f| f.get(k));
         (get("name"), get("ref"))
     }
 
@@ -191,7 +193,7 @@ impl Graph {
     fn highway(&self, arc: ArcId) -> &str {
         self.facts(arc.segment())
             .and_then(|f| f.get("highway"))
-            .map_or("", String::as_str)
+            .unwrap_or_default()
     }
 
     fn driving_maneuver(&self, j: &Junction) -> Option<(&'static str, &'static str)> {
@@ -344,8 +346,8 @@ fn compass(b: f64) -> &'static str {
 
 /// Lane arrows on the approach, direction aware. OSM lists lanes left to right in the
 /// direction of travel for forward and backward lists alike.
-fn turn_lanes(facts: &Facts, reverse: bool) -> Option<Vec<Vec<String>>> {
-    let oneway = facts.get("oneway").map(String::as_str);
+fn turn_lanes(facts: FactsRef<'_>, reverse: bool) -> Option<Vec<Vec<String>>> {
+    let oneway = facts.get("oneway");
     let value = if reverse {
         facts.get("turn:lanes:backward").or_else(|| {
             (oneway == Some("-1"))
@@ -885,7 +887,7 @@ mod tests {
         let target = vertex(3, end);
         let other = branch.map(|(h, x, y)| (h, vertex(4, (x, y))));
         let mut road = |way, from, to, tags: &[(&str, &str)]| {
-            let class = b.add_class(Tags(tags).facts()).unwrap();
+            let class = b.add_class(&Tags(tags).facts()).unwrap();
             b.classified_segment(
                 from,
                 to,

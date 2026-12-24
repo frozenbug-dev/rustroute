@@ -58,7 +58,7 @@ enum Command {
         #[arg(long)]
         strict: bool,
     },
-    /// Verify the version, checksum, geometry and restriction chains.
+    /// Check every byte of a graph, its geometry and its restriction chains.
     Validate { graph: PathBuf },
     /// Find a least-weight path between two longitude,latitude points.
     Route(RouteArgs),
@@ -177,7 +177,7 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Inspect { input, survey, way } => inspect(&input, survey, way),
         Command::Validate { graph } => {
-            write_json(io::stdout().lock(), &summary(&Graph::open(&graph)?))
+            write_json(io::stdout().lock(), &summary(&Graph::verify(&graph)?))
         }
         Command::Build {
             osm,

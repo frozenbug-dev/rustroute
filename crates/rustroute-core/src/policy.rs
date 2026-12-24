@@ -1,9 +1,10 @@
 //! A query pins one mode, profile and set of contextual OSM permissions.
 use crate::{
     ArcId, Graph, Mode, Profile, SegmentId, TripContext, VertexId,
-    access::{self, Access, Facts, Tags},
+    access::{self, Access, Facts, FactsRef, Tags},
     live::Live,
     profile::{self, Metric, Program, Turn},
+    table::Table,
     turn_angle,
     turns::Turns,
 };
@@ -12,7 +13,6 @@ use rayon::prelude::*;
 use serde::Serialize;
 use std::{
     borrow::Cow,
-    collections::HashMap,
     sync::{Arc, OnceLock},
 };
 
@@ -165,7 +165,7 @@ pub(crate) struct Class {
 /// The mode's base weight factor in `profile::SCALE` units. A bike prefers its own
 /// infrastructure: riding in mixed traffic weighs more per second, so a cycleway wins over
 /// a somewhat shorter road. Never below 1, so A* stays admissible.
-fn bias(mode: Mode, facts: &Facts) -> u64 {
+fn bias(mode: Mode, facts: FactsRef<'_>) -> u64 {
     let factor = if mode == Mode::Walk {
         walk_bias(facts)
     } else if mode == Mode::Car {
@@ -176,7 +176,7 @@ fn bias(mode: Mode, facts: &Facts) -> u64 {
         match profile::facility(facts) {
             "cycleway" | "track" => 1.,
             "lane" => 1.1,
-            _ => match facts.get("highway").map_or("", String::as_str) {
+            _ => match facts.get("highway").unwrap_or_default() {
                 "path" | "footway" | "pedestrian" | "living_street" | "track" => 1.1,
                 "residential" | "unclassified" | "service" | "road" => 1.2,
                 _ => 1.4,
@@ -203,7 +203,7 @@ const LOCAL_CAR_FACTOR: f64 = 1.3;
 /// on top of the factor for its class.
 /// They stay usable, so a trip can still start or end on one, or use one when nothing else
 /// connects.
-fn car_bias(facts: &Facts) -> f64 {
+fn car_bias(facts: FactsRef<'_>) -> f64 {
     let tags = Tags(&access::pairs(facts));
     let rough = ROUGH_CAR_FACTOR[tags.roughness()];
     let class = match tags.get("highway") {
@@ -234,8 +234,8 @@ const SEPARATE_WALK_FACTOR: f64 = 1.6;
 /// own way (`sidewalk=separate`, `foot=use_sidepath`) weighs much more, so the route
 /// takes that way and only crosses or briefly follows the road where nothing else
 /// connects. A road with its sidewalk on the way's tags is walked on that sidewalk.
-fn walk_bias(facts: &Facts) -> f64 {
-    let highway = facts.get("highway").map_or("", String::as_str);
+fn walk_bias(facts: FactsRef<'_>) -> f64 {
+    let highway = facts.get("highway").unwrap_or_default();
     if matches!(
         highway,
         "footway" | "pedestrian" | "path" | "steps" | "corridor" | "living_street" | "track"
@@ -252,7 +252,7 @@ fn walk_bias(facts: &Facts) -> f64 {
         "sidewalk:right",
     ]
     .iter()
-    .filter_map(|k| facts.get(k).map(String::as_str))
+    .filter_map(|k| facts.get(k))
     .collect();
     let minor = matches!(highway, "residential" | "unclassified" | "service" | "road");
     if sides
@@ -276,11 +276,12 @@ pub struct Policy<'g> {
     pub(super) graph: &'g Graph,
     pub(super) mode: Mode,
     // A non-default access policy must never populate the shared mode cache.
-    pub(super) private_components: Option<OnceLock<Vec<u32>>>,
+    pub(super) private_components: Option<OnceLock<Table<u32>>>,
     classes: Cow<'g, [Class]>,
     unknown_mask: u64,
     program: Program,
-    nodes: HashMap<i64, bool>,
+    // Whether this mode may pass, by the number of a barrier's tags. Zero stands for no tags.
+    barriers: Vec<bool>,
     turns: Option<Turns>,
     coverage: Coverage,
     live: Option<Arc<Live>>,
@@ -312,8 +313,8 @@ impl Cancel {
 
 /// Pushing follows pedestrian access, except where a road explicitly bans bicycles.
 /// Steps without a ramp are slower: the bike is carried.
-fn push_speed(facts: &Facts, speed: u8) -> u8 {
-    let highway = facts.get("highway").map_or("", String::as_str);
+fn push_speed(facts: FactsRef<'_>, speed: u8) -> u8 {
+    let highway = facts.get("highway").unwrap_or_default();
     let walkway = matches!(
         highway,
         "footway" | "pedestrian" | "path" | "steps" | "sidewalk" | "corridor" | "living_street"
@@ -333,7 +334,7 @@ fn push_speed(facts: &Facts, speed: u8) -> u8 {
 /// Resolve ride and push together so snaps, search and explanations agree on
 /// the effective speed and access in each direction.
 fn class_access(
-    facts: &Facts,
+    facts: FactsRef<'_>,
     profile: &Profile,
     snapshot: &crate::condition::Snapshot,
 ) -> (Access, [bool; 2]) {
@@ -395,7 +396,11 @@ struct Movement {
 }
 
 impl Class {
-    fn resolve(facts: &Facts, profile: &Profile, snapshot: &crate::condition::Snapshot) -> Self {
+    fn resolve(
+        facts: FactsRef<'_>,
+        profile: &Profile,
+        snapshot: &crate::condition::Snapshot,
+    ) -> Self {
         let (access, pushes) = class_access(facts, profile, snapshot);
         Self {
             access,
@@ -489,6 +494,65 @@ impl Graph {
         self.segment(arc).speeds[usize::from(arc.reverse())][Mode::Car as usize] != 0
     }
 
+    /// What the built-in policies are made of. A graph file keeps results that depend on it,
+    /// such as which roads are connected, and they are only used while it is the same.
+    pub(super) fn default_rules(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        for n in [
+            U_TURN_PENALTY_MS,
+            LIGHT_MS,
+            u64::from(SAME_LIGHT_MM),
+            STOP_MS,
+        ] {
+            hash.update(n.to_le_bytes());
+        }
+        for n in [
+            RIGHT_TURN_MS,
+            LEFT_TURN_MS,
+            TURN_ANGLE as u64,
+            SHARP_ANGLE as u64,
+        ] {
+            hash.update(n.to_le_bytes());
+        }
+        let snapshot = crate::condition::Snapshot::default();
+        for mode in access::MODES {
+            for class in self.default_classes(mode) {
+                let a = class.access;
+                for d in 0..2 {
+                    let flags = [a.destination[d], a.unresolved[d], class.pushes[d]].map(u8::from);
+                    hash.update([a.speed[d], a.limit[d]]);
+                    hash.update(flags);
+                }
+                hash.update(class.bias.to_le_bytes());
+            }
+            for facts in self.data.barriers.iter() {
+                let access = Tags(&access::pairs(facts)).resolve(mode, &snapshot, true);
+                hash.update([access.speed[0]]);
+            }
+        }
+        hash.finalize().into()
+    }
+
+    /// Every group of road classes under the built-in rules of `mode`, resolved once.
+    fn default_classes(&self, mode: Mode) -> &[Class] {
+        self.defaults[mode as usize].get_or_init(|| {
+            let snapshot = crate::condition::Snapshot::default();
+            let default = Profile::new(mode);
+            self.groups
+                .iter()
+                .map(|g| Class::resolve(self.group_facts(g), &default, &snapshot))
+                .collect()
+        })
+    }
+
+    fn group_facts(&self, group: &crate::policy_groups::Group) -> FactsRef<'_> {
+        self.data
+            .classes
+            .get(group.representative)
+            .expect("class of a group")
+    }
+
     /// Resolve default access once per mode. A different trip context only
     /// affects schedules and delivery access. Profile predicates stay private.
     fn policy_classes(
@@ -499,15 +563,8 @@ impl Graph {
         program: &Program,
     ) -> Cow<'_, [Class]> {
         let default = Profile::new(profile.base);
-        let facts = |i: usize| &self.data.classes[self.groups[i].representative].0;
-        let base = (profile.push == default.push).then(|| {
-            self.defaults[profile.base as usize].get_or_init(|| {
-                let snapshot = crate::condition::Snapshot::default();
-                (0..self.groups.len())
-                    .map(|i| Class::resolve(facts(i), &default, &snapshot))
-                    .collect()
-            })
-        });
+        let facts = |i: usize| self.group_facts(&self.groups[i]);
+        let base = (profile.push == default.push).then(|| self.default_classes(profile.base));
         if let Some(classes) = base
             && default_context
             && !program.has_class_tests()
@@ -520,7 +577,7 @@ impl Graph {
             .enumerate()
             .map(|(i, group)| {
                 let mut class = if let Some(classes) = base
-                    && (default_context || !group.contextual)
+                    && (default_context || group.contextual == 0)
                 {
                     classes[i]
                 } else {
@@ -542,7 +599,7 @@ impl Graph {
             && context.wet.is_none()
             && context.purpose == crate::Purpose::General;
         ensure!(
-            !self.data.legacy || (default_context && profile.built_in()),
+            !self.legacy() || (default_context && profile.built_in()),
             RouteError::RebuildRequired
         );
         // Cost-only rules and a change of pushing pace cannot remove a road.
@@ -550,24 +607,23 @@ impl Graph {
             default_context && !program.has_bans && (mode != Mode::Bike || profile.push.is_some());
         let mut coverage = Coverage::default();
         let classes = self.policy_classes(profile, &snapshot, default_context, &program);
-        let mut first = None;
+        let mut first = i64::MAX;
         for (group, class) in self.groups.iter().zip(classes.iter()) {
             if class.access.unresolved.contains(&true) {
-                coverage.unresolved_classes += group.count;
-                if let Some(i) = group.first_segment {
-                    first = Some(first.map_or(i, |old: usize| old.min(i)));
-                }
+                coverage.unresolved_classes += group.count as usize;
+                first = first.min(group.first_way);
             }
         }
-        coverage.example_way = first.map(|i| self.segments()[i].span.way);
-        let mut nodes = HashMap::new();
-        for (&node, facts) in &self.data.nodes {
+        coverage.example_way = (first != i64::MAX).then_some(first);
+        let mut barriers = vec![false];
+        for (facts, used) in self.data.barriers.iter().zip(self.barrier_use.iter()) {
             let access = Tags(&access::pairs(facts)).resolve(mode, &snapshot, true);
             if access.unresolved[0] {
-                coverage.unresolved_nodes += 1;
-                coverage.example_node.get_or_insert(node);
+                coverage.unresolved_nodes += used.nodes as usize;
+                let first = coverage.example_node.unwrap_or(i64::MAX);
+                coverage.example_node = Some(first.min(used.first_node));
             }
-            nodes.insert(node, access.speed[0] != 0);
+            barriers.push(access.speed[0] != 0);
         }
         let mut inactive = Vec::new();
         for (i, r) in self.rules.iter().enumerate() {
@@ -591,7 +647,7 @@ impl Graph {
                 d.missing_refs == 0
                     && d.unresolved_restrictions == 0
                     && d.unsupported_restrictions == 0
-                    && (!self.data.legacy || d.conditional_objects == 0)
+                    && (!self.legacy() || d.conditional_objects == 0)
                     && coverage.unresolved_classes == 0
                     && coverage.unresolved_nodes == 0
                     && coverage.unresolved_turns == 0,
@@ -613,9 +669,9 @@ impl Graph {
             graph: self,
             mode,
             classes,
-            unknown_mask: program.class(&Facts::new()),
+            unknown_mask: program.class(Facts::new().view()),
             program,
-            nodes,
+            barriers,
             turns,
             private_components: (!shared_access).then(OnceLock::new),
             coverage,
@@ -757,8 +813,8 @@ impl Policy<'_> {
     }
 
     pub(super) fn pass(&self, id: VertexId) -> bool {
-        let v = self.graph.vertices()[id.0 as usize];
-        v.pass & self.mode.bit() != 0 || self.nodes.get(&v.node).copied().unwrap_or(false)
+        let v = &self.graph.vertices()[id.0 as usize];
+        v.pass & self.mode.bit() != 0 || self.barriers[v.barrier() as usize]
     }
 
     fn turns(&self) -> &Turns {
@@ -985,7 +1041,11 @@ impl Policy<'_> {
         }
         let metric = movement.metric;
         Explanation {
-            facts: self.graph.facts(arc.segment()).cloned().unwrap_or_default(),
+            facts: self
+                .graph
+                .facts(arc.segment())
+                .map(FactsRef::to_owned)
+                .unwrap_or_default(),
             turn: approach
                 .incoming()
                 .and_then(|prev| profile::turn(self.graph, prev, arc)),

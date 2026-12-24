@@ -245,8 +245,8 @@ fn legacy_graph_preserves_static_routes_and_requires_rebuild_for_context() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v1.rr");
     let mut g = diamond(false);
-    g.data.legacy = true;
-    g.save(&path).unwrap();
+    g.data.old = Some(1);
+    g.save_old(&path).unwrap();
     let g = Graph::open(&path).unwrap();
     assert_eq!(g.format_version(), 1);
     let route = g
@@ -608,7 +608,7 @@ fn pushing_preserves_destination_access_and_imported_ramp_tags() {
     .into_iter()
     .enumerate()
     {
-        let class = b.add_class(access::Tags(&tags).facts()).unwrap();
+        let class = b.add_class(&access::Tags(&tags).facts()).unwrap();
         b.classified_segment(
             v[i],
             v[i + 1],
@@ -754,7 +754,7 @@ fn cars_keep_off_tracks_where_a_paved_road_serves() {
         let e = vertex(&mut b, 2, 20_000, 0);
         let m = vertex(&mut b, 3, 10_000, 40_000);
         let mut road = |from, to, way: i64, tags: &[(&str, &str)]| {
-            let class = b.add_class(access::Tags(tags).facts()).unwrap();
+            let class = b.add_class(&access::Tags(tags).facts()).unwrap();
             let span = Span {
                 way,
                 first: 0,
@@ -809,7 +809,7 @@ fn cars_keep_to_the_main_road() {
         ] {
             let facts =
                 [("highway", highway), ("maxspeed", "50")].map(|(k, v)| (k.into(), v.into()));
-            let class = b.add_class(facts.into()).unwrap();
+            let class = b.add_class(&facts.into()).unwrap();
             let span = Span {
                 way,
                 first: 0,
@@ -896,10 +896,13 @@ fn lights_of_one_junction_count_once_and_survive_saving() {
     let path = dir.path().join("lights.rr");
     g.save(&path).unwrap();
     let saved = Graph::open(&path).unwrap();
-    assert_eq!((saved.format_version(), lost(&saved)), (3, 16_000));
-    // RR v2 has the same layout, so graphs built before lights were kept still open.
-    g.data.uncontrolled = true;
-    g.save(&path).unwrap();
-    assert_eq!(Graph::open(&path).unwrap().format_version(), 2);
+    assert_eq!((saved.format_version(), lost(&saved)), (4, 16_000));
+    // Graphs built before v4 still open. RR v2 is v3 without lights.
+    for version in [3, 2] {
+        g.data.old = Some(version);
+        g.save_old(&path).unwrap();
+        let old = Graph::open(&path).unwrap();
+        assert_eq!((old.format_version(), lost(&old)), (version, 16_000));
+    }
     assert_eq!(size_of::<Segment>(), 48);
 }

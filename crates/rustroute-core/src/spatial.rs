@@ -1,5 +1,5 @@
 //! Index complete segment envelopes, then project onto individual shape pieces.
-use super::{Coord, Graph, Mode, Policy, RouteError, SegmentId, VertexId};
+use super::{Coord, Graph, Mode, Policy, RouteError, SegmentId, Table, VertexId};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -49,6 +49,11 @@ fn delta(lon: f64) -> f64 {
 }
 
 impl Graph {
+    /// Which vertices the built-in policy of `mode` connects.
+    pub(super) fn connected(&self, mode: Mode) -> &[u32] {
+        self.components[mode as usize].get_or_init(|| self.default_policy(mode).components())
+    }
+
     /// Nearest physical segment open in at least one direction for this mode.
     pub fn snap(&self, point: Coord, mode: Mode, radius_m: f64) -> Option<Snap> {
         self.default_policy(mode).snap(point, radius_m)
@@ -74,7 +79,7 @@ impl Policy<'_> {
     ) -> BTreeMap<K, (Snap, f64)> {
         let mut best = BTreeMap::new();
         let roads = self.candidates(point, radius_m, |snap| {
-            prefer(&mut best, group(snap.segment), snap, snap.distance_m);
+            self.prefer(&mut best, group(snap.segment), snap, snap.distance_m);
         });
         let mut other = BTreeMap::new();
         best.retain(|&k, &mut (snap, _)| {
@@ -95,12 +100,37 @@ impl Policy<'_> {
                     if self.mode == Mode::Bike && !self.both_ways(snap.segment) {
                         metres += ACROSS_ROAD_M;
                     }
-                    prefer(&mut other, k, snap, metres);
+                    self.prefer(&mut other, k, snap, metres);
                 }
             });
         }
         best.append(&mut other);
         best
+    }
+
+    /// Keep the nearer of two places per group, where `metres` is the distance that counts.
+    fn prefer<K: Ord>(
+        &self,
+        best: &mut BTreeMap<K, (Snap, f64)>,
+        group: K,
+        snap: Snap,
+        metres: f64,
+    ) {
+        let key = |(s, m): (Snap, f64)| (m, self.origin(s.segment), s.offset_mm);
+        best.entry(group)
+            .and_modify(|old| {
+                if key((snap, metres)) < key(*old) {
+                    *old = (snap, metres);
+                }
+            })
+            .or_insert((snap, metres));
+    }
+
+    /// Where a segment comes from in OSM. Settles which of two roads at the same distance to
+    /// use, so that the answer does not depend on how the graph numbers its segments.
+    fn origin(&self, id: SegmentId) -> (i64, u32) {
+        let span = self.graph.segments()[id.0 as usize].span;
+        (span.way, span.first)
     }
 
     /// How much further than its distance a way counts, in metres. A pedestrian or cyclist
@@ -182,9 +212,17 @@ impl Policy<'_> {
     }
 
     // Union the endpoints of every segment accessible in either direction.
+    /// A number for every vertex, equal where roads of this policy connect them.
+    pub(super) fn connections(&self) -> &[u32] {
+        self.private_components
+            .as_ref()
+            .unwrap_or(&self.graph.components[self.mode as usize])
+            .get_or_init(|| self.components())
+    }
+
     // These are necessary connectivity tests only. Search still checks turns,
     // direction and barriers on the chosen pair.
-    fn components(&self) -> Vec<u32> {
+    fn components(&self) -> Table<u32> {
         fn root(ids: &mut [u32], mut v: u32) -> u32 {
             while ids[v as usize] != v {
                 let next = ids[v as usize];
@@ -204,7 +242,7 @@ impl Policy<'_> {
         for i in 0..ids.len() {
             ids[i] = root(&mut ids, i as u32);
         }
-        ids
+        ids.into()
     }
 
     /// One physical snap per point. All legs must share a component, including
@@ -229,11 +267,7 @@ impl Policy<'_> {
                 .map(|(i, &point)| self.snap(point, radius_m).context(missing(i)))
                 .collect();
         }
-        let cache = self
-            .private_components
-            .as_ref()
-            .unwrap_or(&self.graph.components[self.mode as usize]);
-        let components = cache.get_or_init(|| self.components());
+        let components = self.connections();
         let by_component = |point| {
             let mut candidates = self.nearest(point, radius_m, |segment| {
                 components[self.graph.segments()[segment.0 as usize].from.0 as usize]
@@ -272,25 +306,13 @@ impl Policy<'_> {
             .min_by(|a, b| {
                 distance(a).cmp(&distance(b)).then_with(|| {
                     a.iter()
-                        .map(|(s, _)| s.segment)
-                        .cmp(b.iter().map(|(s, _)| s.segment))
+                        .map(|(s, _)| self.origin(s.segment))
+                        .cmp(b.iter().map(|(s, _)| self.origin(s.segment)))
                 })
             })
             .map(|snaps| snaps.into_iter().map(|(snap, _)| snap).collect())
             .context(RouteError::NoPath)
     }
-}
-
-/// Keep the nearer of two places per group, where `metres` is the distance that counts.
-fn prefer<K: Ord>(best: &mut BTreeMap<K, (Snap, f64)>, group: K, snap: Snap, metres: f64) {
-    let key = |(s, m): (Snap, f64)| (m, s.segment, s.offset_mm);
-    best.entry(group)
-        .and_modify(|old| {
-            if key((snap, metres)) < key(*old) {
-                *old = (snap, metres);
-            }
-        })
-        .or_insert((snap, metres));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

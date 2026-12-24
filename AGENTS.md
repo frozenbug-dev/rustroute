@@ -69,7 +69,7 @@ Then open e.g. `http://127.0.0.1:8090/?graph=romania&mode=car&a=21.2809,46.1691&
 **rustroute terms**
 
 - **Mode.** Car, bike or walk.
-- **Graph / RR file.** The routing network rustroute builds from a PBF. Saved as an `.rr` file (format "RR v3"), loaded into memory to answer queries.
+- **Graph / RR file.** The routing network rustroute builds from a PBF. Saved as an `.rr` file (format "RR v4"), mapped into memory to answer queries.
 - **Vertex.** A point where roads meet (or end).
 - **Segment.** A piece of road between two vertices, with its shape (the points it passes through).
 - **Arc.** A segment in one direction. Every segment has two possible arcs, forward and reverse; a one-way street only has one usable arc.
@@ -103,7 +103,7 @@ Then open e.g. `http://127.0.0.1:8090/?graph=romania&mode=car&a=21.2809,46.1691&
 
 **1. Build (once per extract), in `rustroute-osm`.** The PBF is read in passes. Every road's node references are written out and sorted by node with an external sort: when the data does not fit the memory budget (`--sort-mib`), sorted chunks are spilled to disk and merged. Walking the sorted list shows where roads meet, which gives vertices and segments. Turn restriction relations are matched to the segments they mention. The result is saved atomically as an RR file (written to a temporary file, then renamed).
 
-**2. Load.** The RR file is read into memory as fixed-width tables. Derived structures (adjacency lists, the spatial index for snapping, the turn restriction automaton) are rebuilt on open.
+**2. Open.** The RR file is mapped, not read: its fixed-width tables are used straight from the file, and the kernel reads the pages a query touches. Derived tables (adjacency lists, the spatial index for snapping, which roads are connected) are in the file too. Only the turn restriction automaton is rebuilt on open.
 
 **3. Prepare the query.** A `Policy` is made from the mode, profile, trip context and live data. It answers access (may this mode use this arc, make this turn?) and costing (how long does it take, how much does it weigh?).
 
@@ -149,7 +149,10 @@ Most changes happen here. The modules, grouped by what they are for:
 
 - **Graph and storage**: the data structure everything else reads.
   - `lib.rs`: `Graph` and `GraphBuilder`, plus the basic types: `Coord` (longitude and latitude as integers in 1e-7 degrees, "E7"), `Mode`, `VertexId`, `SegmentId`, `ArcId`, and the table `Limits` and `Capacity`.
-  - `storage.rs`: reads and writes RR files (v3, plus readers for v2 and the old v1).
+  - `storage.rs`: writes and opens RR files (v4). `storage/old.rs` reads v1 to v3.
+  - `table.rs`: `Table`, a fixed-width table on the heap, in a scratch file (while building) or in a mapped graph file. Everything else sees a slice.
+  - `tags.rs`: `TagStore`, the interned tags of road classes and barriers, and the `FactsRef` view of one class.
+  - `arrange.rs`: numbers vertices and segments by place, so that a search touches few pages.
 - **Access and costing**: *access* decides which arcs and turns a mode may use; *costing* decides how long each takes and how much it weighs in the search.
   - `access.rs`: OSM access tags (`access::hierarchy`), barriers such as gates and kerbs, and `Tags::facts()`, the tags kept in the graph.
   - `condition.rs`: conditional tags (`access:conditional`, …) evaluated for one moment and one vehicle.
@@ -212,7 +215,7 @@ Most changes happen here. The modules, grouped by what they are for:
   - `Dockerfile` builds `quay.io/frozenbug/rustroute-viewer`. The production build uses Nitro (`nitro/vite` in `vite.config.ts`, as TanStack Start's hosting guide prescribes for Node), which writes a self-contained server to `.output/`; `npm start` runs it, and the image carries no `node_modules`. `.github/workflows/docker-viewer.yml` builds, tests and pushes it.
 - **`docs/`**: `policies.md` (profiles and rules), `directions.md` (steps), `lanes.md` (lane choice), `live.md`, `prediction.md`, `trips.md`, `serve.md`, `optimizer.md`, `scale.md` (measured memory and time, and the limits for bigger extracts).
 - **`schemas/`**: the schema 1 contracts for route, matrix and trip requests, errors, live feeds and typical speeds.
-- **`bench/`**: `measure.py` times builds and routes and asserts basic sanity, `astar_check.py` checks that A\* and Dijkstra agree, `export_check.py` checks exports against matrices.
+- **`bench/`**: `measure.py` times builds and routes and asserts basic sanity, `routing.py` measures route, matrix and load times and memory of a server and compares two runs, `astar_check.py` checks that A\* and Dijkstra agree, `export_check.py` checks exports against matrices.
 - **`examples/`**: request files, `live/bucharest.json` (a sample feed), `predict/bucharest-typical.json` (typical speeds), `trip/old-town.json` (park and walk), `export/shortest.py` (an independent Dijkstra over an export) and `ortools/vrp.py` (`mise run example:ortools`).
 - **`.github/workflows/`**: `ci.yml` runs `mise run check` and then `mise run smoke:monaco`; `docker.yml` builds the rustroute image and `docker-viewer.yml` the viewer image.
 
@@ -250,7 +253,7 @@ So never let a result depend on hash-map iteration order, thread timing or an un
 
 ### Performance
 
-- **Memory comes first.** The whole graph sits in memory in fixed-width tables. Romania has about 4 million arcs, Germany 55 million, the planet billions, so one extra byte per arc costs megabytes now and gigabytes later. Before adding data per arc or vertex, see if it can live per segment, per interned road class, in spare bits, or be read on demand from the shapes. `rustroute validate` shows how full each table is; read `docs/scale.md` before widening one.
+- **Memory comes first.** The graph is a set of fixed-width tables, mapped from the file and only fast while its pages stay in memory. Romania has about 4 million arcs, Germany 55 million, the planet billions, so one extra byte per arc costs megabytes now and gigabytes later. Before adding data per arc or vertex, see if it can live per segment, per interned road class, in spare bits, or be read on demand from the shapes. `rustroute validate` shows how full each table is; read `docs/scale.md` before widening one.
 - **The build streams.** It must stay within `--sort-mib` by spilling to disk, never by collecting everything in memory. (The budget covers the sort only, not the finished graph or queries.)
 - **A query only pays for what it explores.** Never add a pass over the whole graph per request. Work that is the same for many requests belongs in `Policy`, which `serve` builds once and shares (`Prebuilt`).
 - **Keep A\* admissible.** The potential assumes the fastest possible travel. So a preference must be a *penalty* on what is avoided (factor ≥ 1), never a *discount* on what is preferred. The bike's cycleway preference and the pedestrian's sidewalk preference work this way. Live data and predictions may only slow things down. `bench/astar_check.py` must show identical costs for A\* and Dijkstra.
@@ -308,10 +311,13 @@ Read the section for the part you are changing.
 
 ### Graph and storage
 
+- Vertices are numbered by place, and segments by the vertex they start from. Never read meaning into the order of IDs: look up OSM IDs through `node_order` and `way_order`, and break ties between roads by way and position (`Policy::origin`), not by segment ID.
 - The build sorts node references by node, then way, then position in the way. Turn restriction resolution relies on the resulting segments being grouped in ascending way ID order. Keep the original inclusive reference positions.
 - A segment's two arcs have IDs `2 * segment + reverse`. An all-zero speed row means that arc does not exist. Speeds are km/h for every mode. RR rows only say which arcs *could* exist; always ask `Graph::policy` for actual access, speeds and profile rules. Source stations always increase in OSM reference order.
-- RR v3 is little endian and ends with a CRC32 of everything before it. It equals v2 except that a vertex's pass byte also holds traffic lights and stop signs (`access::LIGHT`, `access::STOP`), decided at build time. Keep the v2 reader working, and the v1 reader for static routes. Validate input before indexing, keep publication atomic, and bump the format version for incompatible changes. Because publication writes a temporary file next to the target, `-o /dev/null` fails; write to a real directory.
-- `Facts` keeps a road class's tags as shared `(key, value)` pairs. `TagPool` interns them while a graph is built or opened and is dropped afterwards.
+- RR v4 is little endian: a page listing the sections, then each table as it is in memory, starting on a page of its own, with a CRC32 each. `open` checks only the first page and the small sections it decodes, so damage to a table shows up only in `Graph::verify` (`rustroute validate`). Row types are `Pod`: any bit pattern is a valid row, and `verify` checks that references stay inside their tables. Bump the version when a row or the meaning of a section changes. Never reuse a section number.
+- The file also holds results of the built-in rules (connected roads, the A* bounds). `Graph::default_rules` is a fingerprint of those rules, and an older graph falls back to working them out. Add any new constant that changes what a default policy allows or costs to that fingerprint.
+- Keep the v2 and v3 readers working, and the v1 reader for static routes. Keep publication atomic: a running server keeps the old file mapped, so a graph must be replaced by rename and never written in place. Because publication writes a temporary file next to the target, `-o /dev/null` fails; write to a real directory.
+- `TagStore` keeps every `(key, value)` pair once, in tables that can be mapped. Code reads tags through `FactsRef`, a small copyable view; `Facts` is the owned form for building and tests.
 - Never use rayon inside a `OnceLock` initialiser on the shared pool. The worker that initialises steals other jobs while it waits, and one of those can wait for the same lock forever. `Graph::index` builds on a pool of its own for this reason.
 - `GraphBuilder::with_limits` lowers table capacities for tests. A capacity error must name the table that overflowed. `validate` reports `capacity`. Read `docs/scale.md` before changing table widths.
 

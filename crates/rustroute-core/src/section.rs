@@ -6,7 +6,7 @@
 //! the rendering, rustroute only needs strip kinds, widths, turn values and the offset of
 //! the OSM line.
 
-use crate::access::Facts;
+use crate::access::FactsRef;
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -84,7 +84,7 @@ pub struct CrossSection {
     pub line_offset: f64,
 }
 
-struct Tags<'a>(&'a Facts);
+struct Tags<'a>(FactsRef<'a>);
 
 fn metres(value: &str) -> Option<f64> {
     value
@@ -100,7 +100,7 @@ type Lane = (Strip, Option<String>, Option<f64>);
 
 impl<'a> Tags<'a> {
     fn get(&self, key: &str) -> Option<&'a str> {
-        self.0.get(key).map(String::as_str)
+        self.0.get(key)
     }
     fn count(&self, key: &str) -> Option<usize> {
         self.get(key)?.parse::<u8>().ok().map(usize::from)
@@ -402,7 +402,7 @@ fn placement(parts: &[Part], oneway: Option<Direction>, t: &Tags<'_>) -> f64 {
 
 impl CrossSection {
     /// Read the strips of a road or path. `None` for areas, indoor ways and unknown kinds.
-    pub fn read(facts: &Facts) -> Option<Self> {
+    pub fn read(facts: FactsRef<'_>) -> Option<Self> {
         let t = Tags(facts);
         if t.get("area") == Some("yes") || t.get("indoor") == Some("yes") {
             return None;
@@ -593,7 +593,7 @@ mod tests {
                 .iter()
                 .map(|(k, x)| (k.clone(), x.as_str().unwrap().to_owned()))
                 .collect();
-            let s = CrossSection::read(&facts).unwrap();
+            let s = CrossSection::read(facts.view()).unwrap();
             let parts: Vec<serde_json::Value> = s
                 .parts
                 .iter()

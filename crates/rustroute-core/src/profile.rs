@@ -1,5 +1,5 @@
 //! Validated schema 1 profiles. Each bit in a match mask names one rule.
-use crate::{ArcId, Graph, Mode, access::Facts};
+use crate::{ArcId, Graph, Mode, access::FactsRef};
 use anyhow::{Context, Result, ensure};
 use geo::{Intersects, Line, Polygon, Validation};
 use serde::{Deserialize, Serialize};
@@ -106,7 +106,7 @@ enum Field {
     Zone,
 }
 
-pub(crate) fn facility(facts: &Facts) -> &'static str {
+pub(crate) fn facility(facts: FactsRef<'_>) -> &'static str {
     if facts.get("highway").is_some_and(|s| s == "cycleway") {
         return "cycleway";
     }
@@ -117,7 +117,7 @@ pub(crate) fn facility(facts: &Facts) -> &'static str {
         "cycleway:left",
         "cycleway:right",
     ] {
-        match facts.get(key).map(String::as_str) {
+        match facts.get(key) {
             Some("track" | "opposite_track") => return "track",
             Some("lane" | "opposite_lane") => lane = true,
             _ => (),
@@ -127,7 +127,7 @@ pub(crate) fn facility(facts: &Facts) -> &'static str {
 }
 
 impl Field {
-    fn value(self, facts: &Facts) -> Option<&str> {
+    fn value(self, facts: FactsRef<'_>) -> Option<&str> {
         let key = match self {
             Self::Highway => "highway",
             Self::Surface => "surface",
@@ -139,7 +139,7 @@ impl Field {
             Self::Facility => return Some(facility(facts)),
             Self::Way | Self::Turn | Self::Zone => return None,
         };
-        facts.get(key).map(String::as_str)
+        facts.get(key)
     }
 }
 
@@ -424,7 +424,7 @@ impl Program {
         Ok(())
     }
 
-    pub(super) fn class(&self, facts: &Facts) -> u64 {
+    pub(super) fn class(&self, facts: FactsRef<'_>) -> u64 {
         let mut mask = 0;
         for test in &self.tests {
             let matched = test.field.value(facts).map_or_else(

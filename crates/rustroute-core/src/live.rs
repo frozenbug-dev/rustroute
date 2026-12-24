@@ -477,7 +477,7 @@ fn unpaved(graph: &Graph, segment: SegmentId) -> bool {
         .and_then(|f| f.get("surface"))
         .is_some_and(|s| {
             matches!(
-                s.as_str(),
+                s,
                 "unpaved"
                     | "gravel"
                     | "fine_gravel"
@@ -503,31 +503,15 @@ fn covered(graph: &Graph, segment: SegmentId) -> bool {
 }
 
 impl Graph {
-    /// The importer groups segments by ascending way ID. A binary search
-    /// keeps matching a feed proportional to the affected ways.
+    /// Found by binary search, so matching a feed only costs what the affected ways cost.
     fn way_segments(&self, way: i64) -> impl Iterator<Item = (usize, &crate::Segment)> {
-        let segments = self.segments();
-        let range = if self.sorted_ways {
-            let start = segments.partition_point(|s| s.span.way < way);
-            let len = segments[start..].partition_point(|s| s.span.way == way);
-            start..start + len
-        } else {
-            0..segments.len()
-        };
-        range.filter_map(move |i| (segments[i].span.way == way).then_some((i, &segments[i])))
+        self.way_rows(way).map(|i| (i, &self.segments()[i]))
     }
 
     fn junction(&self, node: i64) -> Option<VertexId> {
-        let (sorted, extra) = self.vertices().split_at(self.sorted_nodes);
-        let i = sorted.partition_point(|v| v.node < node);
-        if sorted.get(i).is_some_and(|v| v.node == node) {
-            Some(VertexId(i as u32))
-        } else {
-            extra
-                .iter()
-                .position(|v| v.node == node)
-                .map(|j| VertexId((self.sorted_nodes + j) as u32))
-        }
+        crate::rows_with(self.vertices(), self.node_order.as_ref(), node, |v| v.node)
+            .next()
+            .map(|i| VertexId(i as u32))
     }
 
     /// Junction vertices of a way in reference order, with the arcs between them.
@@ -632,8 +616,11 @@ impl Graph {
 
     fn wet_segments(&self, bbox: [f64; 4]) -> Vec<SegmentId> {
         let rect = Rect::new((bbox[0], bbox[1]), (bbox[2], bbox[3]));
-        (0..self.segments().len())
-            .map(|i| SegmentId(i as u32))
+        // Only the segments near the box, so that rain in one city does not read a continent.
+        let mut near = Vec::new();
+        self.index().visit(self, bbox, |s| near.push(s));
+        near.sort_unstable();
+        near.into_iter()
             .filter(|&s| !covered(self, s))
             .filter(|&s| {
                 self.shape(s).windows(2).any(|w| {

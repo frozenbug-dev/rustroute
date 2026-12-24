@@ -290,7 +290,7 @@ mod tests {
                 .iter()
                 .map(|&(k, v)| (k.to_owned(), v.to_owned()))
                 .collect();
-            let class = b.add_class(facts).unwrap();
+            let class = b.add_class(&facts).unwrap();
             let span = Span {
                 way,
                 first: 0,

@@ -5,12 +5,9 @@ use super::{
 };
 use anyhow::{Context, Result, ensure};
 use osmpbf::{BlobDecode, BlobReader, Element, Way};
-use rustroute_core::{
-    ALL, Coord, Graph, GraphBuilder, Span, VertexId,
-    access::{Facts, Tags},
-};
+use rustroute_core::{ALL, Coord, Graph, GraphBuilder, Span, VertexId, access::Tags};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
@@ -43,7 +40,6 @@ fn unpack(value: i64) -> Coord {
 struct Import<'a> {
     nodes: Sort<'a, 4>,
     builder: GraphBuilder,
-    classes: HashMap<Facts, u32>,
     restrictions: Vec<Raw>,
     stats: SpillStats,
 }
@@ -57,7 +53,7 @@ impl Import<'_> {
                 self.builder.diagnostics.conditional_objects += 1;
             }
             if tags.contextual() {
-                self.builder.contextual_node(id, tags.facts());
+                self.builder.contextual_node(id, &tags.facts())?;
             }
             // A control keeps its node as a vertex, since it is no longer a plain `ALL`.
             tags.pass() | tags.controls()
@@ -74,21 +70,11 @@ impl Import<'_> {
             self.builder.diagnostics.conditional_objects += 1;
         }
         let facts = tags.facts();
-        let class = if let Some(&class) = self.classes.get(&facts) {
-            class
-        } else {
-            let (class, facts) = if tags.potential().is_some() {
-                let id = self.builder.add_class(facts)?;
-                (id, self.builder.class_facts(id).expect("new class").clone())
-            } else {
-                (0, facts)
-            };
-            self.classes.insert(facts, class);
-            class
+        let class = match self.builder.find_class(&facts) {
+            Some(class) => class,
+            None if tags.potential().is_some() => self.builder.add_class(&facts)?,
+            None => return Ok(()),
         };
-        if class == 0 {
-            return Ok(());
-        }
         ensure!(w.id() != NODE, "unsupported way ID");
         let attrs = i64::from(class);
         let refs = w.refs().collect::<Vec<_>>();
@@ -299,17 +285,14 @@ pub fn build(path: &Path, options: &BuildOptions<'_>) -> Result<Graph> {
     let sort = options.sort_bytes / 2;
     let mut import = Import {
         nodes: Sort::new(dir.path(), sort),
-        builder: GraphBuilder::default(),
-        classes: HashMap::new(),
+        builder: GraphBuilder::new_in(dir.path())?,
         restrictions: vec![],
         stats: SpillStats::default(),
     };
     import.read(path)?;
-    drop(import.classes);
     let Import {
         nodes,
         mut builder,
-        classes: _,
         restrictions,
         mut stats,
     } = import;
@@ -325,6 +308,7 @@ pub fn build(path: &Path, options: &BuildOptions<'_>) -> Result<Graph> {
         "no routable segments in input"
     );
     restriction::resolve(&mut graph, &restrictions)?;
+    let graph = graph.optimize()?;
     let d = graph.diagnostics();
     tracing::info!(
         elapsed = ?start.elapsed(), runs = stats.runs,

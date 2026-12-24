@@ -292,11 +292,14 @@ fn checked_reader_rejects_bad_graphs() {
         fs::write(&file, &data[..size]).unwrap();
         assert!(Graph::open(&file).is_err());
     }
-    for i in [0, 8, 35, 76, data.len() - 1] {
+    // Opening checks the page that lists the sections and what it decodes. The tables are only
+    // read when a query needs them, so finding damage there takes a full check.
+    for i in [0, 8, 35, 76, 4100, data.len() - 1] {
         let mut bad = data.clone();
         bad[i] ^= 0xff;
         fs::write(&file, bad).unwrap();
-        assert!(Graph::open(&file).is_err());
+        assert!(Graph::verify(&file).is_err());
+        assert!(Graph::open(&file).is_err() || i == data.len() - 1);
     }
 }
 

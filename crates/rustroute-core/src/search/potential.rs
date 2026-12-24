@@ -1,12 +1,12 @@
 //! Lower bounds for A*, including rounding on short segments and ordered waypoints.
 
 use super::{Coord, Graph, Policy, Position, State, VertexId};
-use crate::Speeds;
-use crate::access::{self, Facts, GRANTED_KPH, Tags};
+use crate::access::{self, GRANTED_KPH, Tags};
+use crate::tags::TagStore;
 
 /// A short segment may cost less than the straight-line estimate after rounding.
 /// Store just the sum of those deficits per mode, shared by every policy.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Bounds {
     top_kph: u8,
     deficit_mm: u64,
@@ -16,17 +16,15 @@ pub(crate) struct Bounds {
 const SCALE_PERCENT: u64 = 98;
 
 impl Bounds {
-    pub(crate) fn build(segments: &[crate::Segment], classes: &[(Facts, Speeds)]) -> [Self; 3] {
+    pub(crate) fn build(segments: &[crate::Segment], classes: &TagStore) -> [Self; 3] {
         // Speed rows are fixed when the graph is built, but policies read speeds from the tags
         // with the current rules. Take the faster of both, so a graph built before a speed was
         // raised still gets an admissible potential.
         let classes: Vec<[u8; 3]> = classes
             .iter()
-            .map(|(facts, stored)| {
+            .map(|facts| {
                 let now = Tags(&access::pairs(facts)).potential().unwrap_or_default();
-                std::array::from_fn(|m| {
-                    stored[0][m].max(stored[1][m]).max(now[0][m]).max(now[1][m])
-                })
+                std::array::from_fn(|m| now[0][m].max(now[1][m]))
             })
             .collect();
         let fastest = |s: &crate::Segment, m: usize| {

@@ -78,7 +78,7 @@ mod tests {
                 .chain(&[("highway", "primary")])
                 .map(|&(k, v)| (k.to_owned(), v.to_owned()))
                 .collect();
-            let class = b.add_class(facts).unwrap();
+            let class = b.add_class(&facts).unwrap();
             let span = Span {
                 way: i as i64 + 1,
                 first: 0,
