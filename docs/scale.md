@@ -1,6 +1,6 @@
 # Scale
 
-rustroute keeps a graph in fixed-width tables that are mapped from the graph file, so a graph can be larger than the memory of the machine that serves it. This page records what was measured, where the tables stand, and what to expect for the planet. Europe has been built and served on a 61 GiB machine, and served within 6 GiB. The planet has **not** been built: its figures are projections from Europe.
+rustroute keeps a graph in fixed-width tables that are mapped from the graph file, so a graph can be larger than the memory of the machine that serves it. This page records what was measured and where the tables stand. Europe and the whole planet have been built and served on a 61 GiB machine, and served within 6 and 8 GiB.
 
 ## Europe
 
@@ -111,26 +111,44 @@ Cars later gave this sharing up. Turns, traffic lights and the ban on turning ba
 
 `rustroute validate` reports each table's use against its limit (`capacity`). Germany uses 2.7 % of the shape point table and 0.5 % of the vertex table.
 
-## Planet projection
+## Planet
 
-Scaled linearly from Europe by PBF size (about 86 GB, 2.4 times Europe). Road density and tagging differ by region, so treat these as orders of magnitude.
+The whole OpenStreetMap planet (96.2 GB PBF of 10 December 2026), built and served on the same machine as Europe: 32 threads, 61 GiB of memory, one NVMe disk, swap disabled. This graph was built before ferries were added.
 
-| | Planet | Limit |
+| Build | |
+|---|---|
+| Time | 1 h 41 min, sort budget 6 GiB |
+| Memory | 29 GiB private at the peak; fits in 40 GiB, of which the kernel can drop the rest |
+| Temporary data written | 1.16 TB |
+| Graph file | 92.1 GB, of which 14.0 GB are the ways through cells |
+| `rustroute validate` | 27 s, no errors |
+
+| Table | Planet | Limit | Used |
+|---|---|---|---|
+| Shape points | 3.11 B | 4.29 B (u32) | 72 % |
+| Arcs | 1.07 B | 4.29 B (u32) | 25 % |
+| Segments | 538 M | 2.15 B (2³¹) | 25 % |
+| Vertices | 416 M | 4.29 B (u32) | 10 % |
+| Road classes | 32.1 M | 4.29 B (u32) | 0.7 % |
+
+| Warm server, median | Within 48 GB | Within 8 GB |
 |---|---|---|
-| Shape points | 2.4 B | 4.29 B (u32) |
-| Arcs | 0.89 B | 4.29 B (u32) |
-| Segments | 0.45 B | 2.15 B (2³¹) |
-| Vertices | 0.35 B | 4.29 B (u32) |
-| Build time | ≈70 min | |
-| Temporary data written | ≈850 GB | |
-| Graph file | ≈78 GB | |
-| Server private memory | ≈1–2 GiB plus running searches | |
+| Ready | 1.2 s | 1.3 s |
+| Car, 2–5 km | 1.0 ms | 1.1 ms |
+| Car, 250–400 km | 8 ms | 8 ms |
+| Car, 500–800 km | 10 ms | 10 ms |
+| Car, 1,000–1,500 km | 19 ms | 20 ms |
+| Car, 2,000–3,500 km | 36 ms | 36 ms |
+| Car, 5,000–9,000 km | 105 ms | 110 ms |
+| Car matrix in one city, 10×10 / 30×30 / 100×100 | 4.3 / 183 / 456 ms | 3.6 / 165 / 452 ms |
 
-What follows:
+Both runs gave the same answers. The server's private memory stayed between 1.0 and 1.3 GB; the rest is the cached part of the graph file, 17 GB in the first run and 5 GB in the second. With 8 GB and nothing cached, the first request in an area took 83 ms in the median, 1.3 s for the slowest 5 % and 4.8 s at worst. Twelve routes in Australia and Africa of up to 5,252 km cost exactly the same with plain Dijkstra, which settled 191 M states from Aswan to Kampala against 2,339.
 
-- **The tables fit the planet.** Shape points come nearest, at a little over half of u32. The capacity errors name the table that overflows, and a core test exercises every limit with tiny artificial values.
-- **Serving it should not need a large machine.** The graph would not fit in the memory of a 64 GB machine, but Europe is served well from a fifth of its size. More memory means fewer requests that wait for the disk.
-- **Building it is untested.** The tables grow in scratch files, but the list of roads per junction and the network that is cut into cells are in memory, which was not measured apart from the cached files. Expect to need 64 GB or more.
+What to know:
+
+- **Shape points fill up first.** At 72 % of u32 there is room for the network to grow by about a third. The capacity errors name the table that overflows, and a core test exercises every limit with tiny artificial values.
+- **A few cells have no stored ways.** Crossing a cell can cost more than u32 holds (4,295 km in millimetres). Six of the coarser cells, in eastern Siberia, Tibet, Mongolia, Sudan, Angola and Australia, are too wide for at least one mode, so searches leap over the finer cells inside them instead.
+- **Requests with their own profile, trip context or departure time follow every road**, as in Europe. Set `serve --search-memory-mib`.
 - **Spatial shards** are only needed to spread one graph over several machines. None of this exists yet.
 
 ## Reproduce
@@ -139,6 +157,10 @@ What follows:
 curl -fL -o data/in/europe.osm.pbf https://download.geofabrik.de/europe-latest.osm.pbf
 /usr/bin/time -v target/release/rustroute build data/in/europe.osm.pbf -o data/out/europe.rr --sort-mib 3072   # needs a few hundred GB of free disk
 python3 bench/routing.py data/out/europe.rr --memory-max 45G --short 16 --long 6 --matrices 1 --load 40 --repeat 2
+
+curl -fL -o data/in/planet.osm.pbf https://planet.openstreetmap.org/pbf/planet-latest.osm.pbf   # a mirror is kinder and faster
+/usr/bin/time -v target/release/rustroute build data/in/planet.osm.pbf -o data/out/planet.rr --sort-mib 6144   # needs about 1.5 TB of free disk
+python3 bench/routing.py data/out/planet.rr --memory-max 48G --short 20 --matrices 3 --slow-modes-km 9000
 
 curl -fL -o data/in/germany.osm.pbf https://download.geofabrik.de/europe/germany-latest.osm.pbf
 /usr/bin/time -v target/release/rustroute build data/in/germany.osm.pbf -o data/out/germany.rr --sort-mib 2048
