@@ -18,7 +18,7 @@ use rustroute_core::{
     predict::PredictionReport,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     fs::File,
     io::{self, Read},
@@ -317,7 +317,7 @@ fn route(args: &RouteArgs) -> Result<()> {
         revision: args.live.live_revision,
     };
     let explain = args.explain || request.explain;
-    let response = answer(
+    answer(
         &graph,
         request,
         live,
@@ -328,8 +328,8 @@ fn route(args: &RouteArgs) -> Result<()> {
             sources,
         },
         None,
-    )?;
-    publish(args, &response).context(Failure::OutputError)
+        |response| publish(args, response).context(Failure::OutputError),
+    )
 }
 
 /// Per-call settings that are not part of the schema 1 request.
@@ -340,14 +340,16 @@ pub(super) struct Options {
     pub sources: Sources,
 }
 
-/// Answer one schema 1 route request against an open graph. Shared by the CLI and server.
-pub(super) fn answer(
+/// Encode while the response can still borrow the route, policy and request. The CLI writes
+/// directly to its output and the server fills the HTTP body on the search worker.
+pub(super) fn answer<T>(
     graph: &Graph,
     mut request: Request,
     live: Option<Arc<Live>>,
     options: &Options,
     cached: Option<&Prebuilt>,
-) -> Result<Value> {
+    encode: impl FnOnce(&Response<'_>) -> Result<T>,
+) -> Result<T> {
     ensure!(request.schema == 1, "unsupported request schema");
     let builtin = request.profile.is_none()
         && request.context == TripContext::default()
@@ -394,11 +396,16 @@ pub(super) fn answer(
         )
         .context(Failure::SearchError)?
         .into_iter()
-        .map(|route| Routed {
-            lanes: request.lanes.then(|| policy.lane_path(&route)),
-            steps: request.steps.then(|| policy.directions(&route)),
-            speed_limits: policy.speed_limits(&route),
-            route,
+        .map(|route| {
+            let steps = request.steps.then(|| policy.directions(&route));
+            Routed {
+                lanes: request
+                    .lanes
+                    .then(|| policy.lane_path_with_steps(&route, steps.as_deref())),
+                steps,
+                speed_limits: policy.speed_limits(&route),
+                route,
+            }
         })
         .collect();
     let joined = join(legs);
@@ -443,7 +450,7 @@ pub(super) fn answer(
         live: report,
         settled: joined.settled,
     };
-    Ok(serde_json::to_value(&response)?)
+    encode(&response)
 }
 
 /// One leg as routed, with its lanes and steps when asked for and a car's speed limits.
@@ -551,7 +558,7 @@ fn join(legs: Vec<Routed>) -> Joined {
     out
 }
 
-fn publish(args: &RouteArgs, response: &Value) -> Result<()> {
+fn publish(args: &RouteArgs, response: &Response<'_>) -> Result<()> {
     if let Some(output) = &args.output {
         protect(&args.graph, output)?;
         for path in [&args.request, &args.profile, &args.context]

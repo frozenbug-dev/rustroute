@@ -193,7 +193,7 @@ impl IntoResponse for ApiError {
     }
 }
 
-type Answer = Result<Json<Value>, ApiError>;
+type Answer<T = Json<Value>> = Result<T, ApiError>;
 
 /// Read the whole body within the read timeout and the size limit.
 async fn read_body(state: &AppState, headers: &HeaderMap, body: Body) -> Result<Bytes, ApiError> {
@@ -252,9 +252,15 @@ fn deadline(state: &AppState, query: Option<&str>) -> Duration {
 
 /// Run a search on the blocking pool once a worker is free, with a deadline counted from
 /// when the request arrived and the snapshot pinned at that moment.
-async fn search<F>(state: &Arc<AppState>, started: Instant, timeout: Duration, work: F) -> Answer
+async fn search<T, F>(
+    state: &Arc<AppState>,
+    started: Instant,
+    timeout: Duration,
+    work: F,
+) -> Answer<T>
 where
-    F: FnOnce(&AppState, &Cancel, &Prebuilt) -> Result<Value> + Send + 'static,
+    T: Send + 'static,
+    F: FnOnce(&AppState, &Cancel, &Prebuilt) -> Result<T> + Send + 'static,
 {
     let prebuilt = state.pin();
     let permit = Arc::clone(&state.searches)
@@ -279,7 +285,7 @@ where
             format!("search failed: {e}"),
         )
     })?;
-    result.map(Json).map_err(|e| ApiError::from_answer(&e))
+    result.map_err(|e| ApiError::from_answer(&e))
 }
 
 /// Server health and readiness.
@@ -355,7 +361,7 @@ async fn route_handler(
     RawQuery(query): RawQuery,
     headers: HeaderMap,
     body: Body,
-) -> Answer {
+) -> Answer<Response> {
     let started = Instant::now();
     let timeout = deadline(&state, query.as_deref());
     let request: route::Request = read_json(&state, &headers, body).await?;
@@ -371,9 +377,11 @@ async fn route_handler(
                 sources: state.sources.clone(),
             },
             Some(prebuilt),
+            |response| Ok(serde_json::to_vec(response)?),
         )
     })
     .await
+    .map(|body| ([(header::CONTENT_TYPE, "application/json")], body).into_response())
 }
 
 /// Matrix
@@ -415,6 +423,7 @@ async fn matrix_handler(
             Some(prebuilt),
             &state.sources,
         )
+        .map(Json)
     })
     .await
 }
@@ -451,7 +460,7 @@ async fn trip_handler(
     let timeout = state.timeout;
     search(&state, started, timeout, move |state, cancel, prebuilt| {
         trip::answer(state.graph, request, prebuilt.live.as_ref(), cancel)
-            .map(|(response, _)| response)
+            .map(|(response, _)| Json(response))
     })
     .await
 }

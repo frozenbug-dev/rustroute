@@ -63,7 +63,7 @@ A published feed is merged into the current revision exactly as `rustroute live 
 ## Limits and shutdown
 
 - Every request except CORS preflights and `/openapi.json` takes one of `--workers` + `--queue` slots (by default the available parallelism plus 32) from the moment its headers arrive until it is answered. When none is free the server answers 503 at once rather than letting latency grow.
-- At most `--workers` searches run at once, on tokio's blocking pool; the other admitted requests wait for one to finish.
+- At most `--workers` searches run at once on Tokio's blocking pool. A `/route` worker also encodes the response directly into JSON before releasing its slot. Other admitted requests wait for a free worker.
 - Every route and matrix search runs under `--timeout-ms` (10 s), counted from when the request arrived. A request may ask for less with `?timeout_ms=`. The search checks its deadline at the first settled state and then every 4,096, so a cancelled search stops within a few milliseconds. Trip searches do not check the deadline yet.
 - All running searches together may use `--search-memory-mib` (8,192 MiB) for the roads they have looked at. A search that needs more stops with 503 `search_too_large`, instead of taking the server down. Only requests with their own `profile`, `context` or `depart_at` come near the limit: they follow every road, and a stop that cannot be reached then makes them look at a whole continent.
 - A client has `--read-timeout-ms` (5 s) to send its body. Connections are kept alive between requests.
@@ -88,6 +88,12 @@ A policy compiles the profile's rules over every road class, and on Romania this
 | Server ready | 0.05 s after start |
 
 ## Acceleration
+
+### Route responses
+
+When a request asks for both `steps` and `lanes`, car lane selection reuses the turn instructions for each leg, including fork directions and roundabout exits. Asking for lanes alone gives the same lane choices. The CLI and server serialize the route directly, so JSON object keys can appear in a different order than in older releases.
+
+To measure requests like the viewer's, run `python3 bench/routing.py data/out/romania.rr --guidance --long 30 --repeat 5 --load 0`. Use the same options with `-o before.json` and then `--compare before.json`. The comparison times only requests that succeeded in both runs.
 
 ### Leaping over cells
 

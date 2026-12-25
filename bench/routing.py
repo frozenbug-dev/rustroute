@@ -157,8 +157,11 @@ class Server:
         self.process.wait()
 
 
-def request(mode, pair):
-    return {"schema": 1, "mode": mode, "locations": pair, "radius_m": 500, "connected": True}
+def request(mode, pair, guidance=False):
+    body = {"schema": 1, "mode": mode, "locations": pair, "radius_m": 500, "connected": True}
+    if guidance:
+        body.update(steps=True, lanes=True)
+    return body
 
 
 def percentile(values, share):
@@ -186,18 +189,20 @@ def measure(server, body, path, repeat):
 def run(args):
     cities = AREAS[args.area]
     server = Server(args)
-    report = {"graph": args.graph, "area": args.area, "ready_s": round(server.ready_s, 2),
+    report = {"graph": args.graph, "area": args.area, "guidance": args.guidance,
+              "ready_s": round(server.ready_s, 2),
               "memory": {"ready": server.memory()}, "routes": {}, "matrices": {}, "load": {}}
     try:
         for mode in args.modes.split(","):
             # The first connected route of a mode pays for finding what is connected.
-            server.ask("/route", request(mode, pairs(cities, 2, 5, 1, random.Random(0))[0]))
+            warmup = pairs(cities, 2, 5, 1, random.Random(0))[0]
+            server.ask("/route", request(mode, warmup, args.guidance))
             for name, low, high in BANDS:
                 if mode != "car" and high > args.slow_modes_km:
                     continue
                 count = args.short if high <= 150 else args.long
                 rng = random.Random(f"{args.seed} {mode} {name}")
-                rows = [measure(server, request(mode, p), "/route", args.repeat)
+                rows = [measure(server, request(mode, p, args.guidance), "/route", args.repeat)
                         for p in pairs(cities, low, high, count, rng)]
                 if rows:
                     report["routes"][f"{mode} {name}"] = rows
@@ -215,7 +220,8 @@ def run(args):
             report["matrices"][f"{size}x{size}"] = rows
             show(f"matrix {size}x{size}", rows)
         report["memory"]["matrices"] = server.memory()
-        load(server, cities, args, report)
+        if args.load:
+            load(server, cities, args, report)
         report["memory"]["load"] = server.memory()
     finally:
         server.stop()
@@ -226,7 +232,7 @@ def load(server, cities, args, report):
     """Requests per second from many clients at once."""
     for name, low, high in BANDS[:1] + BANDS[3:4]:
         rng = random.Random(f"{args.seed} load {name}")
-        bodies = [request("car", p) for p in pairs(cities, low, high, args.load, rng)]
+        bodies = [request("car", p, args.guidance) for p in pairs(cities, low, high, args.load, rng)]
         for clients in (1, 8, 32):
             started = time.monotonic()
             with concurrent.futures.ThreadPoolExecutor(clients) as pool:
@@ -256,6 +262,8 @@ def show(name, rows):
 
 def compare(old, new):
     """Print both runs side by side. Costs must match wherever both found an answer."""
+    if old.get("guidance", False) != new["guidance"]:
+        sys.exit("use the same --guidance setting for both runs")
     different = 0
     print("\n| | Before p50 / p95 | After p50 / p95 | Faster (p50) |\n|---|---|---|---|")
     for kind in ("routes", "matrices"):
@@ -268,11 +276,18 @@ def compare(old, new):
             # The other run may have given up where this one answers, but never the reverse.
             lost = [b["error"] for a, b in zip(before, rows) if "cost" in a and "error" in b]
             different += len(lost)
-            cell = lambda rs: (f"{percentile([r['ms'] for r in rs], .5):.1f} / "
-                               f"{percentile([r['ms'] for r in rs], .95):.1f} ms"
-                               + (f" ({n} gave up)" if (n := sum(r.get('error') in ('cancelled', 'server_killed') for r in rs)) else ""))
-            speed = percentile([r["ms"] for r in before], .5) / percentile([r["ms"] for r in rows], .5)
-            print(f"| {name} | {cell(before)} | {cell(rows)} | {speed:.1f}x |")
+            # Fast snap failures and slow timeouts both skew the comparison. Time only
+            # requests that returned a result in both runs.
+            times = [[pair[i]["ms"] for pair in both] for i in (0, 1)]
+            cells = []
+            for samples, run_rows in zip(times, (before, rows)):
+                cell = (f"{percentile(samples, .5):.1f} / {percentile(samples, .95):.1f} ms"
+                        if samples else "—")
+                gave_up = sum(r.get("error") in ("cancelled", "server_killed") for r in run_rows)
+                cells.append(cell + (f" ({gave_up} gave up)" if gave_up else ""))
+            speed = (f"{percentile(times[0], .5) / percentile(times[1], .5):.1f}x"
+                     if both else "—")
+            print(f"| {name} | {cells[0]} | {cells[1]} | {speed} |")
     for name, row in new["load"].items():
         if name in old["load"]:
             print(f"| {name} | {old['load'][name]['per_s']}/s | {row['per_s']}/s | "
@@ -294,6 +309,7 @@ def main():
     p.add_argument("--bin", default="target/release/rustroute")
     p.add_argument("--area", choices=AREAS, help="default: from the graph's file name")
     p.add_argument("--modes", default="car,bike,walk")
+    p.add_argument("--guidance", action="store_true", help="request steps and lanes like the viewer")
     p.add_argument("--short", type=int, default=30, help="routes per band up to 150 km")
     p.add_argument("--long", type=int, default=12, help="routes per band beyond that")
     p.add_argument("--slow-modes-km", type=float, default=150, help="longest band for bike and walk")

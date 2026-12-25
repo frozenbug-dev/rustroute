@@ -38,6 +38,20 @@ What to watch for:
 - **Use a fast local disk.** With less memory than the graph file, the first request in an area waits for the disk.
 - **`connected` ignores one-way streets.** A point can snap to a street that belongs to the network but that a car cannot legally leave or reach, which gives `no_path`.
 
+## Romania route responses
+
+With direct JSON encoding and shared directions, the warm server returned the same parsed JSON for 624 requests across car, bike and walk, including 68 errors. The table shows median HTTP latency for car routes with steps and lanes on the same Romania graph. Each distance band has 30 point pairs from `bench/routing.py` with seed 1. Distances are straight-line and only successful pairs contribute to the timings.
+
+| Distance | Successful pairs | Before | After | Keep-alive before | Keep-alive after |
+|---|---:|---:|---:|---:|---:|
+| 2–5 km | 28 | 2.68 ms | 2.63 ms | 1.95 ms | 1.69 ms |
+| 20–40 km | 19 | 8.06 ms | 8.37 ms | 4.97 ms | 4.26 ms |
+| 80–150 km | 28 | 25.82 ms | 22.57 ms | 15.90 ms | 13.42 ms |
+| 250–400 km | 30 | 50.83 ms | 47.62 ms | 29.40 ms | 25.35 ms |
+| 500–800 km | 29 | 99.67 ms | 92.16 ms | 53.68 ms | 46.06 ms |
+
+The first comparison used [the routing benchmark with guidance](serve.md#route-responses), which opens a connection for each request and takes the median of five repeats. The second alternated release binaries for six repeats per pair on persistent connections, pinning both servers to the same CPU core and the client to another core. Both timed through reading the response body and excluded client JSON parsing. The timings measure one client at a time.
+
 ## Romania, before and after
 
 The first round of the December 2026 memory work, before graphs were mapped, measured on the same graph. The graph file, 120 routes with steps and lanes, 60 matrices and a park-and-walk trip were identical before and after.

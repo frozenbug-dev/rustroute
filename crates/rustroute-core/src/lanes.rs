@@ -13,7 +13,7 @@ mod walk;
 use serde::Serialize;
 
 use crate::access::{FactsRef, hierarchy};
-use crate::guidance::{modifier, signed, tiers};
+use crate::guidance::{Step, modifier, signed, tiers};
 use crate::section::{CrossSection, Direction, Strip};
 use crate::{ArcId, Coord, Mode, Policy, Route};
 use streets::Streets;
@@ -336,8 +336,14 @@ impl Policy<'_> {
     }
 
     /// Choose a strip for every traversal of a route found by this policy.
-    #[allow(clippy::too_many_lines)] // One Viterbi pass plus geometry; splitting hides the flow.
     pub fn lane_path(&self, route: &Route) -> LanePath {
+        self.lane_path_with_steps(route, None)
+    }
+
+    /// Like [`Self::lane_path`], reusing [`Self::directions`] for this same route and policy
+    /// when available. Step indices must still refer to this leg's own geometry.
+    #[allow(clippy::too_many_lines)] // One Viterbi pass plus geometry; splitting hides the flow.
+    pub fn lane_path_with_steps(&self, route: &Route, steps: Option<&[Step]>) -> LanePath {
         let graph = self.graph;
         let n = route.trace.len();
         if n == 0 {
@@ -384,10 +390,14 @@ impl Policy<'_> {
             .collect();
         // First traversal after the ring that traversal i is on or about to enter.
         let ring_exit = |i: usize| (i + 1..n).find(|&k| !ring[k]);
-        let steps = if self.mode == Mode::Car && n > 1 {
-            self.directions(route)
-        } else {
-            vec![]
+        let computed;
+        let steps = match (self.mode, n, steps) {
+            (Mode::Car, 2.., Some(steps)) => steps,
+            (Mode::Car, 2.., None) => {
+                computed = self.directions(route);
+                &computed
+            }
+            _ => &[],
         };
         // The movement guidance announces at each manoeuvre junction (a fork's "keep right"
         // rather than its near-straight angle), so lane choice and lane hints agree.

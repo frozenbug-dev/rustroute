@@ -194,18 +194,10 @@ fn answers_equal_the_cli_and_errors_map_to_status_codes() {
         .unwrap();
     assert!(cli.status.success());
     let cli: Value = serde_json::from_slice(&cli.stdout).unwrap();
-    let (status, served) = server.call("POST", "/route", BIKE);
+    let (status, headers, served) = server.exchange("POST", "/route", BIKE, "");
     assert_eq!(status, 200, "{served}");
-    for field in [
-        "duration_ms",
-        "distance_mm",
-        "weight",
-        "geometry",
-        "snaps",
-        "trace",
-    ] {
-        assert_eq!(served[field], cli[field], "{field}");
-    }
+    assert!(headers.contains("content-type: application/json"));
+    assert_eq!(served, cli);
 
     let matrix = json!({"schema": 1, "mode": "bike", "radius_m": 5, "stop_behavior": "reset_at_service",
         "stops": [{"id": "a", "location": [0, 0]}, {"id": "b", "location": [0.002, 0]}]});
@@ -240,6 +232,36 @@ fn answers_equal_the_cli_and_errors_map_to_status_codes() {
     let unreachable = r#"{"schema":1,"mode":"car","locations":[[0,0],[5,5]],"radius_m":5}"#;
     let (status, body) = server.call("POST", "/route", unreachable);
     assert_eq!(status, 422, "{body}");
+}
+
+#[test]
+fn requesting_steps_and_lanes_together_matches_each_section_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(&graph(dir.path()), &[]);
+    // The car needs the announced roundabout exit and fork for lane selection.
+    for mode in ["car", "bike", "walk"] {
+        let route = |steps: bool, lanes: bool| {
+            let request = json!({"schema": 1, "mode": mode, "radius_m": 5,
+                "locations": [[0.2, 0], [0.217, 0.0005]], "steps": steps, "lanes": lanes});
+            let (status, body) = server.call("POST", "/route", &request.to_string());
+            assert_eq!(status, 200, "{body}");
+            body
+        };
+        let both = route(true, true);
+        assert!(both["legs"][0]["steps"].is_array());
+        assert!(both["lanes"]["traversals"].is_array());
+        for (steps, lanes) in [(true, false), (false, true), (false, false)] {
+            let mut expected = both.clone();
+            let fields = expected.as_object_mut().unwrap();
+            if !steps {
+                fields.remove("legs");
+            }
+            if !lanes {
+                fields.remove("lanes");
+            }
+            assert_eq!(route(steps, lanes), expected, "{mode}");
+        }
+    }
 }
 
 #[test]

@@ -286,6 +286,7 @@ fn transfer_points(transfers: &[Transfer], vot: Option<f64>) -> Result<Vec<Trans
 }
 
 fn leg<'a>(route: &'a Route, mode: Mode, policy: &Policy<'_>, request: &Request) -> Leg<'a> {
+    let steps = request.steps.then(|| policy.directions(route));
     Leg {
         mode,
         weight: route.weight,
@@ -294,8 +295,10 @@ fn leg<'a>(route: &'a Route, mode: Mode, policy: &Policy<'_>, request: &Request)
         geometry: json!({"type": "LineString", "coordinates": route.geometry}),
         trace: &route.trace,
         speed_limits: policy.speed_limits(route),
-        steps: request.steps.then(|| policy.directions(route)),
-        lanes: request.lanes.then(|| policy.lane_path(route)),
+        lanes: request
+            .lanes
+            .then(|| policy.lane_path_with_steps(route, steps.as_deref())),
+        steps,
     }
 }
 
