@@ -179,7 +179,18 @@ impl<'a> Tags<'a> {
         self.0.iter().any(|t| t.0.ends_with(":conditional"))
     }
 
+    /// Whether this is a roundabout tagged `roundabout=yes` alone, an old spelling that some
+    /// mappers still use for `junction=roundabout`.
+    fn misspelt_roundabout(self) -> bool {
+        self.get("roundabout") == Some("yes") && self.get("junction").is_none()
+    }
+
+    /// The tags kept in the graph.
     pub fn facts(self) -> Facts {
+        // Spelt the usual way here, so that access, guidance and lanes need to know only one.
+        let roundabout = self
+            .misspelt_roundabout()
+            .then(|| ("junction".to_owned(), "roundabout".to_owned()));
         let ferry = self.ferry();
         self.0
             .iter()
@@ -233,6 +244,7 @@ impl<'a> Tags<'a> {
                     )
             })
             .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+            .chain(roundabout)
             .collect()
     }
 
@@ -833,6 +845,21 @@ mod tests {
             Tags(&[("highway", "motorway")]).speeds(),
             Some([[104, 0, 0], [0; 3]])
         );
+    }
+
+    #[test]
+    fn a_roundabout_spelt_the_old_way_is_kept_as_a_junction() {
+        let kept = |tags: &[(&str, &str)]| {
+            let facts = Tags(tags).facts();
+            facts.view().get("junction").map(str::to_owned)
+        };
+        let road = ("highway", "secondary");
+        let old = ("roundabout", "yes");
+        assert_eq!(kept(&[road, old]).as_deref(), Some("roundabout"));
+        assert_eq!(kept(&[road, ("roundabout", "no")]), None);
+        // The usual tag says more precisely what it is.
+        let circular = kept(&[road, old, ("junction", "circular")]);
+        assert_eq!(circular.as_deref(), Some("circular"));
     }
 
     #[test]
