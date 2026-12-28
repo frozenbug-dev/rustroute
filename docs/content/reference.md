@@ -4,6 +4,8 @@ title: Route requests and responses
 
 Send a JSON body to `POST /route` or pass the same file to `rustroute route GRAPH --request FILE`.
 
+[How routes work](/concepts#routes)
+
 ## Request
 
 | Field | Meaning |

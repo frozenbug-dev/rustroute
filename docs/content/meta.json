@@ -2,11 +2,11 @@
   "pages": [
     "index",
     "quick-start",
+    "---Concepts---",
+    "concepts", "conditions", "routing", "lanes", "scale",
     "---How-to guides---",
     "serve", "customize", "optimizer", "trips", "live", "prediction",
     "---Reference---",
-    "external:[Scalar API reference](/reference.html)", "http", "reference", "directions", "policies", "cli", "maps", "exports",
-    "---Explanation---",
-    "routing", "lanes", "scale"
+    "external:[Scalar API reference](/reference.html)", "http", "reference", "directions", "policies", "cli", "maps", "exports"
   ]
 }

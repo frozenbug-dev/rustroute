@@ -5,6 +5,8 @@ description: Compare parking options by the cost of the whole journey.
 
 Supply the car parks you want to compare. Rustroute plans the drive and the walk for each available option. Your application supplies prices and availability.
 
+[How trips work](/concepts#trips)
+
 ## Set the trade-offs
 
 Choose a value of time in the same currency as the parking fees. At 30 per hour, a fee of 5 counts like ten extra minutes when ranking candidates. Only actual parking time adds to the trip duration.

@@ -5,6 +5,8 @@ description: Build a travel-time matrix for a dispatch or delivery planner.
 
 Use a matrix when the visit order is still open. If the order is fixed and the vehicle passes through each point without stopping, send one [route request](/reference) with all the points.
 
+[How matrices work](/concepts#matrices)
+
 ## Select the stops
 
 Give each stop a stable ID. Here the depot is the only source. The two delivery addresses are destinations. Replace the Monaco coordinates with points on your graph.
