@@ -3,7 +3,7 @@ import { strict as assert } from 'node:assert'
 
 const root = 'dist/public'
 const base = new URL(process.env.DOCS_BASE_URL ?? 'http://localhost').pathname.replace(/\/?$/, '/')
-const { pages } = JSON.parse(readFileSync('meta.json', 'utf8'))
+const { pages } = JSON.parse(readFileSync('content/meta.json', 'utf8'))
 for (const slug of pages.filter(page => /^[a-z-]+$/.test(page))) {
   const file = slug === 'index' ? 'index.html' : `${slug}/index.html`
   const html = readFileSync(`${root}/${file}`, 'utf8')

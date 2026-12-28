@@ -12,7 +12,9 @@ Open [the guides](http://localhost:4321/) or [the Scalar API reference](http://l
 
 ## Edit and verify
 
-Edit the introduction in [content/index.mdx](content/index.mdx), the sidebar in [meta.json](meta.json), and the guides in the [project README](../README.md) and this directory's Markdown files. The dev and build commands run [generate.mjs](generate.mjs) to turn those sources into pages and run `rustroute openapi` to generate the reference. Restart the dev command after editing the sources or changing the API.
+Edit the site pages in [content/](content/) and the sidebar in [content/meta.json](content/meta.json). Follow [Diátaxis](https://diataxis.fr/) when choosing a section. Tutorials guide a first experience, how-to guides solve a specific task, reference pages define the interface and explanations describe why the router behaves as it does. Keep benchmark histories and regression details in the engineering notes alongside this README.
+
+The dev and build commands run [generate.mjs](generate.mjs) to generate Scalar's reference with `rustroute openapi`. Restart the dev server after changing the sidebar or the API. Page edits reload automatically.
 
 ```sh
 npm run check

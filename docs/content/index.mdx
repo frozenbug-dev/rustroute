@@ -1,27 +1,34 @@
 ---
-title: Welcome to rustroute
-description: Find routes by car, by bike or on foot using OpenStreetMap data.
+title: Routing with rustroute
+description: Turn OpenStreetMap data into routes for drivers, cyclists and pedestrians.
 ---
 
-import { ApiLinks } from "../src/api-links"
+Start with [your first walking route](/quick-start). You'll build a small map of Monaco, ask for directions and [follow the route in the viewer](/viewer).
 
-Give rustroute an OpenStreetMap extract and two points. It returns a line you can draw, a travel time and turn-by-turn directions. Zoom in and you can follow the route through individual lanes.
-
-![Lane guidance at a roundabout](../screenshots/lanes-roundabout.png)
+![A route through a roundabout, showing which lane to take](../screenshots/lanes-roundabout.png)
 
 Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright).
 
-## Your first route
+## What are you building?
 
-[Start with Monaco](/quick-start). Build a graph once, then ask for a walk over HTTP and [open the route viewer](/viewer). You can also [use the command line](/cli) with the same graph and JSON requests.
+| Goal | Start here |
+| --- | --- |
+| A navigation app | [Run a routing server](/serve) and [display directions](/directions) |
+| A cycling planner | [Prefer quieter roads](/customize) |
+| A delivery scheduler | [Compare travel times between stops](/optimizer) |
+| A park-and-walk planner | [Choose a transfer point](/trips) |
+| A traffic-aware route | [Publish a closure](/live) or [plan for a departure time](/prediction) |
 
-## Build an application
+## Working with the API?
+
+import { ApiLinks } from '../src/api-links'
 
 <ApiLinks />
 
-- [Try the HTTP API](/http) to inspect request and response schemas.
-- [Choose routing rules](/policies) for your vehicles, then add [directions](/directions) and [lane guidance](/lanes) to the map.
-- [Compare stops with a matrix](/optimizer) for a delivery planner or [combine driving and walking](/trips) to choose a car park.
-- [Apply live closures](/live) or [plan for a departure time](/prediction).
+See [HTTP status codes](/http), [route fields and units](/reference) or the [command line](/cli) for offline use.
 
-Rustroute is a prototype. Check the [graph diagnostics and routing coverage](/reference#routing-coverage) before relying on a route. Unresolved restrictions can leave prohibited turns available.
+## Why did the route go that way?
+
+Learn [how rustroute chooses roads](/routing), [how it places a route in a lane](/lanes) and [what changes with a larger map](/scale).
+
+Rustroute is a prototype. Check [routing coverage](/routing#what-the-map-can-miss) before relying on a route.

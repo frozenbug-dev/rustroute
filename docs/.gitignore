@@ -3,8 +3,5 @@ dist/
 .source/
 .waku/
 .fumapress/
-content/*.md
 public/openapi.json
 public/scalar.js
-content/meta.json
-content/http.mdx
