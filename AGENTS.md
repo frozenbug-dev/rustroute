@@ -174,7 +174,7 @@ Most changes happen here. The modules, grouped by what they are for:
   - `guidance.rs`: turn-by-turn steps and lane hints.
   - `speed_limits.rs`: the posted limits along a car route. They come from the policy's resolved tags (`Access::limit`), never from the expected driving speed.
   - `section.rs`: street cross-sections from tags, kept in sync with rustile's parser.
-  - `lanes.rs`: picks a lane for every traversal and draws the route inside it. `lanes/walk.rs` picks the side of the road a walk is on. `lanes/streets.rs` knows where rustile draws turn lanes and motorway entry and exit lanes.
+  - `lanes.rs`: picks a lane for every traversal and draws the route inside it. `lanes/walk.rs` picks the side of the road a walk is on. `lanes/streets.rs` knows where rustile draws turn lanes and motorway entry and exit lanes, `lanes/divided.rs` where it moves carriageways apart at a median, and `lanes/joins.rs` which lane becomes which at a split or merge and how the drawn lanes get there.
 - **Time-dependent data**: costs that change over time.
   - `live.rs`: live traffic, closures, turn delays and weather.
   - `predict.rs`: departure-time routing with typical speeds.
@@ -351,6 +351,7 @@ Read the section for the part you are changing.
 ### Cross-sections and lanes
 
 - `section.rs` mirrors rustile's `CrossSection::read`; `section-vectors.json` holds expected results produced by rustile itself. Change both parsers together and regenerate the vectors.
+- `lanes/divided.rs` mirrors rustile's `divided.rs`, and `lanes/joins.rs` mirrors `shares`, `continuation` and the trims in its `junction.rs`. Change them together. rustile also reads `type=connectivity` relations, which the graph does not keep. The graph cuts ways at footways, so both work on whole roads (`Road` in `divided.rs`), not on segments. At a wide split or on a ring rustile paints the lines of two branches over each other, so a route crosses some lines without changing lanes.
 - `lanes/streets.rs` mirrors rustile's `lanes.rs`: which ways move sideways beside a turn lane (`shift`) and the lanes added at motorway slip roads (`extras`). Change both together. To compare them, write both sets of shifts for Romania to files: 600 of the 601 ways rustile shifts agree and the last is not in the routing graph; one more is shifted only here, because it meets its neighbour at almost exactly the 35° limit for "straight on".
 - The graph lists only the arcs that leave a vertex, so a one-way road that arrives there is missing from `outgoing`. `Streets::ends` finds every road through the spatial index.
 - `lanes.rs` picks one strip per traversal with a Viterbi pass (`lane_path`). Everything is a cost, never a permission: lanes whose arrows don't fit the turn, lanes closed by per-lane access tags (`access:lanes`, `motor_vehicle:lanes`, …), lane changes, late changes before a junction, extra lanes, and keeping right where a lane is picked. Per-lane lists are indexed over the travel lanes in the direction of travel. The cost values and their reasons are in `docs/lanes.md`; keep it updated.

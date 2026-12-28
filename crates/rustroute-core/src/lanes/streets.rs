@@ -4,8 +4,10 @@
 //! This mirrors `lanes.rs` of rustile's `rustile-streets`, so the drawn route stays inside the
 //! drawn lanes. Change both together. Distances are in metres.
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::f64::consts::{PI, TAU};
+use std::rc::Rc;
 
 use super::{M_PER_DEG_LAT, M_PER_DEG_LON};
 use crate::section::{CrossSection, Direction, RoadClass};
@@ -15,15 +17,16 @@ use crate::{Coord, Graph, SegmentId, VertexId};
 pub(super) const SLIP_LANE: f64 = 150.;
 
 /// One end of a segment: 0 where it starts along its way, 1 where it stops.
-type End = (SegmentId, usize);
+pub(super) type End = (SegmentId, usize);
 
 /// One road at a vertex.
-struct Arm {
-    at: End,
+#[derive(Clone)]
+pub(super) struct Arm {
+    pub at: End,
     way: i64,
-    section: CrossSection,
+    pub section: CrossSection,
     /// Direction away from the vertex over the first metres, in radians.
-    bearing: f64,
+    pub bearing: f64,
 }
 
 /// A slip road that joins or leaves a motorway.
@@ -50,18 +53,23 @@ pub(super) struct Extra {
     pub length: f64,
 }
 
-/// Cross-sections as rustile places them. Remembers the ways it has looked at.
+/// A way that ends at or passes a vertex, that end, and its direction away from the vertex.
+type WayEnd = (i64, End, f64);
+
+/// Cross-sections as rustile places them. Remembers the ways and vertices it has looked at.
 pub(super) struct Streets<'g> {
     graph: &'g Graph,
     shifts: HashMap<i64, f64>,
+    ends: RefCell<HashMap<VertexId, Rc<[WayEnd]>>>,
+    met: RefCell<HashMap<VertexId, Rc<[Arm]>>>,
 }
 
-fn straight(a: f64, b: f64) -> bool {
+pub(super) fn straight(a: f64, b: f64) -> bool {
     bend(a, b) <= 35_f64.to_radians()
 }
 
 /// How far two roads at a vertex are from running straight on into each other, in radians.
-fn bend(a: f64, b: f64) -> f64 {
+pub(super) fn bend(a: f64, b: f64) -> f64 {
     ((a - b).rem_euclid(TAU) - PI).abs()
 }
 
@@ -81,7 +89,7 @@ fn local(shape: &[Coord]) -> Vec<[f64; 2]> {
 }
 
 /// The point `s` metres along a line, and the direction there.
-fn sample(line: &[[f64; 2]], s: f64) -> ([f64; 2], [f64; 2]) {
+pub(super) fn sample(line: &[[f64; 2]], s: f64) -> ([f64; 2], [f64; 2]) {
     let mut run = 0.;
     let mut last = (line[0], [1., 0.]);
     for w in line.windows(2) {
@@ -103,7 +111,7 @@ fn sample(line: &[[f64; 2]], s: f64) -> ([f64; 2], [f64; 2]) {
 
 /// The nearest point of a line: how far `p` is to the right of it, how far along, and the
 /// direction there.
-fn project(line: &[[f64; 2]], p: [f64; 2]) -> (f64, f64, [f64; 2]) {
+pub(super) fn project(line: &[[f64; 2]], p: [f64; 2]) -> (f64, f64, [f64; 2]) {
     let mut run = 0.;
     let mut best = (f64::INFINITY, 0., 0., [1., 0.]);
     for w in line.windows(2) {
@@ -125,19 +133,21 @@ fn project(line: &[[f64; 2]], p: [f64; 2]) -> (f64, f64, [f64; 2]) {
     (best.1, best.2, best.3)
 }
 
-/// Lead a slip road's line along the lane beside the motorway instead of from the
-/// motorway's centre line, up to where the slip road itself is that far out. Both lines
-/// start at the vertex, in local metres; `lane` is the distance of the lane's centre to the
-/// right of `main`.
-pub(super) fn beside(link: &mut [[f64; 2]], main: &[[f64; 2]], lane: f64) {
+/// Lead a slip road's line along the lane beside the main road instead of from that road's
+/// centre line, up to where the slip road itself is that far out. Both lines start at the
+/// vertex, in local metres; `lane` is the distance of the lane's centre to the right of
+/// `main`. Returns whether the line gets that far out.
+pub(super) fn beside(link: &mut [[f64; 2]], main: &[[f64; 2]], lane: f64) -> bool {
     let clear = link
         .iter()
         .position(|&p| project(main, p).0 * lane.signum() >= lane.abs());
-    for p in &mut link[..clear.unwrap_or(0)] {
+    let until = clear.unwrap_or(link.len());
+    for p in &mut link[..until] {
         let (_, along, d) = project(main, *p);
         let on = sample(main, along).0;
         *p = [on[0] + d[1] * lane, on[1] - d[0] * lane];
     }
+    clear.is_some()
 }
 
 impl<'g> Streets<'g> {
@@ -145,6 +155,8 @@ impl<'g> Streets<'g> {
         Self {
             graph,
             shifts: HashMap::new(),
+            ends: RefCell::default(),
+            met: RefCell::default(),
         }
     }
 
@@ -164,7 +176,16 @@ impl<'g> Streets<'g> {
 
     /// The ways that meet at a vertex, one-way roads that only arrive included, with their
     /// directions away from it over the first metres, in radians.
-    fn ends(&self, v: VertexId) -> Vec<(i64, End, f64)> {
+    fn ends(&self, v: VertexId) -> Rc<[WayEnd]> {
+        if let Some(known) = self.ends.borrow().get(&v) {
+            return known.clone();
+        }
+        let ends: Rc<[WayEnd]> = self.look_around(v).into();
+        self.ends.borrow_mut().insert(v, ends.clone());
+        ends
+    }
+
+    fn look_around(&self, v: VertexId) -> Vec<WayEnd> {
         let graph = self.graph;
         let c = graph.vertices()[v.0 as usize].coord;
         let mut ends = Vec::new();
@@ -196,7 +217,7 @@ impl<'g> Streets<'g> {
     }
 
     /// The roads among [`Self::ends`], with their cross-sections as tagged.
-    fn arms(&self, ends: &[(i64, End, f64)]) -> Vec<Arm> {
+    fn arms(&self, ends: &[WayEnd]) -> Vec<Arm> {
         ends.iter()
             .filter_map(|&(way, at, bearing)| {
                 let section = CrossSection::read(self.graph.facts(at.0)?)?;
@@ -209,6 +230,27 @@ impl<'g> Streets<'g> {
                 })
             })
             .collect()
+    }
+
+    /// Whether nothing but one way passes a vertex, or only paths join it there.
+    pub(super) fn passes(&self, v: VertexId) -> bool {
+        self.ends(v).len() == 2 || self.meeting(v).len() == 2
+    }
+
+    /// The roads that meet at a vertex, paths left out, in way order, with their
+    /// cross-sections as tagged.
+    pub(super) fn meeting(&self, v: VertexId) -> Rc<[Arm]> {
+        if let Some(known) = self.met.borrow().get(&v) {
+            return known.clone();
+        }
+        let arms: Rc<[Arm]> = self.arms(&self.ends(v)).into();
+        self.met.borrow_mut().insert(v, arms.clone());
+        arms
+    }
+
+    /// The same where three or more ways meet. Cheap where they do not.
+    pub(super) fn junction(&self, v: VertexId) -> Option<Rc<[Arm]>> {
+        (self.ends(v).len() >= 3).then(|| self.meeting(v))
     }
 
     /// A segment's line in local metres, starting at one of its ends.
@@ -307,7 +349,7 @@ impl<'g> Streets<'g> {
 
     /// The slip road at a vertex where exactly a motorway and a slip road meet.
     pub(super) fn slip(&self, v: VertexId) -> Option<Slip> {
-        let arms = self.arms(&self.ends(v));
+        let arms = self.junction(v)?;
         if arms.len() != 3 {
             return None;
         }
@@ -421,13 +463,13 @@ impl<'g> Streets<'g> {
             .map(|p| p.1)
     }
 
-    fn vertex(&self, (id, end): End) -> VertexId {
+    pub(super) fn vertex(&self, (id, end): End) -> VertexId {
         let s = &self.graph.segments()[id.0 as usize];
         if end == 0 { s.from } else { s.to }
     }
 }
 
-fn length(line: &[[f64; 2]]) -> f64 {
+pub(super) fn length(line: &[[f64; 2]]) -> f64 {
     line.windows(2)
         .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
         .sum()
@@ -554,17 +596,18 @@ fn pocket_shift(arms: &[Arm], i: usize) -> Option<f64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{GraphBuilder, Mode, Span};
 
-    type Tags<'a> = &'a [(&'a str, &'a str)];
+    pub(in crate::lanes) type Tags<'a> = &'a [(&'a str, &'a str)];
     /// Metres to degrees near the equator.
     const LON: f64 = 1. / M_PER_DEG_LON;
     const LAT: f64 = 1. / M_PER_DEG_LAT;
 
-    /// Ways 1, 2, … along the numbered points (in metres), each one segment.
-    fn network(points: &[[f64; 2]], ways: &[(&[usize], Tags<'_>)]) -> Graph {
+    /// Ways 1, 2, … along the numbered points (in metres). A way is cut into segments at the
+    /// points where another one ends.
+    pub(in crate::lanes) fn network(points: &[[f64; 2]], ways: &[(&[usize], Tags<'_>)]) -> Graph {
         let coord = |i: usize| Coord::from_degrees(points[i][1] * LAT, points[i][0] * LON);
         let mut b = GraphBuilder::default();
         let v: Vec<VertexId> = (0..points.len())
@@ -576,14 +619,19 @@ mod tests {
                 .map(|&(k, v)| (k.to_owned(), v.to_owned()))
                 .collect();
             let class = b.add_class(&facts).unwrap();
-            let span = Span {
-                way,
-                first: 0,
-                last: refs.len() as u32 - 1,
-            };
-            let inner: Vec<Coord> = refs[1..refs.len() - 1].iter().map(|&i| coord(i)).collect();
-            b.classified_segment(v[refs[0]], v[refs[refs.len() - 1]], span, &inner, class)
-                .unwrap();
+            let ends = |i: usize| ways.iter().any(|w| w.0[0] == i || w.0.last() == Some(&i));
+            let cuts: Vec<usize> = (0..refs.len()).filter(|&k| ends(refs[k])).collect();
+            for cut in cuts.windows(2) {
+                let (first, last) = (cut[0], cut[1]);
+                let span = Span {
+                    way,
+                    first: first as u32,
+                    last: last as u32,
+                };
+                let inner: Vec<Coord> = refs[first + 1..last].iter().map(|&i| coord(i)).collect();
+                b.classified_segment(v[refs[first]], v[refs[last]], span, &inner, class)
+                    .unwrap();
+            }
         }
         b.build().unwrap()
     }
@@ -629,7 +677,7 @@ mod tests {
     ];
 
     /// The drawn line of a drive, in metres.
-    fn drive(g: &Graph, from: u32, to: u32) -> Vec<[f64; 2]> {
+    pub(in crate::lanes) fn drive(g: &Graph, from: u32, to: u32) -> Vec<[f64; 2]> {
         let policy = g.default_policy(Mode::Car);
         let route = policy
             .route_vertices(VertexId(from), VertexId(to), false)
@@ -638,7 +686,7 @@ mod tests {
         line.iter().map(|p| [p[0] / LON, p[1] / LAT]).collect()
     }
 
-    fn y_at(line: &[[f64; 2]], x: f64) -> f64 {
+    pub(in crate::lanes) fn y_at(line: &[[f64; 2]], x: f64) -> f64 {
         let w = line
             .windows(2)
             .find(|w| w[0][0] <= x && x <= w[1][0])

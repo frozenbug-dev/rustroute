@@ -7,6 +7,8 @@
 //! arrows do not serve the routed movement. A movement no lane's arrows serve keeps every
 //! lane open: the route's legality comes from restrictions, so the tags are presumed wrong.
 
+mod divided;
+mod joins;
 mod streets;
 mod walk;
 
@@ -15,7 +17,8 @@ use serde::Serialize;
 use crate::access::{FactsRef, hierarchy};
 use crate::guidance::{Step, modifier, signed, tiers};
 use crate::section::{CrossSection, Direction, Strip};
-use crate::{ArcId, Coord, Mode, Policy, Route};
+use crate::{ArcId, Mode, Policy, Route};
+use divided::Divided;
 use streets::Streets;
 
 /// Lanes whose arrows do not serve the routed movement. High, but finite: tags can be wrong.
@@ -72,6 +75,11 @@ const JOIN_M: f64 = 6.;
 /// The longest cut on either side of a junction curve, for the sharpest bends.
 const JOIN_MAX_M: f64 = 18.;
 const JOIN_STEPS: usize = 12;
+/// The longest cut where the lanes move over between the corners of a junction.
+const CROSS_M: f64 = 10.;
+/// Handles of the curve that leads lanes from one road to the next, as fractions of its length,
+/// from rustile's `junction.rs`.
+const TAPER_HANDLE: f64 = 0.45;
 /// Spacing of the drawn lane-change curve.
 const CHANGE_SAMPLE_M: f64 = 1.5;
 /// Heading change between neighbouring strips that is drawn as a curve even if they meet.
@@ -583,6 +591,17 @@ impl Policy<'_> {
         let angle_at = |i: usize| {
             signed(graph.departure(route.trace[i + 1].arc) - graph.arrival(route.trace[i].arc))
         };
+        // Where a one-way road only changes its width, how its lane lines carry on.
+        let lines: Vec<Option<isize>> = (0..n - 1)
+            .map(|i| {
+                if self.mode != Mode::Car || width(i) == width(i + 1) || ring[i] || ring[i + 1] {
+                    return None;
+                }
+                let (a, b) = (route.trace[i].arc, route.trace[i + 1].arc);
+                let vertex = graph.segment(a).ends(a.reverse()).1;
+                streets.lines(vertex, a.segment(), b.segment())
+            })
+            .collect();
         // Across a near-straight join off rings, the strip on traversal i + 1 nearest lane j
         // of traversal i, with its distance. Offsets compare directly when both ways are
         // drawn the same way (placement included); between a one-way carriageway and a
@@ -614,16 +633,71 @@ impl Policy<'_> {
                 .map(|c| (c.offset - base(&options[i + 1]) - at).abs())
                 .collect();
             let best = gaps.iter().copied().fold(f64::INFINITY, f64::min);
-            Some((
-                (0..next.len())
-                    .filter(|&k| gaps[k] <= best + SAME_M)
-                    .collect(),
-                best,
-            ))
+            let mut near: Vec<usize> = (0..next.len())
+                .filter(|&k| gaps[k] <= best + SAME_M)
+                .collect();
+            // Between two lanes as close, the drawn lines decide. The outer lanes also open
+            // into any lane added outside them.
+            if near.len() > 1
+                && let Some(shift) = lines[i]
+            {
+                let on = j as isize + shift;
+                let reaches = |&k: &usize| {
+                    let k = k as isize;
+                    k == on || (j == 0 && k < on) || (j + 1 == here.len() && k > on)
+                };
+                if near.iter().any(reaches) {
+                    near.retain(reaches);
+                }
+            }
+            Some((near, best))
+        };
+        // Where a one-way road splits or one-way roads merge, the lanes that carry on.
+        let shares: Vec<Option<joins::Share>> = (0..n - 1)
+            .map(|i| {
+                let (a, b) = (route.trace[i].arc, route.trace[i + 1].arc);
+                let oneway = |i: usize| {
+                    let section = options[i].section.as_ref();
+                    !options[i].lanes.is_empty() && section.is_some_and(|s| s.oneway().is_some())
+                };
+                if self.mode != Mode::Car || ring[i] || ring[i + 1] || !oneway(i) || !oneway(i + 1)
+                {
+                    return None;
+                }
+                let vertex = graph.segment(a).ends(a.reverse()).1;
+                streets.share(vertex, a.segment(), b.segment())
+            })
+            .collect();
+        // Lane j of traversal i among all its travel lanes, bus lanes included, from the left.
+        let ordinal = |i: usize, j: usize| -> usize {
+            let strip = options[i].lanes[j].strip;
+            let parts = options[i].section.iter().flat_map(|s| s.parts.iter());
+            let reverse = route.trace[i].arc.reverse();
+            parts
+                .enumerate()
+                .filter(|&(k, p)| p.strip.travel() && k != strip && (k > strip) == reverse)
+                .count()
+        };
+        // The lane that lane j of traversal i becomes at such a split or merge, and how many
+        // lanes over it is from the lanes that lead there.
+        let continued = |i: usize, j: usize| -> Option<(usize, usize)> {
+            let share = shares[i]?;
+            let (at, last) = (ordinal(i, j), share.first + share.lanes - 1);
+            let (lane, lost) = if share.splits {
+                let on = at.clamp(share.first, last);
+                (on - share.first, at.abs_diff(on))
+            } else {
+                ((share.first + at).min(last), 0)
+            };
+            let lane = (0..width(i + 1)).min_by_key(|&k| ordinal(i + 1, k).abs_diff(lane))?;
+            Some((lane, lost))
         };
         // Lanes lost leaving traversal i in lane j: the same lane counted from the turn side
         // does not exist on the next road.
         let squeeze = |i: usize, j: usize| -> usize {
+            if let Some((_, lost)) = continued(i, j) {
+                return lost;
+            }
             let (from, to) = (width(i), width(i + 1));
             if from <= to || options[i + 1].lanes.is_empty() {
                 return 0;
@@ -681,6 +755,9 @@ impl Policy<'_> {
         // heading for lane `toward` there: where two lanes sit equally close (a lane added
         // half a lane to each side of the line), either is natural.
         let entry = |i: usize, j: usize, toward: usize| -> usize {
+            if let Some((lane, _)) = continued(i, j) {
+                return lane;
+            }
             let (from, to) = (width(i), width(i + 1));
             if from == to {
                 return j;
@@ -845,55 +922,86 @@ impl Policy<'_> {
                 draw[i] = Some(f64::midpoint(before, after));
             }
         }
-        // Where a one-way carriageway meets a two-way road (or a narrower way a wider one)
-        // straight on, the two lines meet at the road's centre and the strip offsets jump.
-        // The carriageway converges on that node, so the shift is spread along it: at the
-        // end of a carriageway joining the road, at the start of one leaving it.
-        let natural_offset = |i: usize| {
-            options[i + 1]
-                .lanes
-                .get(entry(i, chosen[i], chosen[i + 1]))
-                .map(|c| c.offset)
+        // The lines rustile moves apart at a median, or between a merge and a split. The lanes
+        // already meet there.
+        let mut divided = Divided::default();
+        let fits: Vec<_> = (0..n)
+            .map(|i| {
+                let id = route.trace[i].arc.segment();
+                (!ring[i]).then(|| divided.fit(&mut streets, id)).flatten()
+            })
+            .collect();
+        let joined = |i: usize| {
+            let at = route.geometry[route.ends[i]];
+            fits[i..=i + 1].iter().flatten().any(|f| f.joined_at(at))
         };
-        let mut start_from: Vec<Option<f64>> = vec![None; n];
-        let mut end_at: Vec<Option<f64>> = vec![None; n];
-        for i in 0..n.saturating_sub(1) {
-            let (Some(next), false) = (natural_offset(i), options[i].lanes.is_empty()) else {
-                continue;
-            };
-            let here = traversals[i].offset_m;
-            if ring[i]
-                || ring[i + 1]
-                || draw[i].is_some()
-                || draw[i + 1].is_some()
-                || angle_at(i).abs() > 30.
-                || (next - here).abs() <= SAME_M
-            {
-                continue;
-            }
-            let (a, b) = (&options[i], &options[i + 1]);
-            let joins = if a.two_way == b.two_way {
-                a.lanes.len() < b.lanes.len()
-            } else {
-                !a.two_way
-            };
-            if joins {
-                end_at[i] = Some(next);
-            } else {
-                start_from[i + 1] = Some(here);
-            }
-        }
-        let slips = if self.mode == Mode::Car {
+        let mut slips = if self.mode == Mode::Car {
             slip_lanes(&mut streets, route)
         } else {
             Vec::new()
         };
+        // Where the next road has the lane in another place (a carriageway that meets a two-way
+        // road, a lane that opens on one side), how far from the vertex the line starts to move
+        // over, as rustile draws the lanes there.
+        let mut asides: Vec<Aside> = slips.iter_mut().filter_map(|s| s.beside.take()).collect();
+        let cuts: Vec<Option<[f64; 2]>> = (0..n)
+            .map(|i| {
+                let next = options
+                    .get(i + 1)?
+                    .lanes
+                    .get(entry(i, chosen[i], chosen[i + 1]))?;
+                let here = options[i].lanes.get(chosen[i])?.offset;
+                let (a, b) = (route.trace[i].arc, route.trace[i + 1].arc);
+                let angle = angle_at(i).abs();
+                let step = (next.offset - here).abs();
+                if ring[i]
+                    || ring[i + 1]
+                    || joined(i)
+                    || draw[i].is_some()
+                    || draw[i + 1].is_some()
+                    || angle > 35.
+                    || step < 0.05
+                    || slips.iter().any(|s| s.link == i + usize::from(s.exit))
+                {
+                    return None;
+                }
+                let vertex = graph.segment(a).ends(a.reverse()).1;
+                let (a, b) = (a.segment(), b.segment());
+                if self.mode == Mode::Car
+                    && let Some((main, exit)) = streets.aside(vertex, a, b)
+                {
+                    let lane = if exit { here } else { -next.offset };
+                    let link = if exit { b } else { a };
+                    let own = if exit { next.offset } else { -here };
+                    if joins::clears(&mut streets, &mut divided, link, main, lane - own)
+                        && let Some(main) = divided.road_line(&mut streets, main)
+                    {
+                        asides.push(Aside {
+                            link: i + usize::from(exit),
+                            exit,
+                            main,
+                            lane,
+                            reach: joins::ASIDE,
+                        });
+                        return None;
+                    }
+                }
+                let cuts = joins::tapers(&mut streets, &mut divided, vertex, a, b);
+                let cuts = cuts.unwrap_or_else(|| {
+                    // Between the corners of a junction there is less room.
+                    let half = here.abs().max(next.offset.abs());
+                    let bend = 2. * half * (angle.to_radians() / 2.).tan() + 3.;
+                    [(4. * step).max(bend).min(CROSS_M); 2]
+                });
+                // The lanes jog across on a very short road. A vehicle takes a little longer.
+                Some(cuts.map(|c| c.max(1.5 * step)))
+            })
+            .collect();
+        let mut start_from: Vec<Option<f64>> = vec![None; n];
+        let mut end_at: Vec<Option<f64>> = vec![None; n];
         // Where the traversal's first and last lanes hold for longer than a lane change.
         let mut holds = vec![[CHANGE_DRAW_M; 2]; n];
         for s in &slips {
-            // The slip road's line follows the lane beside the motorway instead.
-            start_from[s.link] = start_from[s.link].filter(|_| !s.exit);
-            end_at[s.link] = end_at[s.link].filter(|_| s.exit);
             let Some((offset, hold)) = s.lane else {
                 continue;
             };
@@ -905,10 +1013,15 @@ impl Policy<'_> {
                 holds[s.link + 1][0] = hold;
             }
         }
+        let flat = |p: [f64; 2]| [p[0] * M_PER_DEG_LON * lat, p[1] * M_PER_DEG_LAT];
         let mut parts = Vec::with_capacity(n);
         for i in 0..n {
             let start = if i == 0 { 0 } else { route.ends[i - 1] };
             let points = &route.geometry[start..=route.ends[i].min(route.geometry.len() - 1)];
+            let moved = fits[i]
+                .as_ref()
+                .and_then(|f| f.piece(points[0], points[points.len() - 1]));
+            let points = moved.as_deref().unwrap_or(points);
             let to = draw[i].unwrap_or(traversals[i].offset_m);
             let from = if draw[i].is_some() {
                 to
@@ -921,31 +1034,14 @@ impl Policy<'_> {
                 to
             };
             let from = start_from[i].unwrap_or(from);
-            let flat = |p: [f64; 2]| [p[0] * M_PER_DEG_LON * lat, p[1] * M_PER_DEG_LAT];
             let xy: Vec<[f64; 2]> = points.iter().copied().map(flat).collect();
-            let mut line = offset_line(&xy, from, to, end_at[i].unwrap_or(to), holds[i]);
-            for s in slips.iter().filter(|s| s.link == i) {
-                let Some((main, offset)) = &s.beside else {
-                    continue;
-                };
-                let main: Vec<[f64; 2]> = main.iter().map(|c| flat(c.position())).collect();
-                if !s.exit {
-                    line.reverse();
-                }
-                line = densify(
-                    &line,
-                    2. * streets::SLIP_LANE,
-                    f64::INFINITY,
-                    CHANGE_SAMPLE_M,
-                );
-                streets::beside(&mut line, &main, *offset);
-                if !s.exit {
-                    line.reverse();
-                }
-            }
+            let line = offset_line(&xy, from, to, end_at[i].unwrap_or(to), holds[i]);
             parts.push(line);
         }
-        let mut geometry: Vec<[f64; 2]> = join(parts)
+        for aside in &asides {
+            aside.lead(&mut parts, flat);
+        }
+        let mut geometry: Vec<[f64; 2]> = join(parts, &cuts)
             .into_iter()
             .map(|p| [p[0] / (M_PER_DEG_LON * lat), p[1] / M_PER_DEG_LAT])
             .collect();
@@ -967,9 +1063,59 @@ struct SlipLane {
     /// The added lane on the motorway's traversal: its offset to the right of travel, and
     /// how far it reaches from the slip road. `None` where the lane is on the map or absent.
     lane: Option<(f64, f64)>,
-    /// The motorway past the slip road, away from it, and the offset to its right of the
-    /// lane that the slip road's first metres run in.
-    beside: Option<(Vec<Coord>, f64)>,
+    beside: Option<Aside>,
+}
+
+/// A road of one lane that leaves or joins another at its side. Its first metres run in a lane
+/// of that road, until its own line is that far out.
+struct Aside {
+    /// Its traversal. The other road is before it on an exit, else after it.
+    link: usize,
+    exit: bool,
+    /// The other road past the vertex, away from it.
+    main: Vec<[f64; 2]>,
+    /// The lane's distance to the right of `main`.
+    lane: f64,
+    /// How far its road is followed until it is clear of the other one.
+    reach: f64,
+}
+
+impl Aside {
+    /// Move the drawn lines of its road into that lane. Footways cut the road into several
+    /// traversals, and its own line can get far enough out on a later one.
+    fn lead(&self, parts: &mut [Vec<[f64; 2]>], flat: impl Fn([f64; 2]) -> [f64; 2]) {
+        let mut main: Vec<[f64; 2]> = self.main.iter().copied().map(flat).collect();
+        // The other road can end before this one is clear of it. Its lane goes on as it was.
+        let (end, d) = streets::sample(&main, f64::INFINITY);
+        main.push([0, 1].map(|i| end[i] + d[i] * self.reach));
+        let mut moved = Vec::new();
+        let mut run = 0.;
+        let mut at = Some(self.link);
+        while let Some(i) = at.filter(|&i| i < parts.len() && run < self.reach) {
+            let mut line = parts[i].clone();
+            if !self.exit {
+                line.reverse();
+            }
+            run += streets::length(&line);
+            line = densify(&line, f64::INFINITY, f64::INFINITY, CHANGE_SAMPLE_M);
+            let clear = streets::beside(&mut line, &main, self.lane);
+            if !self.exit {
+                line.reverse();
+            }
+            moved.push((i, line));
+            if clear {
+                for (i, line) in moved {
+                    parts[i] = line;
+                }
+                return;
+            }
+            at = if self.exit {
+                Some(i + 1)
+            } else {
+                i.checked_sub(1)
+            };
+        }
+    }
 }
 
 fn slip_lanes(streets: &mut Streets<'_>, route: &Route) -> Vec<SlipLane> {
@@ -999,17 +1145,25 @@ fn slip_lanes(streets: &mut Streets<'_>, route: &Route) -> Vec<SlipLane> {
             let offset = if main.reverse() { -e.offset } else { e.offset };
             (offset, e.length)
         });
+        let link = i + usize::from(exit);
         let beside = streets.extras(slip.through.0)[slip.through.1].map(|e| {
-            let mut shape = graph.shape(slip.through.0).to_vec();
+            let shape = graph.shape(slip.through.0).iter();
+            let mut main: Vec<_> = shape.map(|c| c.position()).collect();
+            let mut lane = e.offset;
             if slip.through.1 == 1 {
-                shape.reverse();
-                (shape, -e.offset)
-            } else {
-                (shape, e.offset)
+                main.reverse();
+                lane = -lane;
+            }
+            Aside {
+                link,
+                exit,
+                main,
+                lane,
+                reach: 2. * streets::SLIP_LANE,
             }
         });
         out.push(SlipLane {
-            link: i + usize::from(exit),
+            link,
             exit,
             lane,
             beside,
@@ -1129,14 +1283,58 @@ fn cumulative(xy: &[[f64; 2]]) -> Vec<f64> {
     along
 }
 
+/// A junction in the drawn line: the last point before it, the bend there in degrees, and the
+/// cuts before and after it where the drawn lanes set them.
+type Joint = (usize, f64, Option<[f64; 2]>);
+
+/// Where the curve at each joint starts and ends along the line, which is `total` metres long.
+/// `spans` has the end of the strip before each joint and the start of the one after it.
+fn curves(joints: &[Joint], spans: &[(f64, f64)], total: f64) -> Vec<Option<(f64, f64)>> {
+    // A curve between drawn lanes may run past a mere bend beside it, and takes its place.
+    let bends = |j: usize| joints[j].2.is_none() && spans[j].1 - spans[j].0 < 0.05;
+    let mut curves: Vec<Option<(f64, f64)>> = vec![None; joints.len()];
+    for tapers in [true, false] {
+        for (j, &(_, bend, cut)) in joints.iter().enumerate() {
+            if cut.is_some() != tapers {
+                continue;
+            }
+            let round = (JOIN_M * (1. + bend.min(150.) / 90.)).min(JOIN_MAX_M);
+            // Even without a step the two lines can miss each other by a little.
+            let want = cut.map_or([round; 2], |c| c.map(|c| c.max(1.)));
+            let (s0, s1) = spans[j];
+            let blocks = |&k: &usize| !tapers || !bends(k);
+            let before = (0..j).rev().find(blocks).map_or(s0, |k| match curves[k] {
+                Some((_, to)) if !tapers && joints[k].2.is_some() => s0 - to,
+                _ => (s0 - spans[k].1) / 2.,
+            });
+            let after =
+                (j + 1..joints.len())
+                    .find(blocks)
+                    .map_or(total - s1, |k| match curves[k] {
+                        Some((from, _)) if !tapers && joints[k].2.is_some() => from - s1,
+                        _ => (spans[k].0 - s1) / 2.,
+                    });
+            if !tapers && (before < 0. || after < 0.) {
+                continue;
+            }
+            curves[j] = Some((
+                s0 - want[0].min(before.max(0.)),
+                s1 + want[1].min(after.max(0.)),
+            ));
+        }
+    }
+    curves
+}
+
 /// Concatenate offset traversals. Where one strip's end does not meet the next one's start,
 /// or the two meet at a bend (a turn, a lane shift across a junction, a one-way
 /// carriageway joining a two-way way), cut the line back on both sides and bridge the gap
 /// with a cubic Bézier whose handles follow the line, so it leaves one strip and joins the
 /// next tangentially. The cut grows with the bend (an offset strip overshoots the inside of
 /// a corner), may run across short traversals and stops halfway to the neighbouring curve,
-/// so the line cannot fold back on itself.
-fn join(parts: Vec<Vec<[f64; 2]>>) -> Vec<[f64; 2]> {
+/// so the line cannot fold back on itself. `cuts` gives the cut after a traversal where the
+/// drawn lanes set it.
+fn join(parts: Vec<Vec<[f64; 2]>>, cuts: &[Option<[f64; 2]>]) -> Vec<[f64; 2]> {
     let unit = |a: [f64; 2], b: [f64; 2]| {
         let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
         let len = dx.hypot(dy).max(1e-9);
@@ -1144,8 +1342,8 @@ fn join(parts: Vec<Vec<[f64; 2]>>) -> Vec<[f64; 2]> {
     };
     // The whole line, and each junction as (index of the last point before it, bend).
     let mut pts: Vec<[f64; 2]> = Vec::new();
-    let mut joints: Vec<(usize, f64)> = Vec::new();
-    for part in parts.into_iter().filter(|p| p.len() >= 2) {
+    let mut joints: Vec<Joint> = Vec::new();
+    for (i, part) in parts.into_iter().enumerate().filter(|p| p.1.len() >= 2) {
         if pts.len() >= 2 {
             let (end, start) = (pts[pts.len() - 1], part[0]);
             let (din, dout) = (unit(pts[pts.len() - 2], end), unit(start, part[1]));
@@ -1154,7 +1352,10 @@ fn join(parts: Vec<Vec<[f64; 2]>>) -> Vec<[f64; 2]> {
                 .to_degrees()
                 .abs();
             if (end[0] - start[0]).hypot(end[1] - start[1]) >= 0.05 || bend >= JOIN_BEND_DEG {
-                joints.push((pts.len() - 1, bend));
+                let cut = i
+                    .checked_sub(1)
+                    .and_then(|i| cuts.get(i).copied().flatten());
+                joints.push((pts.len() - 1, bend, cut));
             }
         }
         pts.extend(part);
@@ -1177,33 +1378,22 @@ fn join(parts: Vec<Vec<[f64; 2]>>) -> Vec<[f64; 2]> {
     // Each curve as an interval along the line: [junction end - back, junction start + ahead].
     let spans: Vec<(f64, f64)> = joints
         .iter()
-        .map(|&(k, _)| (along[k], along[(k + 1).min(pts.len() - 1)]))
+        .map(|&(k, ..)| (along[k], along[(k + 1).min(pts.len() - 1)]))
         .collect();
-    let mut curves: Vec<(f64, f64)> = Vec::with_capacity(joints.len());
-    for (j, &(_, bend)) in joints.iter().enumerate() {
-        let want = (JOIN_M * (1. + bend.min(150.) / 90.)).min(JOIN_MAX_M);
-        let (s0, s1) = spans[j];
-        let before = if j == 0 {
-            s0
-        } else {
-            (s0 - spans[j - 1].1) / 2.
-        };
-        let after = if j + 1 == spans.len() {
-            total - s1
-        } else {
-            (spans[j + 1].0 - s1) / 2.
-        };
-        curves.push((s0 - want.min(before.max(0.)), s1 + want.min(after.max(0.))));
-    }
+    let curves = curves(&joints, &spans, total);
     let mut out = Vec::with_capacity(pts.len() + joints.len() * JOIN_STEPS);
     let mut k = 0;
-    for &(from, to) in &curves {
+    for (curve, &(.., cut)) in curves.iter().zip(&joints) {
+        let &Some((from, to)) = curve else {
+            continue;
+        };
         while k < pts.len() && along[k] < from {
             out.push(pts[k]);
             k += 1;
         }
         let ((a, ta), (b, tb)) = (at(from), at(to));
-        let h = (b[0] - a[0]).hypot(b[1] - a[1]) / 3.;
+        let reach = if cut.is_some() { TAPER_HANDLE } else { 1. / 3. };
+        let h = (b[0] - a[0]).hypot(b[1] - a[1]) * reach;
         let (c1, c2) = (
             [a[0] + ta[0] * h, a[1] + ta[1] * h],
             [b[0] - tb[0] * h, b[1] - tb[1] * h],
@@ -1234,7 +1424,7 @@ mod tests {
         // Heading east 1.6 m left of the line, then after a bend 1.6 m right of it.
         let a = offset_line(&[[0., 0.], [30., 0.]], -1.6, -1.6, -1.6, [CHANGE_DRAW_M; 2]);
         let b = offset_line(&[[30., 0.], [50., 10.]], 1.6, 1.6, 1.6, [CHANGE_DRAW_M; 2]);
-        let line = join(vec![a, b]);
+        let line = join(vec![a, b], &[]);
         assert!(
             line.windows(2).all(|w| w[1][0] >= w[0][0] - 1e-9),
             "{line:?}"
@@ -1250,7 +1440,7 @@ mod tests {
         let c = offset_line(&[[0., 0.], [10., 0.]], 1., 1., 1., [CHANGE_DRAW_M; 2]);
         let d = offset_line(&[[10., 0.], [20., 0.]], 1., 1., 1., [CHANGE_DRAW_M; 2]);
         assert_eq!(
-            join(vec![c, d]),
+            join(vec![c, d], &[]),
             vec![[0., -1.], [10., -1.], [10., -1.], [20., -1.]]
         );
     }

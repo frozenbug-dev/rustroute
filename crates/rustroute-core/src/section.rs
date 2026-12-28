@@ -59,7 +59,7 @@ impl Strip {
         self.traffic().is_some() || self == Self::Turn
     }
 
-    fn carriageway(self) -> bool {
+    pub(crate) fn carriageway(self) -> bool {
         self.travel() || matches!(self, Self::Parking | Self::CycleLane(_) | Self::Shoulder)
     }
 }
