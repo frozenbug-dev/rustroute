@@ -1,0 +1,240 @@
+//! The latest replacement for each object since the retained PBF. A deletion is a tombstone,
+//! so a later scan cannot accidentally resurrect an object from the PBF.
+use anyhow::{Context, Result, bail, ensure};
+use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
+use osmpbf::RelMemberType;
+use quick_xml::{
+    Reader, XmlVersion,
+    events::{BytesStart, Event},
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{BufRead, BufReader, Write},
+    path::Path,
+};
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Changes {
+    pub(crate) nodes: BTreeMap<i64, Option<Object>>,
+    pub(crate) ways: BTreeMap<i64, Option<Object>>,
+    pub(crate) relations: BTreeMap<i64, Option<Object>>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub(crate) struct Object {
+    pub lat: i32,
+    pub lon: i32,
+    pub refs: Vec<i64>,
+    pub members: Vec<(String, String, i64)>,
+    tags: BTreeMap<String, String>,
+}
+
+impl Object {
+    pub(crate) fn tags(&self) -> Vec<(&str, &str)> {
+        self.tags
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect()
+    }
+
+    pub(crate) fn members(&self) -> impl Iterator<Item = (Option<&str>, RelMemberType, i64)> {
+        self.members.iter().map(|(role, kind, id)| {
+            let kind = match kind.as_str() {
+                "node" => RelMemberType::Node,
+                "way" => RelMemberType::Way,
+                _ => RelMemberType::Relation,
+            };
+            (Some(role.as_str()), kind, *id)
+        })
+    }
+}
+
+fn attr(e: &BytesStart<'_>, key: &str) -> Result<String> {
+    Ok(e.try_get_attribute(key)?
+        .with_context(|| format!("missing {key}"))?
+        .normalized_value(XmlVersion::Implicit1_0)?
+        .into_owned())
+}
+
+fn coordinate(e: &BytesStart<'_>, key: &str, max: f64) -> Result<i32> {
+    let n: f64 = attr(e, key)?.parse()?;
+    ensure!(n.abs() <= max, "invalid {key}");
+    Ok((n * 1e7).round() as i32)
+}
+
+fn child(obj: &mut Object, kind: &str, e: &BytesStart<'_>) -> Result<()> {
+    match e.name().as_ref() {
+        "tag" => {
+            let key = attr(e, "k")?;
+            ensure!(
+                !key.is_empty() && obj.tags.insert(key, attr(e, "v")?).is_none(),
+                "invalid or repeated tag"
+            );
+        }
+        "nd" if kind == "way" => obj.refs.push(attr(e, "ref")?.parse()?),
+        "member" if kind == "relation" => {
+            let ty = attr(e, "type")?;
+            ensure!(
+                matches!(ty.as_str(), "node" | "way" | "relation"),
+                "invalid member"
+            );
+            obj.members
+                .push((attr(e, "role")?, ty, attr(e, "ref")?.parse()?));
+        }
+        _ => bail!("unexpected object child"),
+    }
+    Ok(())
+}
+
+impl Changes {
+    pub(crate) fn fingerprint(&self, base: &str) -> Result<[u8; 32]> {
+        let mut hash = Sha256::new();
+        hash.update(base);
+        serde_json::to_writer(&mut hash, self)?;
+        Ok(hash.finalize().into())
+    }
+
+    /// Refuse a journal copied from another graph or source checkpoint.
+    pub fn verify(&self, base: &str, expected: &str) -> Result<()> {
+        if expected == base
+            && self.nodes.is_empty()
+            && self.ways.is_empty()
+            && self.relations.is_empty()
+        {
+            return Ok(());
+        }
+        let hash = sha2::digest::Output::<Sha256>::from(self.fingerprint(base)?);
+        ensure!(
+            format!("{hash:x}") == expected,
+            "update journal does not match the previous graph"
+        );
+        Ok(())
+    }
+
+    pub fn load(path: &Path) -> Result<Self> {
+        Ok(serde_json::from_reader(BufReader::new(
+            MultiGzDecoder::new(File::open(path)?),
+        ))?)
+    }
+
+    pub fn save(&self, out: impl Write) -> Result<()> {
+        let mut gz = GzEncoder::new(out, Compression::fast());
+        serde_json::to_writer(&mut gz, self)?;
+        gz.finish()?;
+        Ok(())
+    }
+
+    pub fn read(path: &Path) -> Result<Self> {
+        Self::from_file(File::open(path)?)
+    }
+
+    pub fn from_file(input: File) -> Result<Self> {
+        let mut file = BufReader::new(input);
+        if file.fill_buf()?.starts_with(&[31, 139]) {
+            Self::parse(BufReader::new(MultiGzDecoder::new(file)))
+        } else {
+            Self::parse(file)
+        }
+    }
+
+    fn parse(input: impl BufRead) -> Result<Self> {
+        let mut xml = Reader::from_reader(input);
+        xml.config_mut().expand_empty_elements = true;
+        xml.config_mut().trim_text(true);
+        let mut changes = Self::default();
+        let mut stack = Vec::<String>::new();
+        let mut buf = Vec::new();
+        let mut seen = false;
+        let mut object = Object::default();
+        let mut id = 0;
+        loop {
+            match xml.read_event_into(&mut buf)? {
+                Event::Start(e) => {
+                    let name = e.name();
+                    match (stack.len(), name.as_ref()) {
+                        (0, "osmChange") if !seen => {
+                            ensure!(
+                                attr(&e, "version")? == "0.6",
+                                "unsupported osmChange version"
+                            );
+                            seen = true;
+                        }
+                        (1, "create" | "modify" | "delete") => (),
+                        (2, "node" | "way" | "relation") => {
+                            id = attr(&e, "id")?.parse()?;
+                            ensure!(id > 0, "expected a positive OSM ID");
+                            object = Object::default();
+                            if name.as_ref() == "node" && stack[1] != "delete" {
+                                object.lat = coordinate(&e, "lat", 90.)?;
+                                object.lon = coordinate(&e, "lon", 180.)?;
+                            }
+                        }
+                        (3, _) => child(&mut object, &stack[2], &e)?,
+                        _ => bail!("unexpected osmChange element {name:?}"),
+                    }
+                    stack.push(name.as_ref().to_owned());
+                }
+                Event::End(e) => {
+                    if stack.len() == 3 {
+                        let map = match e.name().as_ref() {
+                            "node" => &mut changes.nodes,
+                            "way" => &mut changes.ways,
+                            _ => &mut changes.relations,
+                        };
+                        ensure!(
+                            stack[1] == "delete" || stack[2] != "way" || object.refs.len() >= 2,
+                            "way {id} needs its complete node list"
+                        );
+                        map.insert(
+                            id,
+                            (stack[1] != "delete").then(|| std::mem::take(&mut object)),
+                        );
+                    }
+                    stack.pop().context("unexpected closing tag")?;
+                }
+                Event::Decl(_) | Event::Comment(_) => (),
+                Event::Eof => break,
+                _ => bail!("unexpected osmChange content"),
+            }
+            buf.clear();
+        }
+        ensure!(seen && stack.is_empty(), "incomplete osmChange document");
+        Ok(changes)
+    }
+
+    pub(crate) fn merge(&mut self, next: Self) {
+        self.nodes.extend(next.nodes);
+        self.ways.extend(next.ways);
+        self.relations.extend(next.relations);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compressed_changes_keep_only_the_last_version_and_check_the_trailer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("batch.osc.gz");
+        let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+        gz.write_all(
+            br#"<osmChange version="0.6">
+          <create><node id="1" lat="0" lon="0"/><node id="2" lat="0" lon="1"/></create>
+          <modify><node id="1" lat="-1.0000001" lon="2"/></modify>
+          <delete><node id="2"/></delete></osmChange>"#,
+        )
+        .unwrap();
+        let mut bytes = gz.finish().unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let changes = Changes::read(&path).unwrap();
+        assert_eq!(changes.nodes[&1].as_ref().unwrap().lat, -10_000_001);
+        assert!(changes.nodes[&2].is_none());
+        bytes.pop();
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(Changes::read(&path).is_err());
+    }
+}

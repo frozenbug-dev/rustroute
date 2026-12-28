@@ -10,6 +10,7 @@ mod matrix;
 mod predict;
 mod route;
 mod serve;
+mod store;
 mod trip;
 use live::LiveArgs;
 use matrix::{ExportArgs, MatrixArgs};
@@ -33,6 +34,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Publish, update or roll back an immutable graph revision.
+    Graph(store::Args),
     /// Count PBF elements or inspect a routing graph.
     Inspect {
         input: PathBuf,
@@ -175,6 +178,7 @@ fn main() -> Result<()> {
         )
         .init();
     match Cli::parse().command {
+        Command::Graph(args) => store::run(args),
         Command::Inspect { input, survey, way } => inspect(&input, survey, way),
         Command::Validate { graph } => {
             write_json(io::stdout().lock(), &summary(&Graph::verify(&graph)?))

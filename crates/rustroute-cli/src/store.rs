@@ -1,0 +1,477 @@
+//! A single writer publishes immutable graphs. A shared lock on each open file keeps even
+//! a slow reader in another process visible to collection and disk accounting.
+use anyhow::{Context, Result, ensure};
+use clap::Subcommand;
+use rustroute_core::Graph;
+use rustroute_osm::{BuildOptions, Changes};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File},
+    io::{self, Seek, Write},
+    path::{Path, PathBuf},
+};
+use tempfile::NamedTempFile;
+
+#[derive(clap::Args)]
+pub(super) struct Args {
+    /// Dedicated graph directory.
+    #[arg(long)]
+    store: PathBuf,
+    /// Maximum logical size of retained graphs and update journals in MiB.
+    #[arg(long)]
+    max_mib: Option<u64>,
+    /// Leave at least this much free space on the graph volume at publication, in MiB.
+    #[arg(long, default_value_t = 0)]
+    reserve_mib: u64,
+    #[command(subcommand)]
+    action: Action,
+}
+
+#[derive(Subcommand)]
+enum Action {
+    /// Install a complete RR file. Supply both source options to enable OSM updates.
+    Publish {
+        graph: PathBuf,
+        #[arg(long, requires = "sequence")]
+        source: Option<String>,
+        #[arg(long, requires = "source")]
+        sequence: Option<u64>,
+    },
+    /// Apply the next local osmChange (.osc or .osc.gz) against the original extract.
+    Update(Update),
+    /// Reactivate the previous graph and replication checkpoint.
+    Rollback,
+    /// Remove obsolete files no longer pinned by readers.
+    Gc,
+    /// Show the active and rollback generations.
+    Status,
+}
+
+#[derive(clap::Args)]
+struct Update {
+    change: PathBuf,
+    /// The original, unchanged PBF from which the initial graph was built.
+    #[arg(long)]
+    base: PathBuf,
+    #[arg(long)]
+    source: String,
+    #[arg(long)]
+    sequence: u64,
+    #[arg(long, default_value_t = 256)]
+    sort_mib: usize,
+    #[arg(long)]
+    tmp_dir: Option<PathBuf>,
+    #[arg(long)]
+    strict: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Root {
+    id: u64,
+    base: String,
+    batch: Option<String>,
+    hash: String,
+    source: Option<String>,
+    sequence: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Manifest {
+    pub number: u64,
+    active: Root,
+    previous: Option<Root>,
+}
+
+pub(super) struct Revision {
+    pub graph: Graph,
+    pub number: u64,
+    pub sequence: Option<u64>,
+    _lease: Option<File>,
+}
+
+fn path(dir: &Path, id: u64) -> PathBuf {
+    dir.join(format!("graph-{id}.rr"))
+}
+
+pub(super) fn current(dir: &Path) -> Result<Manifest> {
+    Ok(serde_json::from_reader(File::open(dir.join("CURRENT"))?)?)
+}
+
+impl Manifest {
+    pub(super) fn open(&self, dir: &Path) -> Result<Revision> {
+        self.active.open(dir, self.number)
+    }
+}
+
+impl Root {
+    fn open(&self, dir: &Path, number: u64) -> Result<Revision> {
+        let path = path(dir, self.id);
+        let file = File::open(&path)?;
+        file.lock_shared()?;
+        let graph = Graph::verify(&path)?;
+        ensure!(
+            graph.source_sha256() == self.hash,
+            "graph fingerprint mismatch"
+        );
+        Ok(Revision {
+            graph,
+            number,
+            sequence: self.sequence,
+            _lease: Some(file),
+        })
+    }
+}
+
+impl Revision {
+    pub(super) fn start(dir: &Path, follow: bool) -> Result<Self> {
+        if !follow {
+            return Ok(Self {
+                graph: Graph::open(dir)?,
+                number: 0,
+                sequence: None,
+                _lease: None,
+            });
+        }
+        let manifest = current(dir)?;
+        match manifest.open(dir) {
+            Ok(active) => Ok(active),
+            Err(error) => {
+                let Some(old) = manifest.previous else {
+                    return Err(error);
+                };
+                tracing::warn!(%error, "starting on the previous graph");
+                old.open(dir, old.id)
+            }
+        }
+    }
+}
+
+fn journal(dir: &Path, id: u64) -> PathBuf {
+    dir.join(format!("graph-{id}.json.gz"))
+}
+
+fn collect(dir: &Path, manifest: &Manifest) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        // Collection runs only under the writer lock. No other update can still be
+        // sorting in a private staging directory left behind by a killed publisher.
+        if name.to_str().is_some_and(|s| s.starts_with(".rr-pending-")) {
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else if entry.file_type()?.is_file() {
+                fs::remove_file(entry.path())?;
+            }
+            continue;
+        }
+        let Some(id) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("graph-"))
+            .and_then(|n| n.strip_suffix(".rr").or_else(|| n.strip_suffix(".json.gz")))
+            .and_then(|n| n.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        if id == manifest.active.id
+            || manifest.previous.as_ref().is_some_and(|p| p.id == id)
+            || (entry.path() != path(dir, id) && entry.path() != journal(dir, id))
+            || !entry.file_type()?.is_file()
+        {
+            continue;
+        }
+        let file = File::options().read(true).write(true).open(entry.path())?;
+        if file.try_lock().is_ok() {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn usage(dir: &Path) -> Result<u64> {
+    let mut total = 0;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            total += entry.metadata()?.len();
+        }
+    }
+    Ok(total)
+}
+
+struct Limited<'a> {
+    file: &'a mut File,
+    remaining: u64,
+}
+
+impl Write for Limited<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() as u64 > self.remaining {
+            return Err(io::Error::other("graph store size limit exceeded"));
+        }
+        let count = self.file.write(data)?;
+        self.remaining -= count as u64;
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Budget {
+    limit: u64,
+    reserve: u64,
+}
+
+impl Budget {
+    fn new(args: &Args) -> Result<Self> {
+        let bytes = |n: u64| n.checked_mul(1 << 20).context("invalid size limit");
+        Ok(Self {
+            limit: args.max_mib.map_or(Ok(u64::MAX), bytes)?,
+            reserve: bytes(args.reserve_mib)?,
+        })
+    }
+
+    fn remaining(self, dir: &Path) -> Result<u64> {
+        let logical = self.limit.saturating_sub(usage(dir)?);
+        if self.reserve == 0 {
+            return Ok(logical);
+        }
+        let stat = rustix::fs::statvfs(dir)?;
+        let available = stat.f_bavail.saturating_mul(stat.f_frsize);
+        let free = available
+            .checked_sub(self.reserve)
+            .context("free space below graph reserve")?;
+        Ok(free.min(logical))
+    }
+}
+
+fn stage(dir: &Path) -> Result<NamedTempFile> {
+    Ok(tempfile::Builder::new()
+        .prefix(".rr-pending-")
+        .tempfile_in(dir)?)
+}
+
+fn commit(dir: &Path, next: &Manifest, budget: Budget) -> Result<()> {
+    let mut tmp = stage(dir)?;
+    super::write_json(
+        Limited {
+            file: tmp.as_file_mut(),
+            remaining: budget.remaining(dir)?,
+        },
+        next,
+    )?;
+    tmp.as_file().sync_all()?;
+    budget.remaining(dir)?;
+    let directory = File::open(dir)?;
+    directory.sync_all()?;
+    tmp.persist(dir.join("CURRENT"))?;
+    directory.sync_all()?;
+    if let Err(e) = collect(dir, next) {
+        tracing::warn!(%e, "published, cleanup deferred");
+    }
+    Ok(())
+}
+
+fn existing(dir: &Path) -> Result<Option<Manifest>> {
+    if dir.join("CURRENT").try_exists()? {
+        let old = current(dir)?;
+        collect(dir, &old)?;
+        Ok(Some(old))
+    } else {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            ensure!(
+                entry.file_name() == "LOCK",
+                "use an empty directory for a new graph store"
+            );
+        }
+        Ok(None)
+    }
+}
+
+fn install(graph: &Path, dir: &Path, number: u64, budget: Budget) -> Result<String> {
+    let mut file = File::open(graph)?;
+    let mut tmp = stage(dir)?;
+    let remaining = budget.remaining(dir)?;
+    ensure!(
+        file.metadata()?.len() <= remaining,
+        "graph store size limit exceeded"
+    );
+    #[cfg(target_os = "linux")]
+    let cloned = rustix::fs::ioctl_ficlone(tmp.as_file(), &file).is_ok();
+    #[cfg(not(target_os = "linux"))]
+    let cloned = false;
+    if !cloned {
+        io::copy(
+            &mut file,
+            &mut Limited {
+                file: tmp.as_file_mut(),
+                remaining,
+            },
+        )?;
+    }
+    tmp.as_file().sync_all()?;
+    let hash = Graph::verify(tmp.path())?.source_sha256();
+    tmp.persist_noclobber(path(dir, number))?;
+    Ok(hash)
+}
+
+pub(super) fn run(args: Args) -> Result<()> {
+    let dir = &args.store;
+    if matches!(args.action, Action::Status) {
+        return super::write_json(io::stdout().lock(), &current(dir)?);
+    }
+    fs::create_dir_all(dir)?;
+    let writer = File::options()
+        .create(true)
+        .append(true)
+        .open(dir.join("LOCK"))?;
+    writer
+        .try_lock()
+        .context("another graph publisher is active")?;
+    let old = existing(dir)?;
+    let number = old
+        .as_ref()
+        .map_or(0, |m| m.number)
+        .checked_add(1)
+        .context("revision overflow")?;
+    let budget = Budget::new(&args)?;
+    let active = match args.action {
+        Action::Status => unreachable!(),
+        Action::Gc => return super::write_json(io::stdout().lock(), &old),
+        Action::Rollback => {
+            let previous = old
+                .as_ref()
+                .and_then(|m| m.previous.clone())
+                .context("no previous graph")?;
+            previous.open(dir, number)?;
+            if previous.batch.is_some() {
+                Changes::load(&journal(dir, previous.id))?
+                    .verify(&previous.base, &previous.hash)?;
+            }
+            previous
+        }
+        Action::Update(update) => {
+            let manifest = old.as_ref().context("publish the initial graph first")?;
+            let root = &manifest.active;
+            ensure!(
+                root.source.as_ref() == Some(&update.source),
+                "replication source mismatch"
+            );
+            let sequence = root.sequence.context("missing replication sequence")?;
+            let mut change = File::open(&update.change)?;
+            let mut hash = Sha256::new();
+            io::copy(&mut change, &mut hash)?;
+            change.rewind()?;
+            let digest = format!("{:x}", hash.finalize());
+            if update.sequence == sequence && root.batch.as_ref() == Some(&digest) {
+                return super::write_json(io::stdout().lock(), manifest);
+            }
+            ensure!(
+                sequence.checked_add(1) == Some(update.sequence),
+                "expected the next sequence after {sequence}"
+            );
+            update.apply(dir, manifest, number, budget, digest, change)?
+        }
+        Action::Publish {
+            graph,
+            source,
+            sequence,
+        } => {
+            let hash = install(&graph, dir, number, budget)?;
+            Root {
+                id: number,
+                base: hash.clone(),
+                batch: None,
+                hash,
+                source,
+                sequence,
+            }
+        }
+    };
+    let next = Manifest {
+        number,
+        active,
+        previous: old.map(|m| m.active),
+    };
+    if let Err(e) = commit(dir, &next, budget) {
+        // A failed directory sync can happen after publication. Only discard files when
+        // CURRENT still points to the prior revision or is absent on first publication.
+        if next.active.id == number
+            && (!dir.join("CURRENT").try_exists()? || current(dir)?.number < number)
+        {
+            let _ = fs::remove_file(path(dir, number));
+            let _ = fs::remove_file(journal(dir, number));
+        }
+        return Err(e);
+    }
+    super::write_json(io::stdout().lock(), &next)
+}
+
+impl Update {
+    fn apply(
+        &self,
+        dir: &Path,
+        manifest: &Manifest,
+        number: u64,
+        budget: Budget,
+        digest: String,
+        change: File,
+    ) -> Result<Root> {
+        let root = &manifest.active;
+        let mut changes = if root.batch.is_some() {
+            Changes::load(&journal(dir, root.id))?
+        } else {
+            Changes::default()
+        };
+        ensure!(
+            budget.remaining(dir)? >= 4096,
+            "insufficient graph store budget"
+        );
+        let batch = Changes::from_file(change)?;
+        let revision = manifest.open(dir)?;
+        let scratch = tempfile::Builder::new()
+            .prefix(".rr-pending-")
+            .tempdir_in(self.tmp_dir.as_deref().unwrap_or(dir))?;
+        let options = BuildOptions {
+            sort_bytes: self
+                .sort_mib
+                .checked_mul(1 << 20)
+                .context("invalid sort budget")?,
+            temp_dir: scratch.path(),
+            strict: self.strict,
+        };
+        let graph = rustroute_osm::update(
+            &self.base,
+            &root.base,
+            revision.graph,
+            &mut changes,
+            batch,
+            &options,
+        )?;
+        let mut tmp = stage(dir)?;
+        changes.save(Limited {
+            file: tmp.as_file_mut(),
+            remaining: budget.remaining(dir)?,
+        })?;
+        tmp.as_file().sync_all()?;
+        let output = path(dir, number);
+        let limit = budget.remaining(dir)?;
+        ensure!(!output.try_exists()?, "graph output already exists");
+        graph.save_revision(&output, Some(&path(dir, root.id)), limit)?;
+        drop(graph);
+        let hash = Graph::verify(&output)?.source_sha256();
+        tmp.persist_noclobber(journal(dir, number))?;
+        Ok(Root {
+            id: number,
+            hash,
+            base: root.base.clone(),
+            source: Some(self.source.clone()),
+            sequence: Some(self.sequence),
+            batch: Some(digest),
+        })
+    }
+}

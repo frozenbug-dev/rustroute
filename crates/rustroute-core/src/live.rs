@@ -504,7 +504,7 @@ fn covered(graph: &Graph, segment: SegmentId) -> bool {
 
 impl Graph {
     /// Found by binary search, so matching a feed only costs what the affected ways cost.
-    fn way_segments(&self, way: i64) -> impl Iterator<Item = (usize, &crate::Segment)> {
+    pub fn way_segments(&self, way: i64) -> impl Iterator<Item = (usize, &crate::Segment)> {
         self.way_rows(way).map(|i| (i, &self.segments()[i]))
     }
 

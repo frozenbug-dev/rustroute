@@ -245,7 +245,7 @@ fn legacy_graph_preserves_static_routes_and_requires_rebuild_for_context() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v1.rr");
     let mut g = diamond(false);
-    g.data.old = Some(1);
+    g.data.format = Some(1);
     g.save_old(&path).unwrap();
     let g = Graph::open(&path).unwrap();
     assert_eq!(g.format_version(), 1);
@@ -899,7 +899,7 @@ fn lights_of_one_junction_count_once_and_survive_saving() {
     assert_eq!((saved.format_version(), lost(&saved)), (4, 16_000));
     // Graphs built before v4 still open. RR v2 is v3 without lights.
     for version in [3, 2] {
-        g.data.old = Some(version);
+        g.data.format = Some(version);
         g.save_old(&path).unwrap();
         let old = Graph::open(&path).unwrap();
         assert_eq!((old.format_version(), lost(&old)), (version, 16_000));

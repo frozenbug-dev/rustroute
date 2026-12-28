@@ -8,7 +8,7 @@ use super::{AppState, Prebuilt, refresh};
 use crate::{matrix, route, trip};
 use anyhow::Result;
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::{Body, Bytes},
     extract::{RawQuery, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
@@ -253,6 +253,7 @@ fn deadline(state: &AppState, query: Option<&str>) -> Duration {
 /// Run a search on the blocking pool once a worker is free, with a deadline counted from
 /// when the request arrived and the snapshot pinned at that moment.
 async fn search<T, F>(
+    prebuilt: Arc<Prebuilt>,
     state: &Arc<AppState>,
     started: Instant,
     timeout: Duration,
@@ -262,7 +263,6 @@ where
     T: Send + 'static,
     F: FnOnce(&AppState, &Cancel, &Prebuilt) -> Result<T> + Send + 'static,
 {
-    let prebuilt = state.pin();
     let permit = Arc::clone(&state.searches)
         .acquire_owned()
         .await
@@ -297,6 +297,14 @@ struct Health {
     graph: String,
     source_sha256: String,
     graph_format: u32,
+    /// Publication pinned by this request, or zero in single-file mode.
+    graph_revision: u64,
+    /// Most recent publication seen by the background reader.
+    desired_graph_revision: Option<u64>,
+    /// Reason the previous graph is still serving after a failed reload.
+    graph_reload_error: Option<String>,
+    /// OSM replication sequence of the active graph, when configured.
+    source_sequence: Option<u64>,
     /// The live snapshot requests are served from, if the server has a live store.
     live: Option<Report>,
     /// Requests admitted and not yet answered, including this one.
@@ -311,7 +319,11 @@ struct Health {
         (status = 200, description = "The server is up.", body = Health),
         (status = 503, description = "Too many requests in flight.", body = ErrorBody),
     ))]
-async fn health(State(state): State<Arc<AppState>>) -> Json<Health> {
+async fn health(
+    Extension(snapshot): Extension<Arc<Prebuilt>>,
+    State(state): State<Arc<AppState>>,
+) -> Json<Health> {
+    let reload = state.reload.lock().expect("reload lock");
     Json(Health {
         status: if state.draining.load(Ordering::SeqCst) {
             "draining"
@@ -319,9 +331,13 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Health> {
             "ok"
         },
         graph: state.name.clone(),
-        source_sha256: state.graph.source_sha256(),
-        graph_format: state.graph.format_version(),
-        live: state.pin().live.as_ref().map(|l| l.report().clone()),
+        source_sha256: snapshot.graph().source_sha256(),
+        graph_revision: snapshot.revision().number,
+        desired_graph_revision: reload.desired,
+        graph_reload_error: reload.error.clone(),
+        source_sequence: snapshot.revision().sequence,
+        graph_format: snapshot.graph().format_version(),
+        live: snapshot.live.as_ref().map(|l| l.report().clone()),
         inflight: state.inflight.load(Ordering::SeqCst),
     })
 }
@@ -357,6 +373,7 @@ struct SearchParams {
         (status = 504, description = "The search passed its deadline.", body = ErrorBody),
     ))]
 async fn route_handler(
+    Extension(snapshot): Extension<Arc<Prebuilt>>,
     State(state): State<Arc<AppState>>,
     RawQuery(query): RawQuery,
     headers: HeaderMap,
@@ -365,21 +382,27 @@ async fn route_handler(
     let started = Instant::now();
     let timeout = deadline(&state, query.as_deref());
     let request: route::Request = read_json(&state, &headers, body).await?;
-    search(&state, started, timeout, move |state, cancel, prebuilt| {
-        route::answer(
-            state.graph,
-            request,
-            prebuilt.live.clone(),
-            &route::Options {
-                explain: false,
-                astar: true,
-                cancel: cancel.clone(),
-                sources: state.sources.clone(),
-            },
-            Some(prebuilt),
-            |response| Ok(serde_json::to_vec(response)?),
-        )
-    })
+    search(
+        snapshot,
+        &state,
+        started,
+        timeout,
+        move |state, cancel, prebuilt| {
+            route::answer(
+                prebuilt.graph(),
+                request,
+                prebuilt.live.clone(),
+                &route::Options {
+                    explain: false,
+                    astar: true,
+                    cancel: cancel.clone(),
+                    sources: prebuilt.sources(state),
+                },
+                Some(prebuilt),
+                |response| Ok(serde_json::to_vec(response)?),
+            )
+        },
+    )
     .await
     .map(|body| ([(header::CONTENT_TYPE, "application/json")], body).into_response())
 }
@@ -406,6 +429,7 @@ async fn route_handler(
         (status = 504, description = "The search passed its deadline.", body = ErrorBody),
     ))]
 async fn matrix_handler(
+    Extension(snapshot): Extension<Arc<Prebuilt>>,
     State(state): State<Arc<AppState>>,
     RawQuery(query): RawQuery,
     headers: HeaderMap,
@@ -414,17 +438,23 @@ async fn matrix_handler(
     let started = Instant::now();
     let timeout = deadline(&state, query.as_deref());
     let request: matrix::Request = read_json(&state, &headers, body).await?;
-    search(&state, started, timeout, move |state, cancel, prebuilt| {
-        matrix::answer(
-            state.graph,
-            request,
-            prebuilt.live.clone(),
-            cancel,
-            Some(prebuilt),
-            &state.sources,
-        )
-        .map(Json)
-    })
+    search(
+        snapshot,
+        &state,
+        started,
+        timeout,
+        move |state, cancel, prebuilt| {
+            matrix::answer(
+                prebuilt.graph(),
+                request,
+                prebuilt.live.clone(),
+                cancel,
+                Some(prebuilt),
+                &prebuilt.sources(state),
+            )
+            .map(Json)
+        },
+    )
     .await
 }
 
@@ -451,6 +481,7 @@ async fn matrix_handler(
         (status = 503, description = "Too many requests in flight; retry after a second.", body = ErrorBody),
     ))]
 async fn trip_handler(
+    Extension(snapshot): Extension<Arc<Prebuilt>>,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     body: Body,
@@ -458,10 +489,16 @@ async fn trip_handler(
     let started = Instant::now();
     let request: trip::Request = read_json(&state, &headers, body).await?;
     let timeout = state.timeout;
-    search(&state, started, timeout, move |state, cancel, prebuilt| {
-        trip::answer(state.graph, request, prebuilt.live.as_ref(), cancel)
-            .map(|(response, _)| Json(response))
-    })
+    search(
+        snapshot,
+        &state,
+        started,
+        timeout,
+        move |_, cancel, prebuilt| {
+            trip::answer(prebuilt.graph(), request, prebuilt.live.as_ref(), cancel)
+                .map(|(response, _)| Json(response))
+        },
+    )
     .await
 }
 
@@ -480,14 +517,17 @@ struct LiveStatus {
         (status = 200, description = "The store and the snapshot in use.", body = LiveStatus),
         (status = 409, description = "The server has no live store (`--live`).", body = ErrorBody),
     ))]
-async fn live_status(State(state): State<Arc<AppState>>) -> Result<Json<LiveStatus>, ApiError> {
+async fn live_status(
+    Extension(snapshot): Extension<Arc<Prebuilt>>,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<LiveStatus>, ApiError> {
     let store = live_store(&state)?;
     let status = store
         .status()
         .map_err(|e| ApiError::invalid(format!("{e:#}")))?;
     Ok(Json(LiveStatus {
         store: status,
-        live: state.pin().live.as_ref().map(|l| l.report().clone()),
+        live: snapshot.live.as_ref().map(|l| l.report().clone()),
     }))
 }
 
@@ -504,13 +544,15 @@ async fn live_status(State(state): State<Arc<AppState>>) -> Result<Json<LiveStat
          content_type = "application/geo+json"),
         (status = 409, description = "The server has no live store (`--live`).", body = ErrorBody),
     ))]
-async fn live_features(State(state): State<Arc<AppState>>) -> Result<Response, ApiError> {
+async fn live_features(
+    Extension(snapshot): Extension<Arc<Prebuilt>>,
+    State(state): State<Arc<AppState>>,
+) -> Result<Response, ApiError> {
     live_store(&state)?;
-    let prebuilt = state.pin();
-    let state = Arc::clone(&state);
+    let prebuilt = snapshot;
     let Json(collection) = blocking(move || {
         Ok(match &prebuilt.live {
-            Some(live) => crate::live::features(state.graph, live),
+            Some(live) => crate::live::features(prebuilt.graph(), live),
             None => serde_json::json!({"type": "FeatureCollection", "live": null, "features": []}),
         })
     })

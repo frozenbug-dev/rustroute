@@ -38,6 +38,21 @@ What to watch for:
 - **Use a fast local disk.** With less memory than the graph file, the first request in an area waits for the disk.
 - **`connected` ignores one-way streets.** A point can snap to a street that belongs to the network but that a car cannot legally leave or reach, which gives `no_path`.
 
+## Incremental updates in Romania
+
+Two synthetic edits were applied separately to the same 339.92 MiB Romania graph on Linux with Btrfs. Way 1760 received a 10 km/h limit in one run. In the other, a new residential road joined an interior node of that way, splitting it. Each update repriced one cell at each of three levels. A separate application of each edit with pyosmium followed by a full build gave identical results for 60 route requests and three matrices per edit with `bench/routing.py`. These are single runs on one machine.
+
+| Edit | Update | Full build from changed PBF | New graph exclusive space | Update peak RSS | Full build peak RSS |
+|---|---:|---:|---:|---:|---:|
+| Speed | 5.09 s | 13.83 s | 4.86 MiB | 1.90 GiB | 1.19 GiB |
+| Road insertion | 5.16 s | 13.73 s | 8.98 MiB | 1.88 GiB | 1.25 GiB |
+
+Exclusive space is the new RR file's unshared extents from `btrfs filesystem du`, excluding the source, journal, temporary tables and metadata. Peak RSS from GNU time includes mapped pages. The updater scans the compressed PBF for dependencies, joins only changed ways and their affected neighbours, and reconstructs global tables including connectivity, bounds and spatial indexes. Reusing the partition saves pricing work. A disconnected addition or an empty or overfull cell can trigger full repartitioning. Changes to restriction histories or repeated signals can require repricing every cell. Large edits, deletions and changes that shift section offsets can still rewrite most pages. Filesystems without Linux reflinks store full copies.
+
+Replaying the two edits in sequence used about 283 MiB of simultaneously allocated unlinked scratch files per update, sampled from open descriptors on Linux. The kernel charged about 288 and 292 MiB of writes to the two processes. Reserve scratch space separately from the retained graphs.
+
+[Replay local changes](../bench/updates.py) on a dedicated volume to estimate peak and net disk use from sampled free space. Pass the original PBF, matching graph, scratch volume and consecutive numbered change files in order. The benchmark uses a temporary store and reports JSON lines. Free space measurements can miss short spikes or lag delayed allocation. On Linux the script also samples process write counters, resident memory and the allocated blocks of open unlinked files. See [graph updates](serve.md#graph-updates) for storage limits and recovery.
+
 ## Romania route responses
 
 With direct JSON encoding and shared directions, the warm server returned the same parsed JSON for 624 requests across car, bike and walk, including 68 errors. The table shows median HTTP latency for car routes with steps and lanes on the same Romania graph. Each distance band has 30 point pairs from `bench/routing.py` with seed 1. Distances are straight-line and only successful pairs contribute to the timings.

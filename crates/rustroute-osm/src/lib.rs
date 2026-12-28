@@ -1,8 +1,10 @@
 //! OSM PBF reading for rustroute.
 mod build;
+mod changes;
+pub use changes::Changes;
 mod restriction;
 mod spill;
-pub use build::{BuildOptions, build};
+pub use build::{BuildOptions, build, update};
 mod survey;
 pub use survey::{Survey, survey};
 

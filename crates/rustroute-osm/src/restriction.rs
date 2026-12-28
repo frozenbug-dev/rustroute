@@ -1,5 +1,5 @@
 //! Resolve relation members against the final, directed source spans.
-use osmpbf::{RelMemberType, Relation};
+use osmpbf::RelMemberType;
 use rustroute_core::access::{MODES, Tags, modes};
 use rustroute_core::{
     ArcId, Diagnostics, Graph, Mode, Restriction, SegmentId, TurnCondition, VertexId,
@@ -63,7 +63,13 @@ fn turn_kind<'a>(base: Option<&'a str>, clauses: Option<&'a str>) -> Option<&'a 
     kind.or(base)
 }
 
-pub(super) fn collect(r: &Relation<'_>, tags: Tags<'_>, out: &mut Vec<Raw>, d: &mut Diagnostics) {
+pub(super) fn collect<'a>(
+    id: i64,
+    members: impl Iterator<Item = (Option<&'a str>, RelMemberType, i64)>,
+    tags: Tags<'_>,
+    out: &mut Vec<Raw>,
+    d: &mut Diagnostics,
+) {
     let Some(kind) = tags.get("type") else { return };
     if kind != "restriction" && !kind.starts_with("restriction:") {
         return;
@@ -75,13 +81,13 @@ pub(super) fn collect(r: &Relation<'_>, tags: Tags<'_>, out: &mut Vec<Raw>, d: &
     let mut to = vec![];
     let mut via = vec![];
     let mut via_node = None;
-    for m in r.members() {
-        match (m.role().ok(), &m.member_type) {
-            (Some("from"), RelMemberType::Way) => from.push(m.member_id),
-            (Some("to"), RelMemberType::Way) => to.push(m.member_id),
-            (Some("via"), RelMemberType::Way) => via.push(m.member_id),
+    for (role, ty, member) in members {
+        match (role, ty) {
+            (Some("from"), RelMemberType::Way) => from.push(member),
+            (Some("to"), RelMemberType::Way) => to.push(member),
+            (Some("via"), RelMemberType::Way) => via.push(member),
             (Some("via"), RelMemberType::Node) if via_node.is_none() => {
-                via_node = Some(m.member_id);
+                via_node = Some(member);
             }
             (Some("from" | "to" | "via"), _) => {
                 d.unsupported_restrictions += 1;
@@ -145,7 +151,7 @@ pub(super) fn collect(r: &Relation<'_>, tags: Tags<'_>, out: &mut Vec<Raw>, d: &
             continue;
         }
         out.push(Raw {
-            id: r.id(),
+            id,
             from: from.clone(),
             to: to.clone(),
             via: via.clone(),
@@ -162,19 +168,12 @@ pub(super) fn collect(r: &Relation<'_>, tags: Tags<'_>, out: &mut Vec<Raw>, d: &
 }
 
 fn candidate_starts(graph: &Graph, way: i64) -> impl Iterator<Item = ArcId> + '_ {
-    let segments = graph.segments();
-    let start = segments.partition_point(|s| s.span.way < way);
-    segments
-        .iter()
-        .enumerate()
-        .skip(start)
-        .take_while(move |(_, s)| s.span.way == way)
-        .flat_map(|(i, s)| {
-            [false, true]
-                .into_iter()
-                .filter(move |&rev| s.speeds[usize::from(rev)] != [0; 3])
-                .map(move |rev| SegmentId(i as u32).arc(rev))
-        })
+    graph.way_segments(way).flat_map(|(i, s)| {
+        [false, true]
+            .into_iter()
+            .filter(move |&rev| s.speeds[usize::from(rev)] != [0; 3])
+            .map(move |rev| SegmentId(i as u32).arc(rev))
+    })
 }
 
 fn head(graph: &Graph, a: ArcId) -> VertexId {

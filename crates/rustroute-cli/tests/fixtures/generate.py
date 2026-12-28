@@ -167,3 +167,16 @@ header = blob(b"OSMHeader", field(4, b"OsmSchema-V0.6"))
 table = field(1, b"".join(field(1, s.encode()) for s in strings))
 data = blob(b"OSMData", table + field(2, ways) + field(2, rels) + field(2, nodes))
 Path(__file__).with_name("streets.osm.pbf").write_bytes(header + data)
+
+# Independent full snapshot for the incremental edit in routing.rs. A new road splits the
+# existing via way at 27. Removing a restriction allows the short car route through 4.
+updated_nodes = nodes + node(300, 21, -2)
+updated_ways = ways + way(300, [27, 300], oneway="no", name="A & B")
+updated_rels = rels + restriction(300, [20, 21, 21], "no_right_turn", True)
+# Construct the base without the objects that the edit replaces or removes.
+updated_ways = updated_ways.replace(way(15, [6, 7]), b"")
+updated_rels = updated_rels.replace(restriction(101, [11, 4, 14], "no_right_turn", True, **{"except": "bicycle"}), b"")
+updated_nodes = updated_nodes.replace(node(3, 1, 2), node(3, 1, 3))
+table = field(1, b"".join(field(1, s.encode()) for s in strings))
+data = blob(b"OSMData", table + field(2, updated_ways) + field(2, updated_rels) + field(2, updated_nodes))
+Path(__file__).with_name("updated.osm.pbf").write_bytes(header + data)

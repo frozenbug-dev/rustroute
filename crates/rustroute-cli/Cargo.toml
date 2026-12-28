@@ -12,6 +12,9 @@ path = "src/main.rs"
 
 [dependencies]
 jiff.workspace = true
+self_cell.workspace = true
+sha2.workspace = true
+rustix.workspace = true
 rustroute-core = { workspace = true, features = ["openapi"] }
 serde.workspace = true
 serde_json.workspace = true

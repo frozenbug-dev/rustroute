@@ -26,6 +26,7 @@ mod tags;
 mod tests;
 pub mod trip;
 mod turns;
+mod update;
 
 use access::{Facts, FactsRef};
 use anyhow::{Context, Result, ensure};
@@ -284,9 +285,8 @@ fn capacity(table: &'static str, used: usize, limit: u64) -> Result<()> {
 
 #[derive(Debug, Default)]
 pub struct GraphBuilder {
-    // The RR version it was read from, for the formats before the current one: v1 keeps no tags,
-    // and v2 neither traffic lights nor stop signs.
-    old: Option<u32>,
+    // Ordinary builds use RR v4. A patched graph may append vertices outside cell order.
+    format: Option<u32>,
     limits: Limits,
     // Where the tables grow. On the heap without one.
     dir: Option<PathBuf>,
@@ -626,12 +626,12 @@ pub struct Graph {
 
 impl Graph {
     pub fn format_version(&self) -> u32 {
-        self.data.old.unwrap_or(storage::VERSION)
+        self.data.format.unwrap_or(storage::VERSION)
     }
 
     /// Whether it was read from RR v1, which only holds fixed speeds.
     fn legacy(&self) -> bool {
-        self.data.old == Some(1)
+        self.data.format == Some(1)
     }
 
     pub fn facts(&self, id: SegmentId) -> Option<FactsRef<'_>> {

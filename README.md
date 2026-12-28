@@ -298,6 +298,19 @@ Inspecting a PBF logs element counts; `--survey` counts tag presence. Inspecting
 
 `build` sorts node references on disk next to the output (or in `--tmp-dir`). `--sort-mib` (default 256) budgets the sort buffers; numbering and cutting up the finished graph needs memory on top. A finished graph replaces the destination atomically. The graph format is experimental: rebuild from the PBF after upgrading. See [scale](docs/scale.md) for measurements: Europe builds in half an hour within 40 GiB and serves from as little as 6 GiB; the whole planet builds in 1 h 41 min on the same machine, serves from 8 GiB, and answers a 3,000 km car route in about 40 ms.
 
+### Update a running graph
+
+Use a dedicated graph store to publish complete graphs or apply OSM changes while requests keep running. For incremental updates, keep the exact PBF used to build the graph and use the matching replication source and sequence. The numbers below are examples.
+
+```sh
+rustroute graph --store data/out/romania-store publish data/out/romania.rr --source romania --sequence 100
+rustroute serve --graph-store data/out/romania-store
+# From another terminal
+rustroute graph --store data/out/romania-store update 101.osc.gz --base data/in/romania.osm.pbf --source romania --sequence 101
+```
+
+This feature is experimental. The updater scans the retained PBF and recuts affected roads. Linux filesystems with reflinks can share unchanged pages between revisions. Allow space for complete copies on other filesystems. See [running updates and rollback](docs/serve.md#graph-updates) and [disk measurements](docs/scale.md#incremental-updates-in-romania).
+
 ### Routing coverage
 
 - Speeds come from road class, mode and numeric speed limits, including directional limits and mph. A profile can add delays. There is no automatic traffic, elevation or traffic-signal model.

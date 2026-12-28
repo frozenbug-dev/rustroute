@@ -185,7 +185,16 @@ impl Cells {
 }
 
 fn finest_cells(graph: &Graph) -> usize {
-    // Vertices are ordered by cell.
+    // Only needed during construction and full verification. Updated graphs can append
+    // junctions to any cell without renumbering the untouched roads.
+    if graph.format_version() == crate::storage::PATCHED {
+        return graph
+            .vertices()
+            .iter()
+            .map(|v| v.cell as usize + 1)
+            .max()
+            .unwrap_or(0);
+    }
     graph.vertices().last().map_or(0, |v| v.cell as usize + 1)
 }
 
@@ -234,10 +243,68 @@ impl Graph {
             ..Cells::default()
         };
         for mode in MODES {
-            cells.modes[mode as usize] = price_mode(&graph, &cells, mode, limit)?;
+            cells.modes[mode as usize] = price_mode(&graph, &cells, mode, limit, None)?;
         }
         graph.cells = Some(cells);
         Ok(graph)
+    }
+
+    /// Reuse the old partition after splicing. A detached new component, an empty cell
+    /// or an overfull leaf needs a fresh cut. Searches require nested, contiguous cell IDs.
+    pub fn optimize_update(mut self, mut old: Self, recut: &HashSet<i64>) -> Result<Self> {
+        let mut counts = vec![0_u32; finest_cells(&old)];
+        let fits = old.by_place
+            && self.vertices().iter().all(|v| {
+                let Some(n) = counts.get_mut(v.cell as usize) else {
+                    return false;
+                };
+                *n += 1;
+                *n <= SIZES[0]
+            })
+            && !counts.contains(&0);
+        if !fits {
+            tracing::info!("changed roads no longer fit, rebuilding the partition");
+            return self.optimize();
+        }
+        let Some(mut cells) = old.cells.take() else {
+            return self.optimize();
+        };
+        self.by_place = true;
+        let mut dirty = Open::default();
+        for graph in [&old, &self] {
+            for s in graph.segments() {
+                if recut.contains(&s.span.way) {
+                    cells.open(&mut dirty, graph.finest_cell(s.from));
+                    cells.open(&mut dirty, graph.finest_cell(s.to));
+                }
+            }
+        }
+        // A restriction prefix or a repeated signal can change the price of an arc
+        // beyond the edited roads. Reprice everything if either set changed.
+        let reuse = self.rules == old.rules
+            && self.repeated_lights[..] == old.repeated_lights[..]
+            && self
+                .repeated_lights
+                .iter()
+                .chain(self.rules.iter().flat_map(|r| r.arcs.iter()))
+                .all(|&a| self.segment(a).span == old.segment(a).span);
+        tracing::info!(reuse, dirty_cells=?dirty.0.iter().map(HashSet::len).collect::<Vec<_>>(), "retained graph partition");
+        for mode in MODES {
+            let previous = std::mem::take(&mut cells.modes[mode as usize]);
+            cells.modes[mode as usize] = price_mode(
+                &self,
+                &cells,
+                mode,
+                u32::MAX,
+                reuse.then_some(Reuse {
+                    previous: &previous,
+                    dirty: &dirty,
+                    old: &old,
+                }),
+            )?;
+        }
+        self.cells = Some(cells);
+        Ok(self)
     }
 
     /// The cells of a graph big enough to have any use for them.
@@ -257,7 +324,13 @@ impl Graph {
 }
 
 /// Everything a trip of this mode may do in each cell, priced from the finest level up.
-fn price_mode(graph: &Graph, cells: &Cells, mode: Mode, limit: u32) -> Result<Overlay> {
+fn price_mode(
+    graph: &Graph,
+    cells: &Cells,
+    mode: Mode,
+    limit: u32,
+    reuse: Option<Reuse<'_>>,
+) -> Result<Overlay> {
     let policy = graph.default_policy(mode);
     let histories = policy.histories();
     // Every state on a road between two finest cells, which are all there are on any level.
@@ -283,7 +356,13 @@ fn price_mode(graph: &Graph, cells: &Cells, mode: Mode, limit: u32) -> Result<Ov
             cells.cell(level, from) != cells.cell(level, to)
         });
         let count = cells.count(level, finest);
-        let next = price_level(&policy, cells, &overlay, level, count, &crossings, limit)?;
+        let plan = Pricing {
+            limit,
+            reuse: reuse
+                .as_ref()
+                .map(|r| (&r.previous.levels[level], r.dirty, r.old)),
+        };
+        let next = price_level(&policy, cells, &overlay, level, count, &crossings, &plan)?;
         tracing::debug!(
             ?mode,
             level,
@@ -300,6 +379,54 @@ fn price_mode(graph: &Graph, cells: &Cells, mode: Mode, limit: u32) -> Result<Ov
 /// The entries of one cell, its exits and the prices between them.
 type Ways = (Vec<Crossing>, Vec<Crossing>, Vec<Price>);
 
+#[derive(Clone, Copy)]
+struct Reuse<'a> {
+    previous: &'a Overlay,
+    dirty: &'a Open,
+    old: &'a Graph,
+}
+
+struct Pricing<'a> {
+    limit: u32,
+    reuse: Option<(&'a Level, &'a Open, &'a Graph)>,
+}
+
+impl Pricing<'_> {
+    fn unchanged(
+        &self,
+        graph: &Graph,
+        level: usize,
+        cell: u32,
+        entries: &[Crossing],
+        exits: &[Crossing],
+    ) -> Option<Vec<Price>> {
+        let (old, dirty, prior) = self.reuse?;
+        if dirty.contains(level, cell) {
+            return None;
+        }
+        let a = old.rows[cell as usize];
+        let b = old.rows[cell as usize + 1];
+        // A deletion before the cell can shift all its arc IDs. Preserve the matrix
+        // only if both axes still refer to the same directed spans in the same order.
+        let same = |was: &[Crossing], now: &[Crossing]| {
+            was.len() == now.len()
+                && was.iter().zip(now).all(|(x, y)| {
+                    x.history == y.history
+                        && x.arc.reverse() == y.arc.reverse()
+                        && prior.segment(x.arc).span == graph.segment(y.arc).span
+                })
+        };
+        if !same(
+            &old.entries[a.entries as usize..b.entries as usize],
+            entries,
+        ) || !same(&old.exits[a.exits as usize..b.exits as usize], exits)
+        {
+            return None;
+        }
+        Some(old.prices[a.prices as usize..b.prices as usize].to_vec())
+    }
+}
+
 fn price_level(
     policy: &Policy<'_>,
     cells: &Cells,
@@ -307,7 +434,7 @@ fn price_level(
     level: usize,
     count: usize,
     crossings: &[Crossing],
-    limit: u32,
+    plan: &Pricing<'_>,
 ) -> Result<Level> {
     let graph = policy.graph;
     let dir = graph.data.dir.as_deref();
@@ -341,13 +468,16 @@ fn price_level(
                 || Local::new(policy, cells, finer),
                 |local, &cell| {
                     let (entries, exits) = (of(&entries, cell), of(&exits, cell));
+                    if let Some(prices) = plan.unchanged(graph, level, cell, &entries, &exits) {
+                        return Some((entries, exits, prices));
+                    }
                     local.scope(level, cell);
                     let mut found = Vec::with_capacity(entries.len() * exits.len());
                     for &from in &entries {
                         local.run(from, None);
                         for &to in &exits {
                             found.push(match local.cost(to) {
-                                Some(cost) => price(cost, limit)?,
+                                Some(cost) => price(cost, plan.limit)?,
                                 None => NO_WAY,
                             });
                         }
@@ -895,6 +1025,49 @@ mod tests {
             }
         }
         found
+    }
+
+    #[test]
+    fn new_road_preserves_neighbouring_cells_and_exact_costs() {
+        let old = town(11);
+        let mut patch = GraphBuilder::default();
+        let a = old.vertices()[0];
+        let b = *old.vertices().last().unwrap();
+        let start = patch.vertex(a.node, a.coord, a.pass).unwrap();
+        let end = patch.vertex(b.node, b.coord, b.pass).unwrap();
+        let mid = patch
+            .vertex(5000, Coord::from_degrees(45.004, 26.004), crate::ALL)
+            .unwrap();
+        let class = patch
+            .add_class(&Facts::from([("highway".into(), "primary".into())]))
+            .unwrap();
+        for (i, (from, to)) in [(start, mid), (mid, end)].into_iter().enumerate() {
+            patch
+                .classified_segment(
+                    from,
+                    to,
+                    Span {
+                        way: 5000,
+                        first: i as u32,
+                        last: i as u32 + 1,
+                    },
+                    &[],
+                    class,
+                )
+                .unwrap();
+        }
+        let recut = HashSet::from([5000]);
+        let mut next = patch.splice(&old, &recut, &HashSet::new()).unwrap();
+        next.set_restrictions(old.rules.clone()).unwrap();
+        let n = finest_cells(&old);
+        let updated = next.optimize_update(old, &recut).unwrap();
+        assert_eq!(finest_cells(&updated), n);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("patched.rr");
+        updated.save(&file).unwrap();
+        let reopened = Graph::verify(&file).unwrap();
+        assert_eq!(reopened.format_version(), 5);
+        assert!(compare(&reopened, None, 55) > 0);
     }
 
     #[test]

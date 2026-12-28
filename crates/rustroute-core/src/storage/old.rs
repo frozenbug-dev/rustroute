@@ -91,7 +91,7 @@ impl Graph {
             "unsupported graph version {version}"
         );
         let mut b = GraphBuilder {
-            old: Some(version),
+            format: Some(version),
             source_sha256: bytes(&mut r)?,
             diagnostics: Diagnostics {
                 missing_refs: u64::from_le_bytes(bytes(&mut r)?),
@@ -244,7 +244,7 @@ impl Graph {
         };
         let mut w = io::BufWriter::new(&mut stream);
         w.write_all(MAGIC)?;
-        let version = self.data.old.unwrap_or(VERSION);
+        let version = self.data.format.unwrap_or(VERSION);
         w.write_all(&version.to_le_bytes())?;
         w.write_all(&self.data.source_sha256)?;
         let d = self.diagnostics();

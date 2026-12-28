@@ -378,3 +378,99 @@ fn through_points_keep_the_approach_barriers_and_one_shared_snap() {
         );
     }
 }
+
+fn network(g: &Graph) -> Vec<String> {
+    let mut roads = Vec::new();
+    for (i, s) in g.segments().iter().enumerate() {
+        let id = rustroute_core::SegmentId(i as u32);
+        let ends = [s.from, s.to].map(|v| {
+            let v = g.vertices()[v.0 as usize];
+            (v.node, v.pass)
+        });
+        roads.push(format!(
+            "{:?} {ends:?} {:?} {:?} {:?}",
+            s.span,
+            s.speeds,
+            g.shape(id),
+            g.facts(id).unwrap().to_owned()
+        ));
+    }
+    for r in g.restrictions() {
+        let spans = r
+            .arcs
+            .iter()
+            .map(|a| (g.segments()[a.segment().0 as usize].span, a.reverse()))
+            .collect::<Vec<_>>();
+        roads.push(format!("{} {} {} {spans:?}", r.relation, r.only, r.modes));
+    }
+    roads.sort();
+    roads
+}
+
+#[test]
+fn patch_matches_independent_full_snapshot() {
+    use rustroute_osm::{Changes, update};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let path = dir.join("edit.osc");
+    fs::write(
+        &path,
+        r#"<osmChange version="0.6">
+      <delete><way id="15"/><relation id="101"/></delete>
+      <modify><node id="3" lat="0.003" lon="0.001"/></modify>
+      <create>
+        <node id="300" lat="-0.002" lon="0.021"/>
+        <way id="300"><nd ref="27"/><nd ref="300"/><tag k="highway" v="residential"/>
+          <tag k="oneway" v="no"/><tag k="name" v="A &amp; B"/></way>
+        <relation id="300"><member type="way" ref="20" role="from"/>
+         <member type="node" ref="21" role="via"/><member type="way" ref="21" role="to"/>
+         <tag k="type" v="restriction"/><tag k="restriction" v="no_right_turn"/></relation>
+      </create></osmChange>"#,
+    )
+    .unwrap();
+    let options = BuildOptions {
+        sort_bytes: 128,
+        temp_dir: dir,
+        strict: false,
+    };
+    let reference = build(
+        &Path::new(INPUT).with_file_name("updated.osm.pbf"),
+        &options,
+    )
+    .unwrap();
+    let original = import(dir, 128);
+    let base = original.source_sha256();
+    let mut changes = Changes::default();
+    let patched = update(
+        Path::new(INPUT),
+        &base,
+        original,
+        &mut changes,
+        Changes::read(&path).unwrap(),
+        &options,
+    )
+    .unwrap();
+    assert_eq!(network(&patched), network(&reference));
+    assert_eq!(patched.diagnostics(), reference.diagnostics());
+    for mode in [Mode::Car, Mode::Bike, Mode::Walk] {
+        let route = |g: &Graph| g.route(point(0.), point(3.), mode, 1.).unwrap();
+        assert_eq!(ways(&route(&patched)), ways(&route(&reference)));
+    }
+    fs::write(&path,r#"<osmChange version="0.6"><delete><way id="300"/><node id="300"/><relation id="300"/></delete></osmChange>"#).unwrap();
+    let merged = update(
+        Path::new(INPUT),
+        &base,
+        patched,
+        &mut changes,
+        Changes::read(&path).unwrap(),
+        &options,
+    )
+    .unwrap();
+    assert_eq!(merged.way_segments(21).count(), 2);
+    assert!(
+        !merged
+            .vertices()
+            .iter()
+            .any(|v| v.node == 27 || v.node == 300)
+    );
+}

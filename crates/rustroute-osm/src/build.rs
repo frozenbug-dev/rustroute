@@ -1,10 +1,11 @@
 //! Join nodes to way occurrences, then restore way order. Both sorts can spill.
+mod update;
 use super::{
     restriction::{self, Raw},
     spill::{Sort, SpillStats},
 };
 use anyhow::{Context, Result, ensure};
-use osmpbf::{BlobDecode, BlobReader, Element, Way};
+use osmpbf::{BlobDecode, BlobReader, Element, RelMemberType};
 use rustroute_core::{
     ALL, Coord, Graph, GraphBuilder, Span, VertexId,
     access::{Facts, Tags},
@@ -15,6 +16,7 @@ use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
 use std::time::Instant;
+pub use update::update;
 
 #[derive(Debug)]
 pub struct BuildOptions<'a> {
@@ -84,7 +86,7 @@ struct Import<'a> {
 }
 
 impl Import<'_> {
-    fn node(&mut self, id: i64, lat: i32, lon: i32, tags: Tags<'_>) -> Result<()> {
+    fn node(&mut self, id: i64, lat: i32, lon: i32, tags: Tags<'_>, needed: bool) -> Result<()> {
         let pass = if tags.0.is_empty() {
             ALL
         } else {
@@ -97,11 +99,14 @@ impl Import<'_> {
             // A control keeps its node as a vertex, since it is no longer a plain `ALL`.
             tags.pass() | tags.controls()
         };
+        if !needed {
+            return Ok(());
+        }
         self.nodes
             .push([id, NODE, pack(lat, lon), i64::from(pass)], &mut self.stats)
     }
 
-    fn way(&mut self, w: &Way<'_>, tags: Tags<'_>) -> Result<()> {
+    fn way(&mut self, id: i64, refs: impl Iterator<Item = i64>, tags: Tags<'_>) -> Result<()> {
         if tags.get("highway").is_none() && !tags.ferry() {
             return Ok(());
         }
@@ -115,16 +120,16 @@ impl Import<'_> {
                     return Ok(());
                 }
                 let duration = tags.get("duration").map(str::to_owned);
-                self.ferries.insert(w.id(), Ferry { facts, duration });
+                self.ferries.insert(id, Ferry { facts, duration });
                 FERRY
             }
             Some(class) => class,
             None if tags.potential().is_some() => self.builder.add_class(&facts)?,
             None => return Ok(()),
         };
-        ensure!(w.id() != NODE, "unsupported way ID");
+        ensure!(id != NODE, "unsupported way ID");
         let attrs = i64::from(class);
-        let refs = w.refs().collect::<Vec<_>>();
+        let refs = refs.collect::<Vec<_>>();
         let count = refs.len();
         if count < 2 {
             return Ok(());
@@ -134,7 +139,7 @@ impl Import<'_> {
             let split = i == 0 || i == count - 1 || (ring && i == count / 2);
             let flags = if split { attrs | SPLIT } else { attrs };
             self.nodes
-                .push([node, w.id(), i as i64, flags], &mut self.stats)?;
+                .push([node, id, i as i64, flags], &mut self.stats)?;
         }
         Ok(())
     }
@@ -171,30 +176,31 @@ impl Import<'_> {
                 match element {
                     Element::Node(n) => {
                         tags.extend(n.tags());
-                        self.node(n.id(), n.decimicro_lat(), n.decimicro_lon(), Tags(&tags))?;
+                        self.node(
+                            n.id(),
+                            n.decimicro_lat(),
+                            n.decimicro_lon(),
+                            Tags(&tags),
+                            true,
+                        )?;
                     }
                     Element::DenseNode(n) => {
                         tags.extend(n.tags());
-                        self.node(n.id(), n.decimicro_lat(), n.decimicro_lon(), Tags(&tags))?;
+                        self.node(
+                            n.id(),
+                            n.decimicro_lat(),
+                            n.decimicro_lon(),
+                            Tags(&tags),
+                            true,
+                        )?;
                     }
                     Element::Way(w) => {
                         tags.extend(w.tags());
-                        self.way(&w, Tags(&tags))?;
+                        self.way(w.id(), w.refs(), Tags(&tags))?;
                     }
                     Element::Relation(r) => {
                         tags.extend(r.tags());
-                        if Tags(&tags).get("type") == Some("connectivity") {
-                            if let Some(value) = Tags(&tags).get("connectivity") {
-                                connectivity(&r, value, &mut self.builder);
-                            }
-                            continue;
-                        }
-                        restriction::collect(
-                            &r,
-                            Tags(&tags),
-                            &mut self.restrictions,
-                            &mut self.builder.diagnostics,
-                        );
+                        self.relation(r.id(), members(&r), Tags(&tags));
                     }
                 }
             }
@@ -202,20 +208,52 @@ impl Import<'_> {
         self.builder.source_sha256 = hash.finalize().into();
         Ok(())
     }
+
+    fn relation<'a>(
+        &mut self,
+        id: i64,
+        members: impl Iterator<Item = (Option<&'a str>, RelMemberType, i64)>,
+        tags: Tags<'_>,
+    ) {
+        if tags.get("type") == Some("connectivity") {
+            if let Some(value) = tags.get("connectivity") {
+                connectivity(members, value, &mut self.builder);
+            }
+        } else {
+            restriction::collect(
+                id,
+                members,
+                tags,
+                &mut self.restrictions,
+                &mut self.builder.diagnostics,
+            );
+        }
+    }
 }
 
-fn connectivity(r: &osmpbf::Relation<'_>, value: &str, builder: &mut GraphBuilder) {
+fn members<'a>(
+    r: &'a osmpbf::Relation<'a>,
+) -> impl Iterator<Item = (Option<&'a str>, RelMemberType, i64)> {
+    r.members()
+        .map(|m| (m.role().ok(), m.member_type, m.member_id))
+}
+
+fn connectivity<'a>(
+    members: impl Iterator<Item = (Option<&'a str>, RelMemberType, i64)>,
+    value: &str,
+    builder: &mut GraphBuilder,
+) {
     use osmpbf::RelMemberType::{Node, Way};
     let (mut from, mut via, mut to) = (None, None, None);
-    for m in r.members() {
-        let slot = match (m.role().ok(), m.member_type) {
+    for (role, ty, member) in members {
+        let slot = match (role, ty) {
             (Some("from"), Way) => &mut from,
             (Some("via"), Node) => &mut via,
             (Some("to"), Way) => &mut to,
             (Some("from" | "via" | "to"), _) => return,
             _ => continue,
         };
-        if slot.replace(m.member_id).is_some() {
+        if slot.replace(member).is_some() {
             return;
         }
     }

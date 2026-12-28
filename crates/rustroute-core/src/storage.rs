@@ -1,4 +1,4 @@
-//! RR v4: the graph's tables as they are in memory, each in its own section of the file, so
+//! RR v4 and v5: the graph's tables as they are in memory, each in its own section of the file, so
 //! that opening a graph maps the file instead of reading it. Little endian.
 //!
 //! The file starts with one page: the magic, the version, the file's length, the list of
@@ -25,10 +25,12 @@ use std::{
     path::Path,
     sync::Arc,
 };
-use tempfile::NamedTempFile;
 
 const MAGIC: &[u8; 8] = b"RUSTROUT";
 pub(super) const VERSION: u32 = 4;
+/// Patched tables can keep old row numbers and append a vertex to any cell. A v4
+/// reader assumes the final vertex belongs to the last cell, so it must reject these.
+pub(super) const PATCHED: u32 = 5;
 /// Sections start on a page, so that reading one table does not touch another.
 const PAGE: usize = 4096;
 const ENTRY: usize = 32;
@@ -108,9 +110,44 @@ pub(crate) struct Writer<'a> {
     out: BufWriter<&'a mut File>,
     at: u64,
     entries: Vec<Entry>,
+    previous: Option<Arc<Mmap>>,
+    limit: u64,
+    shared: u64,
+    version: u32,
 }
 
 impl Writer<'_> {
+    // When the temporary file is a private reflink, skip runs of identical pages.
+    // Always write padding too, as the previous section may have been longer.
+    fn append(&mut self, bytes: &[u8]) -> Result<()> {
+        let start = self.at as usize;
+        self.at += bytes.len() as u64;
+        ensure!(self.at <= self.limit, "graph store size limit exceeded");
+        let Some(old) = &self.previous else {
+            self.out.write_all(bytes)?;
+            return Ok(());
+        };
+        let mut skip = 0;
+        for (i, page) in bytes.chunks(PAGE).enumerate() {
+            let at = start + i * PAGE;
+            if old.get(at..at + page.len()) == Some(page) {
+                skip += page.len() as i64;
+            } else {
+                if skip > 0 {
+                    self.out.seek(SeekFrom::Current(skip))?;
+                    self.shared += skip as u64;
+                    skip = 0;
+                }
+                self.out.write_all(page)?;
+            }
+        }
+        if skip > 0 {
+            self.out.seek(SeekFrom::Current(skip))?;
+            self.shared += skip as u64;
+        }
+        Ok(())
+    }
+
     pub(crate) fn section<T: Pod>(&mut self, kind: Section, part: u32, rows: &[T]) -> Result<()> {
         self.chunks(kind, part, [rows])
     }
@@ -123,19 +160,18 @@ impl Writer<'_> {
         chunks: impl IntoIterator<Item = &'r [T]>,
     ) -> Result<()> {
         let start = self.at.next_multiple_of(PAGE as u64);
-        self.out
-            .write_all(&[0; PAGE][..(start - self.at) as usize])?;
+        self.append(&[0; PAGE][..(start - self.at) as usize])?;
         let mut hash = crc32fast::Hasher::new();
         let mut len = 0;
         for rows in chunks {
             // In pieces, so that a big table's pages can be dropped again behind the writer.
             for bytes in bytemuck::cast_slice::<T, u8>(rows).chunks(1 << 20) {
                 hash.update(bytes);
-                self.out.write_all(bytes)?;
+                self.append(bytes)?;
                 len += bytes.len() as u64;
             }
         }
-        self.at = start + len;
+        debug_assert_eq!(self.at, start + len);
         self.entries.push(Entry {
             kind: kind as u32,
             part,
@@ -153,7 +189,7 @@ impl Writer<'_> {
         );
         let mut page = Vec::with_capacity(PAGE);
         page.extend(MAGIC);
-        page.extend(VERSION.to_le_bytes());
+        page.extend(self.version.to_le_bytes());
         page.extend((self.entries.len() as u32).to_le_bytes());
         page.extend(self.at.to_le_bytes());
         for e in &self.entries {
@@ -169,6 +205,14 @@ impl Writer<'_> {
         self.out.seek(SeekFrom::Start(0))?;
         self.out.write_all(&page)?;
         self.out.flush()?;
+        self.out.get_ref().set_len(self.at)?;
+        if self.previous.is_some() {
+            tracing::info!(
+                skipped_bytes = self.shared,
+                file_bytes = self.at,
+                "saved graph using a private reflink"
+            );
+        }
         Ok(())
     }
 }
@@ -330,19 +374,46 @@ const BARRIERS: [Section; 4] = [
     Section::BarrierBytes,
 ];
 
+fn clone_pages(target: &File, previous: Option<&Path>, limit: u64) -> Result<Option<Arc<Mmap>>> {
+    #[cfg(target_os = "linux")]
+    if let Some(path) = previous {
+        let source = File::open(path)?;
+        if source.metadata()?.len() <= limit && rustix::fs::ioctl_ficlone(target, &source).is_ok() {
+            return Ok(Some(map_file(&source)?));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (target, previous, limit);
+    Ok(None)
+}
+
 impl Graph {
     /// Write to a private file in the same directory before publishing by rename.
     pub fn save(&self, path: &Path) -> Result<()> {
+        self.save_revision(path, None, u64::MAX)
+    }
+
+    /// Save a new immutable graph, sharing identical pages with a previous version when the
+    /// filesystem supports it. The limit is logical output bytes even when blocks are shared.
+    pub fn save_revision(&self, path: &Path, previous: Option<&Path>, limit: u64) -> Result<()> {
+        ensure!(limit >= PAGE as u64, "graph store size limit exceeded");
         ensure!(
-            self.data.old.is_none_or(|version| version > 2),
+            self.data.format.is_none_or(|version| version > 2),
             "rebuild the graph from its PBF to save it in the current format"
         );
-        let mut file = NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+        let mut file = tempfile::Builder::new()
+            .prefix(".rr-pending-")
+            .tempfile_in(path.parent().unwrap_or(Path::new(".")))?;
+        let previous = clone_pages(file.as_file(), previous, limit)?;
         file.as_file_mut().write_all(&[0; PAGE])?;
         let mut w = Writer {
             out: BufWriter::with_capacity(1 << 20, file.as_file_mut()),
             at: PAGE as u64,
             entries: Vec::new(),
+            previous,
+            limit,
+            shared: 0,
+            version: self.format_version().max(VERSION),
         };
         let meta = Meta {
             source_sha256: self.data.source_sha256,
@@ -415,8 +486,9 @@ impl Graph {
         let mut start = [0; 12];
         file.read_exact(&mut start).context("truncated graph")?;
         ensure!(&start[..8] == MAGIC, "expected rustroute graph");
-        if start[8..] == VERSION.to_le_bytes() {
-            Self::from_sections(&Sections::read(&file)?)
+        let version = u32::from_le_bytes(start[8..].try_into()?);
+        if matches!(version, VERSION | PATCHED) {
+            Self::from_sections(&Sections::read(&file)?, version)
         } else {
             Self::open_old(path)
         }
@@ -425,7 +497,7 @@ impl Graph {
     /// Open a graph after checking every byte and every reference between its tables.
     pub fn verify(path: &Path) -> Result<Self> {
         let graph = Self::open(path)?;
-        if graph.format_version() == VERSION {
+        if matches!(graph.format_version(), VERSION | PATCHED) {
             let sections = Sections::read(&File::open(path)?)?;
             sections.entries.par_iter().try_for_each(|e| {
                 ensure!(
@@ -441,12 +513,13 @@ impl Graph {
         Ok(graph)
     }
 
-    fn from_sections(s: &Sections) -> Result<Self> {
+    fn from_sections(s: &Sections, version: u32) -> Result<Self> {
         let meta: Meta = serde_json::from_slice(s.checked(Section::Meta)?)?;
         s.checked(Section::Groups)?;
         let mut rules = s.checked(Section::Restrictions)?;
         let rules = old::read_restrictions(&mut rules, meta.restrictions, false)?;
         let data = GraphBuilder {
+            format: Some(version),
             source_sha256: meta.source_sha256,
             connectivity: if s.entry(Section::Connectivity, 0).is_some() {
                 serde_json::from_slice(s.checked(Section::Connectivity)?)?
@@ -562,7 +635,9 @@ impl Graph {
                 && arcs
                 && orders
                 && ascending(&self.offsets, self.arcs.len())
-                && self.vertices().is_sorted_by_key(|v| v.cell)
+                && (self.format_version() == PATCHED
+                    || self.vertices().is_sorted_by_key(|v| v.cell))
+                && self.vertices().iter().all(|v| (v.cell as usize) < vertices)
                 && self.cells.as_ref().is_none_or(|c| c.fits(self)),
             "graph tables that do not fit each other"
         );

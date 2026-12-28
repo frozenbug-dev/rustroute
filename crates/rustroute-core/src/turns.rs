@@ -20,7 +20,7 @@ impl TurnCondition {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Restriction {
     pub relation: i64,
     pub modes: u8,

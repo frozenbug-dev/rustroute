@@ -13,6 +13,57 @@ curl -s localhost:8091/route -d '{"schema":1,"mode":"car","locations":[[26.0963,
 
 On start the server prints `{"listening": "<address>"}` on stdout (`--listen 127.0.0.1:0` picks a free port), then logs with `tracing`.
 
+## Graph updates
+
+Single-file serving keeps using the file it opened at startup. To let a server follow new graphs, publish to a **dedicated, initially empty directory** and pass the directory to `serve --graph-store`. Keep graph and live stores separate. The store owns numbered graph and journal files and all names starting with `.rr-pending-`. Never edit, truncate or replace the numbered files yourself. The example uses a local source label and illustrative sequence numbers.
+
+```sh
+store=data/out/romania-store
+rustroute graph --store "$store" publish data/out/romania.rr --source romania --sequence 100
+rustroute serve --graph-store "$store" --graph-refresh-ms 1000 --live data/out/romania.live
+```
+
+For whole-file swaps, omit both `--source` and `--sequence` and repeat `publish` with a newly built file. A server needs the manifest and the graphs it names. Only the updater needs the base PBF and source journals. Run one writer per store. A writer takes an exclusive lock, verifies the candidate, syncs its files and atomically replaces `CURRENT`. A successful publication can precede activation on a server.
+
+### Apply OSM changes
+
+Start from an ordinary RR v4 build made with this version of rustroute. Keep the original PBF unchanged until the next full publication. Choose the extract provider's matching replication stream and the sequence represented by **that extract**. Use complete replacement objects in OSM change format 0.6. A global diff applied to a regional graph can introduce out-of-region data or incomplete roads. The tool does no geographic clipping. The source label and sequence on a local batch are supplied by the operator.
+
+```sh
+store=data/out/romania-store
+rustroute graph --store "$store" --max-mib 1600 --reserve-mib 512 update 101.osc.gz \
+  --source romania --sequence 101 --base data/in/romania.osm.pbf --sort-mib 128
+rustroute graph --store "$store" status
+curl -s localhost:8091/health
+```
+
+The updater accepts plain or gzip-compressed XML. It checks the source label, next sequence, original PBF digest and journal identity. Repeating the current sequence with identical input bytes does nothing. Gaps, conflicting duplicates, malformed documents and missing node references on recut roads fail before publication. `--strict` also rejects nonzero import diagnostics, including existing unresolved restrictions. A previously incomplete base can retain its original missing-reference count. Start with complete extracts where possible.
+
+For automatic catch-up, use the replication root URL itself as the source label at publication. [The catch-up example](../examples/updates/catch_up.py) reads a standard numbered HTTPS or local `file://` mirror, checks state files and downloads one batch at a time. It stops at the observed head or the requested limit. Run it again to resume. Each sequence incurs a source scan, so measure whether updates can keep up with the feed.
+
+```sh
+python3 examples/updates/catch_up.py "$store" data/in/romania.osm.pbf "$REPLICATION_URL" --limit 24
+```
+
+### Activation and recovery
+
+The server polls every second by default. It verifies all tables on the blocking pool, builds policies for the new graph and recompiles the current live feed by OSM identity. Check the live report for quarantined observations. A request pins one graph and live snapshot before reading its body. The server waits for users of the retired graph to finish before loading another and may skip intermediate publications.
+
+Check `graph_revision`, `desired_graph_revision`, `source_sequence` and `graph_reload_error` on `/health`. Route, matrix, trip and read responses carry `X-Graph-Revision`. Single-file mode uses zero. A failed reload keeps the last snapshot. On restart with a readable manifest and a damaged active graph, the server tries the previous graph. If the manifest itself is lost, restore a consistent backup. Back up the entire store between writes and keep the original PBF.
+
+```sh
+rustroute graph --store "$store" rollback
+rustroute graph --store "$store" gc
+```
+
+Rollback publishes the previous graph and its source checkpoint under a new publication number. The live feed remains current. Resume with the sequence after the restored checkpoint. Publication retains one rollback generation and removes obsolete files when no server has a shared lock on them. Run `gc` after old requests drain or after a failed update to reclaim remaining files. After a forced stop, the next writer removes abandoned staging files inside the store. Check a separately supplied scratch directory for leftover temporary files. For an interrupted first publication with no manifest, start in a fresh directory.
+
+### Disk and memory
+
+`--max-mib` caps logical store files during this invocation, including the candidate, rollback, pinned graphs, journals and manifest. Shared extents still count in full. `--reserve-mib` checks free space on the graph volume at staging and publication. It budgets for a complete output even on a reflink filesystem. Neither option limits external downloads, the original PBF, concurrent writers on the volume or temporary build tables. Allow room for scratch or put it on another volume with `update --tmp-dir DIR`. `--sort-mib` controls the sort buffers only. Plan for three logical graph files during an update and extra files for pinned readers.
+
+The compressed journal keeps the latest replacement or deletion for each object edited since bootstrap. It grows with distinct edits and is loaded in memory. Periodically publish a fresh full build with its matching checkpoint to reset the journal. If the source goes out of sync, stop replay and do the same. Updated RR v5 files can be queried with the usual CLI commands. Older binaries cannot read them. Full builds still produce RR v4. For an update, `source_sha256` identifies the original digest plus the canonical cumulative changes. Graph-local IDs may change across revisions.
+
 ## API documentation
 
 `GET /openapi.json` returns the OpenAPI document, generated from the code with utoipa: every endpoint, its request and response schemas, status codes and the API key scheme. `rustroute openapi` prints the same document without starting a server. The viewer renders it with Scalar at <http://127.0.0.1:8090/docs>, where "Test" sends requests to the servers in `RUSTROUTE_SERVE` (or to `http://127.0.0.1:8091`). The JSON Schemas in `schemas/` remain the reference contracts for the request files.
