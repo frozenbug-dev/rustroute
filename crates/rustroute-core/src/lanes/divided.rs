@@ -699,19 +699,25 @@ fn fit(
     left.extend(roads, network, fork.frame, transition);
     right.extend(roads, network, fork.frame, transition);
 
-    let reach = [&left, &right]
-        .into_iter()
-        .map(|branch| {
-            let far = roads[branch.index].nodes[1 - branch.end];
-            // Reserve half the road if the same two branches meet a second trunk.
-            let both = network.get(&far).is_some_and(|arms| {
-                arms.iter().any(|a| a.0 == left.index) && arms.iter().any(|a| a.0 == right.index)
-            });
-            length(&branch.axis) * if both { 0.45 } else { 0.75 }
-        })
-        .fold(60., f64::min);
+    // Rustile tests the gap at whole metres in spherical Mercator. At
+    // Griviței the last sample falls at 26.01 m there but 25.98 m in the
+    // route frame. Keep the actual lane offsets in the route frame.
+    let mercator = |p: Point| [p[0], p[1] * M_PER_DEG_LON / M_PER_DEG_LAT];
+    let [x, y] = mercator(along);
+    let direction = [x / x.hypot(y), y / x.hypot(y)];
+    let mut reach = 60_f64;
+    let [a, b] = [&left, &right].map(|branch| {
+        let far = roads[branch.index].nodes[1 - branch.end];
+        // Reserve half the road if the same two branches meet a second trunk.
+        let both = network.get(&far).is_some_and(|arms| {
+            arms.iter().any(|a| a.0 == left.index) && arms.iter().any(|a| a.0 == right.index)
+        });
+        let axis: Line = branch.axis.iter().copied().map(mercator).collect();
+        reach = reach.min(length(&axis) * if both { 0.45 } else { 0.75 });
+        axis
+    });
     let clear = (1..=reach as u32).map(f64::from).find(|&s| {
-        lateral(along, sample(&left.axis, s).0) - lateral(along, sample(&right.axis, s).0)
+        lateral(direction, sample(&a, s).0) - lateral(direction, sample(&b, s).0)
             >= left.half + right.half
     })?;
     // Keep a straight approach for the divider, then ease the lines apart over roughly the
@@ -947,5 +953,70 @@ mod tests {
                 assert!(y_at(&split, x) < -6., "{x}: {}", y_at(&split, x));
             }
         }
+    }
+
+    #[test]
+    fn short_carriageway_keeps_the_outside_lane_before_a_right_turn() {
+        // Calea Sever Bocu. A path splits the road at the end of its diagonal.
+        let points = [
+            [-100., 0.],
+            [0., 0.],
+            [9.6, -2.7],
+            [25., -2.4],
+            [10., 3.1],
+            [25., 3.3],
+            [20., -50.],
+            [10., -20.],
+        ];
+        let g = network(
+            &points,
+            &[
+                (&[0, 1], ROAD),
+                (&[1, 2, 3], HALF),
+                (&[5, 4, 1], HALF),
+                (&[3, 6], &[("highway", "secondary")]),
+                (&[7, 2], PATH),
+            ],
+        );
+        let line = drive(&g, 0, 6);
+        // The turn must not start early enough to cut the inside curb.
+        assert!(y_at(&line, 18.) > -5., "{line:?}");
+        for x in [-8., -4., 0., 4., 8.] {
+            assert!(y_at(&line, x) < -4., "{line:?}");
+        }
+    }
+
+    #[test]
+    fn widening_carriageway_does_not_swing_inwards() {
+        let points = [
+            [-25., 0.],
+            [0., 0.],
+            [12., -5.],
+            [55., -5.],
+            [12., 5.],
+            [55., 5.],
+        ];
+        let wide = &[("highway", "primary"), ("lanes", "4"), ("oneway", "yes")];
+        let g = network(
+            &points,
+            &[(&[0, 1], ROAD), (&[1, 2, 3], wide), (&[5, 4, 1], wide)],
+        );
+        let line = drive(&g, 0, 3);
+        assert!(
+            line.windows(2).all(|p| p[1][1] <= p[0][1] + 0.01),
+            "{line:?}"
+        );
+    }
+
+    #[test]
+    fn last_metre_of_a_short_median_counts_for_clearance() {
+        // The two axes clear 7 m at the last whole metre in the tile frame.
+        let points = [[-100., 0.], [0., 0.], [34.4, -4.65], [34.4, 4.65]];
+        let g = network(
+            &points,
+            &[(&[0, 1], ROAD), (&[1, 2], HALF), (&[3, 1], HALF)],
+        );
+        let line = drive(&g, 0, 2);
+        assert!((y_at(&line, 5.) + 5.25).abs() < 0.05, "{line:?}");
     }
 }

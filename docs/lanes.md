@@ -71,7 +71,7 @@ Straight on, the strips often do not meet because the next road has them in anot
 
 When a two-way road divides into wider carriageways, a turn pocket on the left shifts the through lanes to the right. If both directions gain the same even number of lanes and the outgoing carriageway has no turn arrows, the route assumes the through lanes stay centred. Explicit lane placement takes precedence.
 
-At the start or end of a median, a car staying in its lane follows the direction of the carriageway where rustile cuts it. The cut is measured along the road centreline in metres. A footway crossing can split the routing graph at a bend inside that distance. The curve continues across the split so the footway does not pull the route across a divider.
+At the start or end of a median, a car staying in its lane follows the direction of the carriageway where rustile cuts it. The cut is measured along the road centreline in metres. A footway crossing can split the routing graph at a bend inside that distance. The curve continues across the split so the footway does not pull the route across a divider. If both carriageways widen, the curve can extend past the diagonal at the split to meet the straight lanes. A sharp turn just beyond the median uses a shorter curve when space is tight.
 
 ![Rightmost through lane before the fork, beside the bus lane](screenshots/m7-lane-fork.png)
 ![Lane change on Strada Buzești before Piața Victoriei](screenshots/m7-victoriei-lanes.png)

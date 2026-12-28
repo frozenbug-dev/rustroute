@@ -326,12 +326,48 @@ pub(super) fn tapers(
         }
     }
     let trunk = taper.min(MOST * length(&line(single.at)?));
-    let branch = clear.min(MOST * length(&own));
+    let limit = MOST * length(&own);
+    let mut branch = clear.min(limit);
+    if branches.len() == 2
+        && single.section.oneway().is_none()
+        && branches.iter().all(|(a, _)| {
+            let Some(d) = a.section.oneway() else {
+                return false;
+            };
+            let outgoing = (a.at.1 == 0) == (d == Direction::Forward);
+            let dir = if outgoing == (single.at.1 == 1) {
+                Direction::Forward
+            } else {
+                Direction::Backward
+            };
+            a.section.lanes(d) > single.section.lanes(dir)
+        })
+    {
+        branch = median_cut(&own, single.bearing, branch, limit);
+    }
     Some(if single.at.0 == from {
         [trunk, branch]
     } else {
         [branch, trunk]
     })
+}
+
+/// A mapped carriageway can fan out from a shared node before running
+/// parallel to the trunk. End the curve on that parallel stretch so the
+/// diagonal at the node cannot pull the lanes back towards the median.
+fn median_cut(axis: &[[f64; 2]], trunk: f64, cut: f64, limit: f64) -> f64 {
+    let alignment = |s| {
+        let (_, d) = sample(axis, s);
+        -(trunk.cos() * d[0] + trunk.sin() * d[1])
+    };
+    if alignment(cut) >= 12_f64.to_radians().cos() {
+        return cut;
+    }
+    (1..=20)
+        .map(f64::from)
+        .take_while(|&s| s <= limit)
+        .find(|&s| s > cut && alignment(s) >= 6_f64.to_radians().cos())
+        .unwrap_or(cut)
 }
 
 /// How far along the first of two neighbouring branches the rounded corner between their curbs

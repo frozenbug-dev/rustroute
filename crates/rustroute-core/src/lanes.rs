@@ -976,7 +976,7 @@ impl Policy<'_> {
         // over, as rustile draws the lanes there.
         let mut asides: Vec<Aside> = slips.iter_mut().filter_map(|s| s.beside.take()).collect();
         let mut medians = Vec::new();
-        let cuts: Vec<Option<[f64; 2]>> = (0..n)
+        let mut cuts: Vec<Option<[f64; 2]>> = (0..n)
             .map(|i| {
                 let next = options
                     .get(i + 1)?
@@ -1087,7 +1087,11 @@ impl Policy<'_> {
             offsets.push([from, to, end]);
         }
         for (start, outgoing, cut) in medians {
-            median_tangent(&mut parts, &offsets, route, &streets, start, outgoing, cut);
+            if let Some(turn) =
+                median_tangent(&mut parts, &offsets, route, &streets, start, outgoing, cut)
+            {
+                cuts[turn].get_or_insert([JOIN_M; 2]);
+            }
         }
         for (i, part) in parts.iter_mut().enumerate() {
             let [from, to, end] = offsets[i];
@@ -1124,6 +1128,7 @@ struct SlipLane {
 /// Rustile samples the carriageway tangent at the cut on the road axis, in metres.
 /// Extend that tangent back through the portion the cubic replaces. Measuring along
 /// the offset lane instead can put the cut on the wrong side of a bend.
+/// Return the joint that needs a shorter turn to clear this curve.
 fn median_tangent(
     parts: &mut [Vec<[f64; 2]>],
     offsets: &[[f64; 3]],
@@ -1132,14 +1137,14 @@ fn median_tangent(
     start: usize,
     outgoing: bool,
     cut: f64,
-) {
+) -> Option<usize> {
     let mut run = 0.;
     let mut i = start;
     let offset = offsets[start][0];
     let mut inside: Vec<(usize, usize, f64)> = Vec::new();
     loop {
         if offsets[i].iter().any(|d| (d - offset).abs() > 0.001) {
-            return;
+            return None;
         }
         let line = &parts[i];
         let index = |k: usize| if outgoing { k } else { line.len() - 1 - k };
@@ -1157,6 +1162,7 @@ fn median_tangent(
                 };
                 let room = run + len - cut + streets::length(rest);
                 let next = if outgoing { i + 1 } else { i.wrapping_sub(1) };
+                let mut short_turn = None;
                 if let Some(other) = route.trace.get(next) {
                     let here = route.trace[i].arc;
                     let (a, b) = if outgoing {
@@ -1168,23 +1174,26 @@ fn median_tangent(
                     let turn = signed(graph.departure(b) - graph.arrival(a));
                     // On the inside of a turn the offset lines meet before the vertex.
                     let inset = (offset * (turn.to_radians() / 2.).tan()).max(0.);
+                    // A long turn here cuts across the inside curb. Keep the
+                    // median tangent if a compact turn still fits beyond it.
                     if turn.abs() > 35. && room - inset < turn_cut(turn.abs()) {
-                        return;
+                        if room - inset < JOIN_M {
+                            return None;
+                        }
+                        short_turn = Some(i.min(next));
                     }
                 }
                 for (idx, j, s) in inside {
                     parts[idx][j] = [0, 1].map(|v| p[v] + d[v] * ((s - run) / len));
                 }
-                return;
+                return short_turn;
             }
             inside.push((i, index(k - 1), run));
             run += len;
         }
         // A path can split the routing graph at a bend that rustile draws through.
         let next = if outgoing { i + 1 } else { i.wrapping_sub(1) };
-        let Some(t) = route.trace.get(next) else {
-            return;
-        };
+        let t = route.trace.get(next)?;
         let here = &route.trace[i];
         let (from, to) = streets.graph().segment(here.arc).ends(here.reverse);
         if t.span.way != here.span.way
@@ -1192,7 +1201,7 @@ fn median_tangent(
             || line.len() < 2
             || !streets.passes(if outgoing { to } else { from })
         {
-            return;
+            return None;
         }
         inside.push((i, index(line.len() - 1), run));
         i = next;
