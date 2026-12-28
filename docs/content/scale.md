@@ -1,24 +1,28 @@
 ---
 title: Graph size and memory
-description: What determines disk space, build memory and the cost of a request.
+description: Disk space and memory requirements for building and serving a graph.
 ---
-
-Graph size depends on the number of road segments, junctions, shape points and restrictions in the extract. Peak build memory also includes sort buffers and partitioning work. At query time, memory use depends on the graph pages accessed and the search state retained by concurrent requests.
 
 ## Building the graph
 
-The builder sorts road references to find junctions. When the sort buffers fill, it writes sorted chunks to disk and merges them later. A smaller `--sort-mib` trades memory for disk activity. This budget covers the sort buffers only. The graph and the work needed to partition it require additional memory.
+Graph size depends on road segments, junctions, shape points and restrictions. During the build, `--sort-mib` limits the buffers for sorting road references, while the graph and its partitions require additional memory.
 
-Allow room for temporary files and a new graph alongside the old one. The new file replaces the old graph after a successful build.
+Smaller buffers increase temporary disk traffic as the builder writes and merges sorted chunks. Allow space for these files alongside both graph versions until the new graph replaces the old one.
 
 ## Serving the graph
 
-The server maps the graph file into memory. The operating system brings in the pages a query touches. Repeated trips in one city tend to reuse those pages. Requests scattered across a continent may spend more time waiting for disk reads.
+The server memory-maps the graph, allowing requests in the same area to reuse resident pages. Geographically dispersed requests can trigger more disk reads.
 
-The builder also stores the cost of crossing groups of roads called cells. With default routing rules the search can cross a cell in one step. A closure invalidates shortcuts in affected cells. A custom profile, trip context or departure time can change costs across the map, so those queries explore individual roads.
+The graph also stores crossing costs for nested groups of roads called **cells**. When the stored costs match the request, the search can cross a cell in one step.
+
+| Request | Stored crossing costs |
+| --- | --- |
+| Built-in rules | Usable across the network |
+| Live traffic | Usable outside affected cells |
+| Custom profile, context or departure time | Bypassed because costs can change throughout the graph |
 
 ## Planning capacity
 
-Test the mix your users will send, including long journeys, unreachable stops and concurrent [matrices](/optimizer). A failed search can explore much more of the network than a successful one. The [server limits](/http#server-limits) control simultaneous work and search memory.
+Size the [search budget](/http#server-limits) for concurrent requests, including [matrices](/optimizer) with unreachable stops. Proving a destination unreachable can require searching an entire connected component.
 
-For hardware details and historical measurements, see the [benchmark notes](https://github.com/frozenbug-dev/rustroute/blob/main/docs/scale.md).
+[Benchmark notes](https://github.com/frozenbug-dev/rustroute/blob/main/docs/scale.md) include hardware and historical measurements.

@@ -6,41 +6,41 @@ import { ApiLinks } from '../src/api-links'
 
 <ApiLinks />
 
-The server accepts JSON with `"schema": 1`. The interactive reference sends requests to `http://127.0.0.1:8091`. Its sample route uses Romania. For Monaco, use [the walking request](/quick-start#4-ask-for-a-walk).
+Interactive requests target `http://127.0.0.1:8091`. The sample route uses Romania, so substitute the [walking request](/quick-start#4-ask-for-a-walk) for a Monaco server.
 
 ## Endpoints
 
-| Request | Answer |
-|---|---|
-| `GET /health` | `status` (`ok` or `draining`), the graph's name (its file name without `.rr`), digest and format, the live report, requests in flight |
-| `POST /route` | The body and response of `rustroute route --request`, including `steps`, `lanes` and `explain`, in any mode: `car`, `bike` or `walk` |
-| `POST /matrix` | The body and response of `rustroute matrix --request`, in any mode |
-| `POST /trip` | The body and response of `rustroute trip --request`: drive or ride to a transfer point, then continue in a second mode, e.g. `["car", "walk"]` or `["bike", "walk"]` |
-| `GET /live` | The live store's revisions and the snapshot in use |
-| `GET /live/features` | The arcs the snapshot closes or slows, as a GeoJSON `FeatureCollection` (the output of `rustroute live show`) |
-| `POST /live/feeds` | Publish a live feed (schema 1, as for `rustroute live publish`); needs the API key |
-| `POST /live/rollback` | Make an earlier revision current: `{"revision": 3}`; needs the API key |
-| `GET /openapi.json` | The OpenAPI document |
-| `OPTIONS *` | 204, for CORS preflight. Every response allows any origin |
+| Request | Result |
+| --- | --- |
+| `GET /health` | Server status, graph name, source digest, format, live report and in-flight request count |
+| `POST /route` | [Continuous path](/reference) through ordered locations |
+| `POST /matrix` | [Pairwise costs](/optimizer) and status per cell |
+| `POST /trip` | [Selected transfer](/trips), both legs and candidate costs |
+| `GET /live` | Stored revisions and active traffic snapshot |
+| `GET /live/features` | GeoJSON lines for closed or slowed road segments |
+| `POST /live/feeds` | New revision from a [feed](/live) |
+| `POST /live/rollback` | Restored revision selected by `{"revision": 3}` |
+| `GET /openapi.json` | OpenAPI document for the running version |
+| `OPTIONS *` | CORS preflight (204), allowing any origin |
 
 ## Status codes
 
-Failures carry `schema`, `error.code` and `error.message`. For routing failures see [route errors](/reference#route-errors).
+Use `error.code` for client logic and `error.message` for diagnostics. The error body also carries `"schema": 1`.
 
-| Status | When |
-|---|---|
-| 400 `invalid_request` | Malformed JSON, unknown fields, a bad profile, context or feed |
-| 401 `unauthorized` | A live write without `Authorization: Bearer <key>`, or with the wrong key |
-| 403 `forbidden` | A live write when the server has no `RUSTROUTE_API_KEY` |
-| 404 `not_found` | Unknown path |
-| 408 `invalid_request` | The body did not arrive within `--read-timeout-ms` (5 s) |
-| 409 `rebuild_required` | The request needs a newer graph format |
-| 409 `live_disabled` | A live endpoint when the server was started without `--live` |
-| 413 `invalid_request` | The body exceeds `--max-body` (1 MiB) |
-| 422 | A routing failure such as `no_path` or `no_origin_snap` |
-| 503 `overloaded` | Too many requests in flight. Comes back at once, with `Retry-After: 1` |
-| 503 `search_too_large` | The searches running at this moment look at more roads than `--search-memory-mib` allows |
-| 504 `cancelled` | The search passed its deadline or the server is stopping |
+| HTTP | Cause | Recovery |
+| --- | --- | --- |
+| 400 | `invalid_request` | Check JSON types, required fields and unknown keys against the server's schema. |
+| 401 | `unauthorized` | Supply the correct `Authorization: Bearer <key>` for live writes. |
+| 403 | `forbidden` | Configure `RUSTROUTE_API_KEY` on the server to enable writes. |
+| 404 | `not_found` | Check the endpoint path. |
+| 408 | Body read timeout | Check upload speed and `--read-timeout-ms`. |
+| 409 | `rebuild_required` | Rebuild the graph with the current binary. |
+| 409 | `live_disabled` | Start the server with `--live DIR`. |
+| 413 | Body too large | Reduce the payload or adjust `--max-body`. |
+| 422 | Routing failure | Inspect [route errors](/reference#route-errors) or [transfer constraints](/trips#use-the-chosen-transfer). |
+| 503 | `overloaded` | Respect `Retry-After: 1` and reduce concurrency. |
+| 503 | `search_too_large` | Reduce simultaneous searches or increase the shared search budget. |
+| 504 | `cancelled` | Check for shutdown or a search deadline before retrying. |
 
 ## Server limits
 
@@ -48,8 +48,10 @@ Failures carry `schema`, `error.code` and `error.message`. For routing failures 
 | --- | --- | --- |
 | `--workers` | Available parallelism | Concurrent searches |
 | `--queue` | 32 | Additional requests admitted |
+| `--max-body` | 1 MiB | Request size in bytes |
+| `--read-timeout-ms` | 5000 | Request body upload |
 | `--timeout-ms` | 10000 | Route and matrix deadline including queue time |
 | `--search-memory-mib` | 8192 | Shared search memory budget |
 | `--grace-s` | 30 | Drain time on shutdown |
 
-A client may shorten the search deadline with `?timeout_ms=`. Trip searches do not enforce this deadline. Live writes require [a configured store and API key](/live).
+Clients can shorten the route or matrix deadline with `?timeout_ms=`. Trip searches do not enforce this deadline.

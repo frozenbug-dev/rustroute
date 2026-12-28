@@ -10,11 +10,28 @@ npm run dev
 
 Open [the guides](http://localhost:4321/) or [the HTTP API Reference](http://localhost:4321/reference.html). Both work without a running router. To try the example requests against Romania, run `mise run serve:romania` from the repository root. Scalar sends requests to `http://127.0.0.1:8091`.
 
-## Edit and verify
+## Writing for the site
 
-Edit the site pages in [content/](content/) and the sidebar in [content/meta.json](content/meta.json). Follow [Diátaxis](https://diataxis.fr/) when choosing a section. Tutorials guide a first experience, how-to guides solve a specific task, reference pages define the interface and explanations describe why the router behaves as it does. Keep benchmark histories and regression details in the engineering notes alongside this README.
+Edit pages in [content/](content/) and navigation in [content/meta.json](content/meta.json). The site follows [Diátaxis](https://diataxis.fr/) for developers familiar with JSON, HTTP, GeoJSON and command-line tools.
 
-The dev and build commands run [generate.mjs](generate.mjs) to generate Scalar's reference with `rustroute openapi`. Restart the dev server after changing the sidebar or the API. Page edits reload automatically.
+| Section | Editorial focus |
+| --- | --- |
+| Get started | One reproducible route from download to response, with numbered steps only where order matters |
+| Concepts | The routing decision and its consequences, illustrated with a concrete constraint |
+| How-to guides | A runnable request, an observable result and a diagnostic for an unexpected result |
+| Reference | Field names, units, defaults, limits and recovery actions, with full HTTP schemas in Scalar |
+
+Lead with behaviour and combine related facts around a condition or consequence. Cut repeated introductions, analogies and step-by-step narration from explanations. Use British spelling in prose while preserving exact API identifiers such as `maneuver`. Link to the page that owns each rule and keep benchmark histories and regression details in the engineering notes alongside this README.
+
+## Diagrams
+
+For relationships such as [turn history across a via point](content/concepts.mdx), import `{ Mermaid }` from `../src/mermaid` in an MDX page and write a fenced `mermaid` block with `accTitle` and `accDescr`. [Pele](https://pele.run/) renders the diagram to inline SVG during the build. Include the conclusion in the surrounding prose for search and accessibility. Prefer tables for field comparisons and map images for street geometry.
+
+## Verify changes
+
+The dev and build commands run [generate.mjs](generate.mjs) to produce Scalar's reference with `rustroute openapi`. Restart the dev server after changing the sidebar or the API. Page edits reload automatically.
+
+Replay changed requests against the corresponding graph and check diagrams at mobile width in both themes. The build checks local links, anchors, diagram markup and API assets.
 
 ```sh
 npm run check

@@ -8,6 +8,17 @@ for (const slug of pages.filter(page => /^[a-z-]+$/.test(page))) {
   const file = slug === 'index' ? 'index.html' : `${slug}/index.html`
   const html = readFileSync(`${root}/${file}`, 'utf8')
   assert(html.includes(`href="${base}reference.html"`), `Missing Scalar link on ${slug}`)
+
+  // Check the static HTML, where diagrams must work without client-side rendering.
+  const ext = existsSync(`content/${slug}.mdx`) ? 'mdx' : 'md'
+  const source = readFileSync(`content/${slug}.${ext}`, 'utf8')
+  const diagrams = html.match(/<svg [^>]*class="pele [^"]*".*?<\/svg>/gs) ?? []
+  assert.equal(diagrams.length, source.match(/^```mermaid$/gm)?.length ?? 0, `Diagram count on ${slug}`)
+  for (const diagram of diagrams) {
+    assert.match(diagram, /<title[^>]*>[^<]+<\/title>/, `Missing accTitle on ${slug}`)
+    assert.match(diagram, /<desc[^>]*>[^<]+<\/desc>/, `Missing accDescr on ${slug}`)
+  }
+
   for (const [, href] of html.matchAll(/(?:href|src)="([/#][^"]*)"/g)) {
     const [path, anchor] = href.split('#')
     assert(!path || path.startsWith(base), `${slug}: outside base path: ${href}`)

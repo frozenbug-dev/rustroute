@@ -2,7 +2,14 @@
 title: Graph exports and Rust API
 ---
 
-Use a [matrix](/optimizer) for costs between known stops. For a solver that explores the network, choose an evaluated export for legal movements, a base export for raw topology or the Rust API for on-demand traversal.
+| Solver requirement | Interface |
+| --- | --- |
+| Costs between known stops | [Matrix](/optimizer) |
+| Legal, priced transitions for a fixed policy | [Evaluated export](#evaluated-export) |
+| Raw topology and restrictions for a custom model | [Base export](#base-export) |
+| On-demand traversal in Rust | [Embedded API](#embedded-rust-api) |
+
+Both CSV exports include `manifest.json` with row counts, digests, units and OpenStreetMap attribution. Preserve the attribution when distributing results.
 
 ## Evaluated export
 
@@ -10,20 +17,22 @@ Use a [matrix](/optimizer) for costs between known stops. For a solver that expl
 rustroute export data/out/monaco.rr --view evaluated --mode bike -o data/out/monaco-bike-states
 ```
 
-`--profile` and `--context` take the same files as `rustroute route`. The directory holds `manifest.json`, `states.csv` and `transitions.csv`.
+The export applies access, barriers and turn restrictions for one mode, with optional [`--profile` and `--context`](/policies). It covers complete traversals between vertices. Use the router for mid-segment endpoints.
 
-- A **state** is an arc just traversed, together with the longest active turn-restriction prefix (`history`) and the destination-access `phase`. Two states on the same arc can have different legal futures, which is why routing over plain arcs can break restrictions.
-- **Initial transitions** have an empty `from_state` and a `from_vertex`. A trip starting at vertex *v* takes one of those. Every other transition goes from a state to a state and pays the full traversal of its `arc`.
-- A trip ends at any state whose `head_vertex` is the goal.
-- Only legal transitions are listed. Barriers, access, conditions, profile bans and restrictions are already applied.
+| File | Interpretation |
+| --- | --- |
+| `states.csv` | Each state includes the incoming directed segment (arc), turn-restriction history and destination-access phase. |
+| `transitions.csv` | Initial rows have an empty `from_state` and a starting `from_vertex`. Subsequent rows connect states and charge the full arc traversal. |
 
-The export covers trips between vertices. Mid-segment snaps and partial traversals belong to the router. Exports are written into a private sibling directory and renamed into place. An existing non-export directory is never replaced.
+Key solver labels by the complete state because two arrivals on the same arc can permit different exits. Any state with the target `head_vertex` is a valid destination.
 
 ## Base export
 
 ```sh
 rustroute export data/out/monaco.rr --view base -o data/out/monaco-base
 ```
+
+The base view lists potential connections. A solver using `arcs.csv` must evaluate access, conditions and turn restrictions itself.
 
 | File | Contents |
 |---|---|
@@ -34,9 +43,9 @@ rustroute export data/out/monaco.rr --view base -o data/out/monaco-base
 | `arcs.csv` | Directed arc IDs (`2 * segment + reverse`), ends and potential speeds per mode |
 | `restrictions.csv` | Restriction relation, `no` or `only`, modes, ordered arcs and any condition |
 
-`arcs.csv` is potential adjacency. It lists every direction some mode might use under some context. Evaluate access, conditions and restrictions yourself, or use the evaluated view. The manifest records table row counts and SHA-256 digests, the source PBF digest, units and attribution.
-
 ## Embedded Rust API
+
+A policy exposes legal departures and successors with the same state semantics as the evaluated export.
 
 ```rust
 let graph = rustroute_core::Graph::open(path)?;
@@ -46,7 +55,3 @@ policy.successors(state, |t| { /* legal continuations only */ });
 let head = policy.head(state);
 let m = policy.matrix(&stops, &sources, &destinations, radius_m)?;
 ```
-
-Keep the complete `State` as the key in a solver so different turn histories remain distinct.
-
-Exports and matrices derive from OpenStreetMap. Keep the manifest's `attribution` (© OpenStreetMap contributors, ODbL) with anything you distribute.

@@ -2,23 +2,21 @@
 title: Command line
 ---
 
-Run `rustroute COMMAND --help` for flags and defaults. Coordinates use `longitude,latitude`. JSON results go to stdout and logs to stderr. Use `-o FILE` to save a result.
+Use `rustroute COMMAND --help` for command-specific flags. Query results go to stdout or `-o FILE`, with logs on stderr.
 
-| Command | What it does |
-|---|---|
-| `build` | Build a graph from a PBF |
-| `route` | A route, from flags or `--request file.json` (the same body as `POST /route`) |
-| `matrix` | A matrix from `--request` |
-| `trip` | A combined trip from `--request` |
-| `export` | CSV tables of the graph for external solvers |
-| `live` | Publish, inspect and roll back live feeds |
-| `serve` | The HTTP server |
-| `openapi` | Print the OpenAPI document |
-| `inspect`, `validate` | Look inside a PBF or a graph |
+| Operation | Commands and options |
+| --- | --- |
+| [Graph preparation](/serve) | `inspect`, `build`, `validate` |
+| [Route](/reference) | `route GRAPH --mode MODE --from LON,LAT --to LON,LAT` with repeatable `--via` |
+| Guidance | `route --steps`, `--lanes`, `--explain` |
+| JSON requests | `route`, `matrix` and `trip` take `GRAPH --request FILE` using the corresponding HTTP body |
+| [Graph exports](/exports) | `export GRAPH --view base` or `--view evaluated --mode MODE` |
+| [Traffic revisions](/live) | `live publish`, `status`, `show`, `rollback` |
+| [HTTP service](/http) | `serve GRAPH --listen HOST:PORT` or `openapi` for the standalone specification |
 
 ## Docker
 
-This alias mounts the working directory at `/data`. Use relative paths inside it. For HTTP port mapping see [serve your own region](/serve).
+This alias mounts the working directory at `/data` for file-based commands. Use [separate port mappings](/serve#make-the-graph-available) for the HTTP server.
 
 ```sh
 alias rustroute='docker run --rm -v "$PWD:/data" --user "$(id -u):$(id -g)" quay.io/frozenbug/rustroute'
@@ -27,7 +25,7 @@ rustroute route data/out/monaco.rr --mode walk --from 7.4212,43.7379 --to 7.4281
 
 ## Native binary
 
-With Rust installed, run these commands from a [source checkout](https://github.com/frozenbug-dev/rustroute).
+Build from a [source checkout](https://github.com/frozenbug-dev/rustroute) with Rust installed.
 
 ```sh
 cargo build --release --locked
@@ -37,4 +35,8 @@ rustroute --help
 
 ## Graph inspection
 
-`inspect MAP.osm.pbf --survey` counts tags in the source. `inspect GRAPH.rr --way ID` returns the retained tags, geometry and speeds of an OSM way. `validate GRAPH.rr` checks the stored tables and references.
+| Command | Scope |
+| --- | --- |
+| `inspect MAP.osm.pbf --survey` | Source elements and tag counts |
+| `inspect GRAPH.rr --way ID` | Geometry, retained tags and speeds for one OSM way |
+| `validate GRAPH.rr` | File integrity and internal references |

@@ -5,7 +5,7 @@ description: Estimate arrival using a weekly speed pattern and optional live obs
 
 ## Define a rush hour
 
-Save this as `typical.json`. Choose the time zone of your road network. In this example, weekday traffic runs at 65% of the usual speed on primary roads during the morning peak. Supply factors from your own observations.
+Save this [weekly speed pattern](https://github.com/frozenbug-dev/rustroute/blob/main/schemas/typical-v1.json) as `typical.json` to model secondary roads at 65% of their usual speed during Monaco’s weekday morning peak.
 
 ```json
 {
@@ -17,13 +17,19 @@ Save this as `typical.json`. Choose the time zone of your road network. In this 
       {"days": ["mo", "tu", "we", "th", "fr"], "from": "07:00", "to": "09:30", "speed_factor": 0.65}
     ]
   },
-  "highways": {"primary": "morning"}
+  "highways": {"secondary": "morning"}
 }
 ```
 
 ## Compare two departures
 
-Start the native server with `rustroute serve data/out/monaco.rr --listen 127.0.0.1:8091 --typical typical.json`. Stop any server already using that port first.
+Start a [native server](/cli#native-binary) with the Monaco graph and speed file on port 8091, stopping any previous server on that port.
+
+```sh
+rustroute serve data/out/monaco.rr --listen 127.0.0.1:8091 --typical typical.json
+```
+
+Compare this Monday morning request with `"depart_at": "2027-04-12T12:00:00+02:00"`, keeping the coordinates and mode fixed.
 
 ```sh
 curl -sS http://localhost:8091/route -d '{
@@ -34,12 +40,8 @@ curl -sS http://localhost:8091/route -d '{
 }'
 ```
 
-Repeat with noon as the departure time. Compare `duration_ms` and `arrive_at`. If the duration stays the same, check the matched patterns in `prediction` and whether the route uses primary roads during the band.
-
 ## Interpret the estimate
 
-The router aims for the earliest arrival. Speed caps and real delays count. Preference penalties don't. Roads can slow down partway through the journey, while conditional OSM access is evaluated at departure.
+For a route using secondary roads, expect a higher `duration_ms` at 08:00 and a corresponding shift in `arrive_at`. If durations match, inspect `prediction.typical_classes` for graph-wide matches and use `"explain": true` to check whether the route crosses a matching road during the band.
 
-If the server uses `--live`, [publish a revision](/live) before sending departure-time requests. The field `horizon_min` controls how far ahead to use it. The default is 60 minutes. A closure that starts during the forecast stays closed for the rest of the search. With a [matrix](/optimizer), every source starts at the same instant.
-
-See the [typical speeds schema](https://github.com/frozenbug-dev/rustroute/blob/main/schemas/typical-v1.json) for additional road classes and individual ways.
+For [live traffic](/live), publish a revision before querying a server configured with `--live`. The [forecast horizon](/conditions#departure-time-routing) defaults to 60 minutes and applies independently of the weekly patterns.

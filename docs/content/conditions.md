@@ -1,33 +1,33 @@
 ---
 title: Profiles, traffic and time
-description: How request parameters and traffic data affect access, cost and the search objective.
+description: How access rules, traffic observations and departure times affect route selection.
 ---
-
-A routing graph stores road topology, attributes and restrictions from OpenStreetMap. At query time, rustroute combines these with the selected mode, profile, context and traffic data to determine which movements are legal and what they cost.
 
 ## Mode, profile and context
 
-The **mode** selects the built-in access rules and speed estimates for `car`, `bike` or `walk`. A **profile** applies additional rules to matching roads and turns. It can restrict access further, adjust speeds, add delays or penalise a movement. It cannot grant access to a prohibited road.
+A request combines the graph's mapped restrictions with three inputs that can vary between queries.
 
-The **context** supplies facts used to evaluate conditional restrictions, including trip purpose, local time and wet conditions. For example, `purpose: "delivery"` can satisfy a delivery-only access rule. Context applies to routes, trips and matrices.
+| Input | Effect |
+| --- | --- |
+| `mode` | Selects access rules, speed estimates and road preferences for `car`, `bike` or `walk`. |
+| `profile` | Restricts access further or adjusts speeds, delays and preferences on matching roads and turns. |
+| `context` | Supplies facts for conditional rules, such as a delivery purpose, local time or wet weather. |
 
-[Use custom profiles](/customize) · [Profile and context fields](/policies)
+[Custom profiles](/customize) can penalise or exclude a movement, but cannot grant access to a prohibited road.
 
 ## Snapshot routing
 
-By default, the search minimises weight using conditions evaluated at a single instant. Speed reductions and delays affect both duration and weight. Preference penalties affect only weight.
-
-Publishing a [live feed](/live) creates a numbered **revision** of traffic observations. Each request uses one revision throughout the search. An update published while a matrix is running cannot change the costs halfway through the table.
+By default, rustroute minimises [weight](/routing#why-a-longer-route-can-win) with conditions fixed at one instant. Each [live feed](/live) publication creates a numbered revision, so every cell in an in-flight matrix uses the same observations even during an update.
 
 ## Departure-time routing
 
-Setting `depart_at` on a route or matrix switches the objective to earliest arrival. Each road's travel time depends on when the route reaches it. For a matrix, every source starts at the same departure time.
+Setting `depart_at` on a route or matrix switches the objective to earliest arrival. Each road's travel time depends on when the route reaches it, with all matrix sources departing at the same instant.
 
-| Input | Effect on a departure-time search |
+| Input | Effect during the journey |
 | --- | --- |
-| Typical speeds | Weekly patterns adjust travel speed as the journey crosses time bands. |
-| Live observations | Speeds and delays apply within the forecast horizon. A closure that begins within the horizon stays closed for the rest of the search. |
+| Typical speeds | Weekly patterns adjust speed as the journey crosses time bands. |
+| Live observations | Speeds and delays apply within the forecast horizon. A closure starting within it remains in force for the rest of the search. |
 | Conditional OSM restrictions | Evaluated once at departure. |
-| Profile rules | Prohibitions, speed adjustments and real delays apply. Weight-only preferences have no effect. |
+| [Profile actions](/policies#cost-and-access) | Prohibitions, speed adjustments and real delays apply. Weight-only preferences have no effect. |
 
-[Plan for a departure time](/prediction) to compare arrival estimates.
+[Compare departure times](/prediction) using a weekly speed pattern.

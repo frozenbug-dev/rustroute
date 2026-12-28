@@ -3,11 +3,11 @@ title: Use custom profiles
 description: Adjust road preferences, speeds and access rules for a request without rebuilding the graph.
 ---
 
-Use a [running server](/serve) and two points inside its graph. The coordinates here are in Monaco.
-
 ## Prefer quieter roads by bike
 
-Save this as `bike.json`. Set the profile's `base` to the request mode. The rule matches major roads by their OpenStreetMap `highway` tag.
+On primary and secondary roads, `weight_factor: 1.8` raises the travel contribution to weight by 80% without changing the estimated time on those segments. A different path can still change the total duration.
+
+Save the [Monaco](/quick-start) request as `bike.json`, with `base` matching the request mode and `push` enabling dismounts where legal.
 
 ```json
 {
@@ -29,16 +29,18 @@ Save this as `bike.json`. Set the profile's `base` to the request mode. The rule
 }
 ```
 
-Including `push` lets the rider dismount where walking a bike is allowed. Omit it to keep a custom profile on the cycling network apart from pedestrian crossings.
-
 ## Check the effect
 
 ```sh
 curl -sS http://localhost:8091/route --data-binary @bike.json
 ```
 
-Look for the rule ID in `trace[].explanation`. The rule multiplies the usual travel weight on matching roads by 1.8. The estimated travel time stays the same for those roads.
+For a baseline with identical access to walking paths, repeat the request with `"rules": []` and leave `push` unchanged.
 
-Repeat with `"rules": []` and compare the geometry and duration. If the route stays the same, check whether the alternatives require a large detour or have access restrictions. Use `forbid` only if you would accept no route at all.
+| Observation | Interpretation |
+| --- | --- |
+| Same geometry, higher weight | The rule matched, but no alternative had a lower total weight. |
+| Different geometry | Compare `duration_ms` and `distance_mm` to quantify the detour or time saving. |
+| No rule ID in `trace[].explanation.rules` | Check `explanation.facts.highway` on the baseline path. The preferred path may already avoid the matched roads. |
 
-See [profile fields and actions](/policies) for surface rules, speed caps, turn delays and zones.
+Use [`forbid`](/policies#cost-and-access) for a hard exclusion only when a failed route is acceptable.

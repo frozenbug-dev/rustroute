@@ -1,30 +1,28 @@
 ---
 title: How a route is chosen
-description: How snapping, access restrictions and path costs determine the selected route.
+description: The difference between matching a coordinate, finding a legal path and ranking the alternatives.
 ---
-
-Rustroute projects the requested coordinates onto the road network, then searches for a legal path between the resulting positions. The search tracks the incoming road and active turn restrictions because the legal exits at a junction depend on the approach.
 
 ## Where a route starts
 
-**Snapping** projects each coordinate onto an eligible road within `radius_m` (100 metres by default). For walking and cycling, the router also considers which side of the road the point lies on. A separately mapped sidewalk can therefore be a better match than a closer road centreline.
+**Snapping** projects each coordinate onto an eligible road within `radius_m` (100 metres by default). For pedestrians and cyclists, a path on the near side of a street can outrank a closer road across it.
 
-The `snaps` in the [response](/reference) report the matched positions and their distances from the input coordinates. Route totals exclude these offsets.
+The [response](/reference#route-fields) reports the actual offset of each snap in metres. Only travel between snapped positions contributes to the route's distance and duration.
 
 ## Which movements are legal
 
-A road can be accessible in one direction only, reachable through a restricted turn or blocked by a barrier. Destination-only roads can serve an endpoint while remaining unavailable to through traffic.
+A shared network is necessary for a route, but `connected: true` checks connectivity without considering direction, turn restrictions or barriers. A successful snap at both ends can still yield `no_path`.
 
-With `connected` enabled, rustroute looks for a network shared by all your points. That check ignores direction, turns and barriers. Two points can share a network and still have no legal route in the requested direction.
+At each junction the [approach](/concepts#routes) determines which exits are legal. The search also tracks access to destination-only streets so they can serve an endpoint without providing a shortcut through the area.
 
 ## Why a longer route can win
 
-Rustroute compares legal routes by **weight**. Travel time contributes to weight, and a preference can add more. A bike route can take a quieter cycle path even when a busy road would save time. The reported duration remains the estimate of time spent travelling.
+Snapshot routing minimises **weight**, breaking ties by duration and finally distance. Built-in preferences can favour a cycle track over a faster road in mixed traffic even without a custom profile. The reported duration estimates travel time along the chosen path, excluding preference penalties.
 
-For equal weight, the faster route wins, then the shorter one. A [departure-time request](/prediction) changes the goal to earliest arrival. To investigate a choice, [ask for an explanation](/customize) and compare the rules applied along each road.
+Set [`explain: true`](/customize) to inspect the rules and costs per traversal. A [departure time](/conditions#departure-time-routing) changes the objective to earliest arrival.
 
 ## What the map can miss
 
-A bridge crossing another road only forms a junction if the mapped ways share a node. Missing connections, an extract boundary or an unresolved restriction can change the answer. Regional traffic rules and ferry timetables are outside the model.
+A crossing requires a shared OpenStreetMap node to form a junction. Missing nodes or a narrow extract can disconnect roads, while unresolved turn restrictions can leave prohibited turns available.
 
-Review diagnostics when you [build a graph](/serve). Only resolved restrictions are enforced. Once the route is chosen, [lane guidance](/lanes) can describe it but cannot change the roads it follows.
+Review the diagnostics from the [graph build](/serve) for incomplete coverage. The model omits regional traffic laws and ferry timetables.

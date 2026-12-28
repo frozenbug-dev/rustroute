@@ -1,0 +1,48 @@
+---
+title: Routes, trips and matrices
+description: Choose an operation by waypoint order, mode changes and the result your application needs.
+---
+
+import { Mermaid } from '../src/mermaid'
+
+| Operation | Input | Result |
+| --- | --- | --- |
+| [`POST /route`](#routes) | Ordered locations, one mode | Continuous path through the snapped locations |
+| [`POST /trip`](#trips) | Endpoints, two modes, candidate transfers | Selected transfer, both legs and candidate costs |
+| [`POST /matrix`](#matrices) | Stops, optional source and destination indices | Pairwise costs and reachability |
+
+## Routes
+
+A route preserves turn restrictions across intermediate locations (**via points**). With `steps` enabled, each consecutive pair of locations defines a **leg** within the same continuous path.
+
+In this example, both B nodes represent the same junction, where only the approach via X permits a direct turn towards C.
+
+```mermaid
+flowchart TD
+    accTitle: Turn restriction at via point B
+    accDescr: The direct approach takes two minutes but requires a five-minute detour. The four-minute approach via X permits a one-minute exit to C.
+    A -->|2 min| BA["B from A"]
+    A -->|4 min via X| BX["B from X"]
+    BA -->|5 min detour| C
+    BX -->|1 min| C
+```
+
+The fastest legal route takes **5 minutes via X**. Optimising the legs independently gives 3 minutes by combining an approach and exit that cannot be used together.
+
+[Walking request](/quick-start#4-ask-for-a-walk) · [Route fields](/reference)
+
+## Trips
+
+A trip selects the feasible **transfer point** with the lowest combined weight for the two legs and the transfer itself. For a park-and-walk trip, the caller supplies parking locations, fees and availability.
+
+Parking time contributes to both weight and duration, while fees affect only weight. A distance limit on the walk applies to the actual path from the car park to the destination.
+
+[Compare car parks](/trips) · [Trip request schema](https://github.com/frozenbug-dev/rustroute/blob/main/schemas/trip-request-v1.json)
+
+## Matrices
+
+An M × N matrix evaluates independent journeys from M sources to N destinations. Each cell `[i][j]` describes the path from `sources[i]` to `destinations[j]`, whose cost can differ in the reverse direction.
+
+For reachable pairs, distance, duration and weight all describe the same path. The `reset_at_service` behaviour clears turn history at each stop, allowing a delivery optimiser to price independent departures. To draw the selected journeys, request a route for each pair.
+
+[Matrix example](/optimizer) · [Matrix request schema](https://github.com/frozenbug-dev/rustroute/blob/main/schemas/matrix-request-v1.json)

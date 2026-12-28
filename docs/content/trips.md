@@ -3,15 +3,11 @@ title: Choose a car park and walk
 description: Compare parking options by the cost of the whole journey.
 ---
 
-Supply the car parks you want to compare. Rustroute plans the drive and the walk for each available option. Your application supplies prices and availability.
-
-[How trips work](/concepts#trips)
-
 ## Set the trade-offs
 
-Choose a value of time in the same currency as the parking fees. At 30 per hour, a fee of 5 counts like ten extra minutes when ranking candidates. Only actual parking time adds to the trip duration.
+For a [park-and-walk trip](/concepts#trips), supply the entrances, fees and availability of candidate car parks. Express `value_of_time_per_hour` in the same currency as `fee`. At 30 per hour, a fee of 6 adds 12 minutes to the ranking cost while `park_s` adds actual parking time.
 
-The following example uses Bucharest. Use a Romania graph or replace all four coordinates with points on your map.
+This Bucharest request requires a [Romania graph](/serve) and limits the walk to 1,500 metres.
 
 ```sh
 curl -sS http://localhost:8091/trip -d '{
@@ -31,8 +27,13 @@ curl -sS http://localhost:8091/trip -d '{
 
 ## Use the chosen transfer
 
-Read `vehicle.left_at` to identify the car park. Show each leg's directions separately and save the parking location for the return journey.
+Display the two legs separately, retaining `vehicle.left_at` and `transfer.location` for the return journey.
 
-If a candidate is missing from consideration, check its status. A full car park can be marked `"available": false`. A status of `too_far` means no walking route fits the distance limit. For `no_snap` or `unreachable`, check whether both modes can reach the entrance.
+| `candidates[].status` | Interpretation |
+| --- | --- |
+| `ok` | Compare `total.weight` across feasible transfers. |
+| `unavailable` | The request marked this location as unavailable. |
+| `too_far` | No walking path meets `max_second_leg_m`. |
+| `no_snap`, `unreachable` | Check that both modes can access the entrance. |
 
-See the [trip request schema](https://github.com/frozenbug-dev/rustroute/blob/main/schemas/trip-request-v1.json) for additional options.
+If every candidate fails, the server returns [`422 no_path`](/http#status-codes). Check availability and the walking limit before changing the search radius.

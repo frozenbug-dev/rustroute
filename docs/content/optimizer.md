@@ -3,13 +3,11 @@ title: Compare travel times between stops
 description: Build a travel-time matrix for a dispatch or delivery planner.
 ---
 
-Use a matrix when the visit order is still open. If the order is fixed and the vehicle passes through each point without stopping, send one [route request](/reference) with all the points.
-
-[How matrices work](/concepts#matrices)
+Use a [matrix](/concepts#matrices) to price independent journeys between service stops. For a continuous path through ordered via points, send one [route request](/reference).
 
 ## Select the stops
 
-Give each stop a stable ID. Here the depot is the only source. The two delivery addresses are destinations. Replace the Monaco coordinates with points on your graph.
+This 1 × 2 request on the [Monaco graph](/quick-start) selects one source and two destinations by zero-based index into `stops`.
 
 ```sh
 curl -sS http://localhost:8091/matrix -d '{
@@ -26,18 +24,16 @@ curl -sS http://localhost:8091/matrix -d '{
 }'
 ```
 
-Omit both index lists for a square matrix. Keep the two directions separate because a one-way street can make the return journey longer. Split requests above four million cells into batches of source rows.
+Omitting both index lists gives an all-pairs matrix. For requests above four million cells, split the source rows into batches.
 
 ## Read the result
 
-Check `status[0][1]` for the trip from the depot to the port. The column index refers to the second entry in `destinations`.
+The depot-to-port journey occupies cell `[0][1]` because the port, stop 2, is the second entry in `destinations: [1, 2]`. The response echoes the selected stop IDs in row and column order.
 
-| Status | What to do |
+| `status[0][1]` | Solver input |
 | --- | --- |
-| `ok` | Read `duration_ms[0][1]` for travel time and `distance_mm[0][1]` for distance along that same path. |
-| `no_snap` | Check the coordinates, mode and search radius. |
-| `unreachable` | Exclude this direction from the solver. Both stops matched roads, but there is no legal connection. |
+| `ok` | Use `duration_ms[0][1]` for time or `distance_mm[0][1]` for distance along the same path. |
+| `no_snap` | Check the coordinates, mode and radius for the unmatched stop. |
+| `unreachable` | Exclude this direction. The reverse journey may still be legal. |
 
-Never replace a missing cost with zero. Once the solver selects a visit order, request each leg separately to draw it. This matches the fresh start at every service stop.
-
-For a solver that needs the road network itself, see [graph exports](/exports).
+Exclude missing costs from the solver to avoid treating an impossible journey as a zero-cost connection.

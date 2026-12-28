@@ -1,38 +1,26 @@
 ---
 title: Routing with rustroute
-description: Turn OpenStreetMap data into routes for drivers, cyclists and pedestrians.
+description: A routing engine for driving, cycling and walking on OpenStreetMap data.
 ---
-
-[Get started](/quick-start) with a walk through Monaco. Build a routing graph, ask for directions and see the route on a map.
-
-![A route through a roundabout, showing which lane to take](../screenshots/lanes-roundabout.png)
-
-Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright).
-
-## Which request do you need?
-
-Start with [routes, trips and matrices](/concepts) to decide whether you need directions, a place to change modes or travel times between several places. Learn how [profiles, traffic and time](/conditions) affect the answer.
-
-## What are you building?
-
-| Goal | Start here |
-| --- | --- |
-| A navigation app | [Run a routing server](/serve) and [display directions](/directions) |
-| A cycling planner | [Use custom profiles](/customize) |
-| A delivery scheduler | [Compare travel times between stops](/optimizer) |
-| A park-and-walk planner | [Choose a transfer point](/trips) |
-| A traffic-aware route | [Publish a closure](/live) or [plan for a departure time](/prediction) |
-
-## Working with the API?
 
 import { ApiLinks } from '../src/api-links'
 
+[Get started](/quick-start) with a local routing server and an interactive map of Monaco, or [compare routes, trips and matrices](/concepts) to choose an API operation.
+
 <ApiLinks />
 
-See [HTTP status codes](/http), [route fields and units](/reference) or the [command line](/cli) for offline use.
+![A driving route following the selected lane through a roundabout](../screenshots/lanes-roundabout.png)
 
-## Why did the route go that way?
+Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright).
 
-Learn [how rustroute chooses roads](/routing), [how it places a route in a lane](/lanes) and [what changes with a larger map](/scale).
+## Guides and reference
 
-Rustroute is a prototype. Check [routing coverage](/routing#what-the-map-can-miss) before relying on a route.
+| Task | Documentation |
+| --- | --- |
+| Host a routing service | [Regional extracts](/serve) · [Server limits](/http#server-limits) · [Memory use](/scale) |
+| Display a route | [Response fields](/reference) · [Directions and lanes](/directions) · [Viewer settings](/maps) |
+| Adjust route selection | [Custom profiles](/customize) · [Live closures](/live) · [Departure times](/prediction) |
+| Compare alternatives | [Travel-time matrices](/optimizer) · [Parking and walking](/trips) |
+| Work offline | [Command line](/cli) · [Graph exports and Rust API](/exports) |
+
+Rustroute is a prototype. Review [routing coverage](/routing#what-the-map-can-miss) before relying on a route, particularly where the import reports unresolved turn restrictions.
