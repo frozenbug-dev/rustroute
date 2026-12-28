@@ -309,7 +309,7 @@ rustroute serve --graph-store data/out/romania-store
 rustroute graph --store data/out/romania-store update 101.osc.gz --base data/in/romania.osm.pbf --source romania --sequence 101
 ```
 
-This feature is experimental. Use [reroute-engine](docs/reroute-engine.md) and pass `--index` to read only candidate PBF blocks when recutting affected roads. Without an index each update scans the retained PBF. Linux filesystems with reflinks can share unchanged pages between revisions. Allow space for complete copies on other filesystems. See [running updates and rollback](docs/serve.md#graph-updates) and [disk measurements](docs/scale.md#incremental-updates-in-romania).
+This feature is experimental. On the first update, Rustroute builds a compact [reroute-engine](docs/reroute-engine.md) index in the graph store. Subsequent updates reuse it to read only candidate PBF blocks. Use `--index PATH` for a prebuilt index or `--scan` to trade additional update time for less storage. Linux filesystems with reflinks can share unchanged pages between revisions. Allow space for complete copies on other filesystems. See [running updates and rollback](docs/serve.md#graph-updates) and [disk measurements](docs/scale.md#incremental-updates-in-romania).
 
 ### Routing coverage
 

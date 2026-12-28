@@ -218,6 +218,19 @@ impl Index {
         budget: usize,
         group: i64,
         profile: &str,
+        retain: impl FnMut(&Element<'_>) -> bool,
+    ) -> Result<Report> {
+        Self::build_in(path, target, None, budget, group, profile, retain)
+    }
+
+    /// Keep publication atomic beside the target even when sort runs use a separate volume.
+    pub fn build_in(
+        path: &Path,
+        target: &Path,
+        scratch: Option<&Path>,
+        budget: usize,
+        group: i64,
+        profile: &str,
         mut retain: impl FnMut(&Element<'_>) -> bool,
     ) -> Result<Report> {
         ensure!(budget >= 1024 && group > 0, "invalid index options");
@@ -229,7 +242,7 @@ impl Index {
         let mut input = BufReader::new(File::open(path)?);
         let meta = input.get_ref().metadata()?;
         let mut meter = Counter::default();
-        let mut sort = Sort::new(parent, budget);
+        let mut sort = Sort::new(scratch.unwrap_or(parent), budget);
         let mut stats = SpillStats::default();
         let mut blocks = vec![];
         let mut context = super::Changes::default();

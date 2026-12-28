@@ -18,7 +18,7 @@ pub(super) struct Args {
     /// Dedicated graph directory.
     #[arg(long)]
     store: PathBuf,
-    /// Maximum logical size of retained graphs and update journals in MiB.
+    /// Maximum logical size of retained graphs, managed indexes and update journals in MiB.
     #[arg(long)]
     max_mib: Option<u64>,
     /// Leave at least this much free space on the graph volume at publication, in MiB.
@@ -54,11 +54,14 @@ struct Update {
     /// The original, unchanged PBF from which the initial graph was built.
     #[arg(long)]
     base: PathBuf,
-    /// Optional reroute-engine index for this immutable PBF.
+    /// Scan the PBF on every update instead of caching an index.
+    #[arg(long, conflicts_with_all=["index","source_store"])]
+    scan: bool,
+    /// Use a prebuilt reroute-engine index instead of the store's compact index.
     #[arg(long)]
     index: Option<PathBuf>,
     /// Use the shared source revision published by reroute-engine apply.
-    #[arg(long, requires = "index")]
+    #[arg(long)]
     source_store: Option<PathBuf>,
     #[arg(long)]
     source: String,
@@ -169,6 +172,23 @@ fn collect(dir: &Path, manifest: &Manifest) -> Result<()> {
             if entry.file_type()?.is_dir() {
                 fs::remove_dir_all(entry.path())?;
             } else if entry.file_type()?.is_file() {
+                fs::remove_file(entry.path())?;
+            }
+            continue;
+        }
+        // A managed index belongs to the underlying extract. Revisions and
+        // rollback can share it until neither root refers to that extract.
+        if let Some(base) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("source-"))
+            .and_then(|n| n.strip_suffix(".idx"))
+            && base.len() == 64
+            && base.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            if base != manifest.active.base
+                && manifest.previous.as_ref().is_none_or(|p| p.base != base)
+                && entry.file_type()?.is_file()
+            {
                 fs::remove_file(entry.path())?;
             }
             continue;
@@ -421,6 +441,60 @@ pub(super) fn run(args: Args) -> Result<()> {
 }
 
 impl Update {
+    fn source_index(
+        &self,
+        dir: &Path,
+        base: &str,
+        options: &BuildOptions<'_>,
+        budget: Budget,
+    ) -> Result<Option<PathBuf>> {
+        if self.scan {
+            return Ok(None);
+        }
+        if let Some(index) = &self.index {
+            return Ok(Some(index.clone()));
+        }
+        ensure!(
+            base.len() == 64 && base.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid base digest"
+        );
+        let index = dir.join(format!("source-{base}.idx"));
+        if !index.try_exists()? {
+            let pending = tempfile::Builder::new()
+                .prefix(".rr-pending-")
+                .tempdir_in(dir)?;
+            let target = pending.path().join("source.idx");
+            let remaining = budget.remaining(dir)?;
+            tracing::info!("building compact reroute-engine index for subsequent updates");
+            let report = reroute_engine::Index::build_in(
+                &self.base,
+                &target,
+                Some(options.temp_dir),
+                options.sort_bytes,
+                16,
+                reroute_engine::RULES,
+                reroute_engine::rules,
+            )?;
+            ensure!(
+                report.source == base,
+                "source PBF does not match the published graph"
+            );
+            ensure!(
+                report.bytes <= remaining,
+                "source index exceeds graph store budget"
+            );
+            budget.remaining(dir)?;
+            fs::rename(target, &index)?;
+            File::open(dir)?.sync_all()?;
+            tracing::info!(
+                bytes = report.bytes,
+                blocks = report.blocks,
+                "installed source index"
+            );
+        }
+        Ok(Some(index))
+    }
+
     fn apply(
         &self,
         dir: &Path,
@@ -456,9 +530,10 @@ impl Update {
             temp_dir: scratch.path(),
             strict: self.strict,
         };
+        let index = self.source_index(dir, &root.base, &options, budget)?;
         let graph = rustroute_osm::update_with_index(
             &self.base,
-            self.index.as_deref(),
+            index.as_deref(),
             &root.base,
             revision.graph,
             &mut changes,

@@ -15,7 +15,7 @@ On start the server prints `{"listening": "<address>"}` on stdout (`--listen 127
 
 ## Graph updates
 
-Single-file serving keeps using the file it opened at startup. To let a server follow new graphs, publish to a **dedicated, initially empty directory** and pass the directory to `serve --graph-store`. Keep graph and live stores separate. The store owns numbered graph and journal files and all names starting with `.rr-pending-`. Never edit, truncate or replace the numbered files yourself. The example uses a local source label and illustrative sequence numbers.
+Single-file serving keeps using the file it opened at startup. To let a server follow new graphs, publish to a **dedicated, initially empty directory** and pass the directory to `serve --graph-store`. Keep graph and live stores separate. The store owns numbered graph and journal files, managed `source-<digest>.idx` indexes and all names starting with `.rr-pending-`. Never edit, truncate or replace the numbered files yourself. The example uses a local source label and illustrative sequence numbers.
 
 ```sh
 store=data/out/romania-store
@@ -39,7 +39,7 @@ curl -s localhost:8091/health
 
 The updater accepts plain or gzip-compressed XML. It checks the source label, next sequence, original PBF digest and journal identity. Repeating the current sequence with identical input bytes does nothing. Gaps, conflicting duplicates, malformed documents and missing node references on recut roads fail before publication. `--strict` also rejects nonzero import diagnostics, including existing unresolved restrictions. A previously incomplete base can retain its original missing-reference count. Start with complete extracts where possible.
 
-For automatic catch-up, use the replication root URL itself as the source label at publication. [The catch-up example](../examples/updates/catch_up.py) reads a standard numbered HTTPS or local `file://` mirror, checks state files and downloads one batch at a time. It stops at the observed head or the requested limit. Run it again to resume. Pass `--index PATH` to use a [reroute-engine index](reroute-engine.md) and skip the full source scan. The same guide covers sharing replication state between consumers.
+For automatic catch-up, use the replication root URL itself as the source label at publication. [The catch-up example](../examples/updates/catch_up.py) reads a standard numbered HTTPS or local `file://` mirror, checks state files and downloads one batch at a time. It stops at the observed head or the requested limit. Run it again to resume. The first update builds a [reroute-engine index](reroute-engine.md) with groups of 16 node IDs. Later batches reuse it automatically. Both the CLI and the script accept `--index PATH` to use a prebuilt index or `--scan` to skip indexing. The same guide covers sharing replication state between consumers.
 
 ```sh
 python3 examples/updates/catch_up.py "$store" data/in/romania.osm.pbf "$REPLICATION_URL" --limit 24
@@ -60,7 +60,7 @@ Rollback publishes the previous graph and its source checkpoint under a new publ
 
 ### Disk and memory
 
-`--max-mib` caps logical store files during this invocation, including the candidate, rollback, pinned graphs, journals and manifest. Shared extents still count in full. `--reserve-mib` checks free space on the graph volume at staging and publication. It budgets for a complete output even on a reflink filesystem. Neither option limits external downloads, the original PBF, concurrent writers on the volume or temporary build tables. Allow room for scratch or put it on another volume with `update --tmp-dir DIR`. `--sort-mib` controls the sort buffers only. Plan for three logical graph files during an update and extra files for pinned readers.
+`--max-mib` caps logical store files during this invocation, including the candidate, rollback, pinned graphs, managed indexes, journals and manifest. Shared extents still count in full. `--reserve-mib` checks free space on the graph volume at staging and publication. It budgets for a complete output even on a reflink filesystem. Neither option limits external downloads, the original PBF, external indexes, concurrent writers on the volume or temporary build tables and index staging files. Allow room for scratch or put it on another volume with `update --tmp-dir DIR`. `--sort-mib` controls the sort buffers only. Plan for three logical graph files during an update and extra files for pinned readers.
 
 The compressed journal keeps the latest replacement or deletion for each object edited since bootstrap. It grows with distinct edits and is loaded in memory. Periodically publish a fresh full build with its matching checkpoint to reset the journal. If the source goes out of sync, stop replay and do the same. Updated RR v5 files can be queried with the usual CLI commands. Older binaries cannot read them. Full builds still produce RR v4. For an update, `source_sha256` identifies the original digest plus the canonical cumulative changes. Graph-local IDs may change across revisions.
 

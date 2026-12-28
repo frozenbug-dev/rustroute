@@ -2,7 +2,13 @@
 
 The experimental Rust library and CLI in [crates/reroute-engine](../crates/reroute-engine) let several consumers use one immutable OSM PBF, a compressed lookup index and an optional shared replication store. Ordinary rustroute builds and queries need none of these extra files.
 
-## Index an extract once
+## Automatic indexing in Rustroute
+
+Run `rustroute graph --store DIR update` with the usual base PBF, change file, source and sequence. The first update for an extract builds a compact index with groups of 16 node IDs. That update pays the one-time indexing cost. On Romania the index used about 35.5 MB for a 336 MB PBF. The updater keeps one `source-<sha256>.idx` per base in the graph store and reuses it across restarts and rollbacks. Collection removes it once both the active graph and rollback graph use other extracts. The server does not need the index to answer queries.
+
+The graph store budget includes the finished managed index. Allow extra scratch space for staging and sorting. `--tmp-dir` moves the sort runs to another directory. To avoid creating an index, use `--scan` on each update. This option leaves any existing index in place. If a managed index is damaged, stop the updater, remove that index and retry with the unchanged PBF. The original digest is checked before a new index is installed.
+
+## Prebuild an index
 
 ```sh
 cargo build --release --locked -p reroute-engine -p rustroute-cli
@@ -16,7 +22,7 @@ reroute-engine probe "$base" "$idx" 6193443330 10699211811 10699211812 255848765
 
 Use a new output path. Indexing hashes the PBF, records block offsets and ID ranges, sorts typed child-to-parent pairs and compresses the deduplicated delta-coded postings in independent pages. It retains a small subset of source objects for global access, restriction and connectivity checks. The sort can spill compressed runs beside the index. The sort budget excludes PBF decoding, rule objects and directory metadata. The Docker image also contains the CLI at `/reroute-engine`.
 
-Exact postings are the default. Add `--group 16` to save disk by sharing candidate parents between nearby node IDs. The engine reads the candidates and checks actual membership, so results stay exact. See the [Romania comparison](scale.md#indexed-source-updates). `probe` prints parent count, compressed PBF bytes fetched, blocks read and elapsed time as JSON.
+The standalone `reroute-engine index` command defaults to exact postings. Add `--group 16` to save disk by sharing candidate parents between nearby node IDs. The engine reads the candidates and checks actual membership, so results stay exact. See the [Romania comparison](scale.md#indexed-source-updates). `probe` prints parent count, compressed PBF bytes fetched, blocks read and elapsed time as JSON.
 
 Keep the PBF immutable. Opening checks its size and modification time. Reads verify the directory and touched blocks by CRC. The graph updater checks the index’s original SHA-256 against the published graph. Use `verify` to hash the entire source and check every posting page after transfer or suspected damage. If the file’s modification time changed, build a new index. Overlapping ranges in unsorted inputs and geographically scattered edits can still require reading most blocks.
 
@@ -29,7 +35,7 @@ graphs=data/out/romania-store
 rustroute graph --store "$graphs" update 101.osc.gz --base "$base" --index "$idx" --source romania --sequence 101
 ```
 
-This keeps the graph’s existing compact journal, rollback and hot swap. Both [catch-up](../examples/updates/catch_up.py) and [the replay benchmark](../bench/updates.py) accept `--index`. Omitting it uses the original full scan.
+This keeps the graph’s existing compact journal, rollback and hot swap. Both [catch-up](../examples/updates/catch_up.py) and [the replay benchmark](../bench/updates.py) accept `--index`. Omitting it selects automatic compact indexing. Both scripts accept `--scan` for the sequential path.
 
 ## Share a source checkpoint
 

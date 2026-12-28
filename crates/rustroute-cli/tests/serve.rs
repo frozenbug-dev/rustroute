@@ -557,6 +557,80 @@ fn graph_command(dir: &Path, args: &[&str], success: bool) -> Value {
     }
 }
 
+fn managed_index(store: &Path, published: &Value) -> PathBuf {
+    store.join(format!(
+        "source-{}.idx",
+        published["active"]["base"].as_str().unwrap()
+    ))
+}
+
+#[test]
+fn managed_index_follows_the_extract_and_scan_is_explicit() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let g = graph(dir);
+    let store = dir.join("graphs");
+    let original = graph_command(
+        &store,
+        &[
+            "publish",
+            g.to_str().unwrap(),
+            "--source",
+            "fixture",
+            "--sequence",
+            "0",
+        ],
+        true,
+    );
+    let index = managed_index(&store, &original);
+    let edit = dir.join("edit.osc");
+    fs::write(
+        &edit,
+        r#"<osmChange version="0.6"><delete><way id="11"/></delete></osmChange>"#,
+    )
+    .unwrap();
+    let updated = Path::new(INPUT).with_file_name("updated.osm.pbf");
+    let apply = |base: &str, extra: &[&str], ok| {
+        let mut args = vec![
+            "update",
+            edit.to_str().unwrap(),
+            "--source",
+            "fixture",
+            "--sequence",
+            "1",
+            "--base",
+            base,
+        ];
+        args.extend_from_slice(extra);
+        graph_command(&store, &args, ok)
+    };
+    apply(updated.to_str().unwrap(), &[], false);
+    assert!(!index.exists());
+    let scan = apply(INPUT, &["--scan"], true);
+    assert!(!index.exists());
+    graph_command(&store, &["rollback"], true);
+    let indexed = apply(INPUT, &[], true);
+    assert_eq!(scan["active"]["hash"], indexed["active"]["hash"]);
+    assert!(index.is_file());
+    let other = dir.join("other.rr");
+    build(
+        &updated,
+        &BuildOptions {
+            temp_dir: dir,
+            sort_bytes: 1 << 20,
+            strict: false,
+        },
+    )
+    .unwrap()
+    .save(&other)
+    .unwrap();
+    let publish_other = || graph_command(&store, &["publish", other.to_str().unwrap()], true);
+    publish_other();
+    assert!(index.is_file());
+    publish_other();
+    assert!(!index.exists());
+}
+
 fn wait_revision(server: &Server, revision: u64) {
     let start = Instant::now();
     loop {
@@ -637,6 +711,8 @@ fn graph_updates_pin_requests_and_rollback_the_source_cursor() {
     };
     update("11", false);
     let published = update("10", true);
+    let index = managed_index(&store, &published);
+    let indexed_at = fs::metadata(&index).unwrap().modified().unwrap();
     assert_eq!(update("10", true), published);
     wait_revision(&server, 2);
     let (_, headers, now) = server.exchange("POST", "/route", BIKE, "");
@@ -658,6 +734,7 @@ fn graph_updates_pin_requests_and_rollback_the_source_cursor() {
     assert_eq!(rolled["active"], published["active"]);
     wait_revision(&server, 4);
     let replayed = update("11", true);
+    assert_eq!(fs::metadata(index).unwrap().modified().unwrap(), indexed_at);
     assert_eq!(replayed["active"]["hash"], rolled["previous"]["hash"]);
     wait_revision(&server, 5);
     assert!(!store.join("graph-1.rr").exists());

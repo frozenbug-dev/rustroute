@@ -66,9 +66,11 @@ def main():
     parser.add_argument("volume", type=pathlib.Path)
     parser.add_argument("changes", nargs="+", type=pathlib.Path)
     parser.add_argument("--bin", default="target/release/rustroute")
-    parser.add_argument("--index", type=pathlib.Path, help="reroute-engine index for the base")
+    lookup = parser.add_mutually_exclusive_group()
+    lookup.add_argument("--scan", action="store_true", help="scan the base for every update")
+    lookup.add_argument("--index", type=pathlib.Path, help="reroute-engine index for the base")
     args = parser.parse_args()
-    extra = ["--index", args.index] if args.index else []
+    extra = ["--index", args.index] if args.index else (["--scan"] if args.scan else [])
     sequences = [int(p.name.split(".")[0]) for p in args.changes]
     if sequences[0] < 1 or sequences != list(range(sequences[0], sequences[0] + len(sequences))):
         parser.error("provide consecutive numbered files starting at a positive sequence")
@@ -84,7 +86,8 @@ def main():
         for seq, change in zip(sequences, args.changes):
             stats = measure([*cmd, "update", change, "--source", "replay",
                              "--sequence", str(seq), "--base", args.base, *extra], store)
-            stats.update(change_bytes=change.stat().st_size,
+            stats.update(managed_index_bytes=sum(p.stat().st_size for p in store.glob("source-*.idx")),
+                         change_bytes=change.stat().st_size,
                          journal_bytes=sum(p.stat().st_size for p in store.glob("*.json.gz")),
                          logical_graph_bytes=sum(p.stat().st_size for p in store.glob("*.rr")))
             print(json.dumps(stats), flush=True)
