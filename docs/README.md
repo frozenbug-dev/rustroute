@@ -8,7 +8,7 @@ npm ci
 npm run dev
 ```
 
-Open [the guides](http://localhost:4321/) or [the Scalar API reference](http://localhost:4321/reference.html). Both work without a running router. To try the example requests against Romania, run `mise run serve:romania` from the repository root. Scalar sends requests to `http://127.0.0.1:8091`.
+Open [the guides](http://localhost:4321/) or [the HTTP API Reference](http://localhost:4321/reference.html). Both work without a running router. To try the example requests against Romania, run `mise run serve:romania` from the repository root. Scalar sends requests to `http://127.0.0.1:8091`.
 
 ## Edit and verify
 

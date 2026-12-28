@@ -3,7 +3,7 @@ export function ApiLinks() {
   const base = import.meta.env.BASE_URL
   return (
     <p>
-      <a href={base + 'reference.html'}>Open the Scalar API reference</a>
+      <a href={base + 'reference.html'}>Open the HTTP API Reference</a>
       {' · '}
       <a href={base + 'openapi.json'} download>Download OpenAPI JSON</a>
     </p>

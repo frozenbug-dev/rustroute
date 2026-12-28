@@ -1,46 +1,42 @@
 ---
 title: Routes, trips and matrices
-description: Choose the right request for the journey you want to plan.
+description: Choose an operation based on waypoint order, mode changes and the result your application needs.
 ---
 
-Imagine you're going to a concert in the city centre. The best request depends on which decisions you've already made.
+All three operations use the same road network and access rules. They differ in what the caller specifies and what the router optimises.
 
-| Your question | Request | Result |
+| Operation | Input | Result |
 | --- | --- | --- |
-| How do I cycle from home to the venue via the river? | [Route](#routes) | One path through the points in order |
-| Where should I park if I want to walk the last part? | [Trip](#trips) | A transfer point and a route for each leg |
-| Which of three hotels is closest to the venue on foot? | [Matrix](#matrices) | Travel times and distances for each pair of places |
+| [`POST /route`](#routes) | Ordered coordinates and one mode | A continuous path through every coordinate |
+| [`POST /trip`](#trips) | Origin, destination, two modes and candidate transfer points | The selected transfer, both legs and costs for each candidate |
+| [`POST /matrix`](#matrices) | Stops and optional source and destination indices | Pairwise costs and reachability |
 
 ## Routes
 
-A **route** follows a sequence of locations using one travel mode. You choose the order. The router chooses the roads between them.
+A route connects 2 to 25 locations in the supplied order. Each intermediate location is a **via point**. With `steps` enabled, the response groups directions into one **leg** per consecutive pair of locations.
 
-For the ride to the concert, put a point on the riverside path between home and the venue. That intermediate location is a **via point**. It divides the route into two **legs**. The first takes you from home to the river and the second from the river to the venue.
+For a route through A, B and C, the search accounts for how the vehicle arrives at B when evaluating departures towards C. A turn restriction at B can make a more expensive approach from A optimal for the entire route. Two independent requests for A–B and B–C would lose that turn history.
 
-The ride stays continuous across the via point. If you approach it from a street where a left turn is forbidden, the next leg still has to respect that restriction. The router can choose a different approach to make the whole ride work.
+The response includes a GeoJSON LineString, distance, duration and weight. Optional [directions and lane geometry](/directions) describe the selected path without changing its cost.
 
-The result includes a line to draw, distance and estimated travel time. Optional **steps** divide each leg into instructions such as turning onto a street or taking an exit.
-
-[Try a route](/quick-start#4-ask-for-a-walk) or look up [route fields](/reference) and [directions](/directions).
+[Example request](/quick-start#4-ask-for-a-walk) · [Route fields](/reference)
 
 ## Trips
 
-A **trip** joins two routes at a **transfer point** where you leave a vehicle and continue in another mode. You supply candidate locations and the router chooses one.
+A trip selects a single **transfer point** between two travel modes. For each available candidate, the router combines the first leg's weight, the transfer cost and the second leg's weight. It chooses the lowest total among feasible candidates.
 
-For the concert, consider two car parks. The one beside the venue saves walking time, but reaching its entrance means driving around the block. The other is a longer walk and easy to reach by car. The router compares the drive, time to park and walk together. You can also supply fees, mark a car park as full or set a limit on the walk.
+For a park-and-walk request, parking time contributes to both weight and duration. A fee contributes only to weight, converted using `value_of_time_per_hour`. A walking limit such as `max_second_leg_m` constrains the length of the actual walking route.
 
-The result identifies the chosen car park, includes both legs and reports how the other candidates compared. Keep the chosen location if you need to walk back to the car later.
+The caller supplies locations, fees and availability. The response includes candidate statuses, so an application can distinguish an unavailable car park from one with no legal walking route.
 
-[Plan a park-and-walk trip](/trips) or look up [`POST /trip`](/http#endpoints).
+[Park-and-walk example](/trips) · [HTTP endpoints](/http#endpoints)
 
 ## Matrices
 
-A **matrix** compares journeys between places. Each row represents a starting point and each column a destination. Each cell describes one independent journey.
+A matrix evaluates independent journeys from each source to each destination. With M sources and N destinations, each output table has M rows and N columns. Cell `[i][j]` refers to `sources[i]` and `destinations[j]`. Directional restrictions can make the costs asymmetric.
 
-For the hotel search, use the three hotels as sources and the venue as the only destination. Compare the three walking times. Once you've chosen a hotel, request a route for that pair to draw the walk.
+For each reachable pair, `weight`, `duration_ms` and `distance_mm` describe the same selected path. Check `status` before using a cost. A missing value can indicate a failed snap or an unreachable destination.
 
-Direction matters. To check the walk back, use the venue as the source and the hotels as destinations. With a car, one-way streets can make the return journey much longer.
+The `reset_at_service` stop behaviour starts each leg with a fresh turn history. This suits a delivery optimiser that chooses a visit order from pairwise costs. To obtain geometry, request routes for the selected legs. Use one continuous route when intermediate points must preserve turn restrictions.
 
-A delivery planner can use the same table to choose a visit order. Each stop allows a fresh departure, so a sequence of matrix cells can differ from one continuous route through via points.
-
-[Build a matrix](/optimizer) or look up [`POST /matrix`](/http#endpoints).
+[Matrix example](/optimizer) · [HTTP endpoints](/http#endpoints)

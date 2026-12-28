@@ -1,21 +1,21 @@
 ---
 title: How lane guidance works
-description: Why the recommended lane and the line drawn on the map answer different questions.
+description: Junction-level lane recommendations and lane-level route geometry.
 ---
 
-Approach a junction with two lanes that both allow a right turn. Either lane works for the turn. If the route needs a left turn shortly afterwards, the inner lane may leave more room to prepare.
+Rustroute computes lane guidance after the road search. The `steps` option adds lane hints at decision points. The `lanes` option selects a strip for each traversal and returns a separate GeoJSON line. Both use the same sequence of roads.
 
-## Arrows describe the next movement
+## Lane validity and recommendations
 
-The [directions](/directions) distinguish **valid** lanes, whose painted arrows match the next movement, from **recommended** lanes, which also suit what comes afterwards.
+The [directions](/directions) mark a lane as **valid** when its mapped `turn:lanes` arrows match the next manoeuvre. A **recommended** lane also accounts for subsequent manoeuvres. For example, if two lanes permit a right turn followed by an immediate left, the inner lane may be preferable.
 
 ![Lane guidance approaching a fork](../screenshots/m5-fork-lanes.png)
 
 A mapped turn restriction determines whether the turn is legal. Arrows can be incomplete or out of date. When none of them matches a legal turn, guidance reports `lane_conflict` and keeps the route.
 
-## The line follows the whole journey
+## Lane continuity
 
-A street has a cross-section of driving lanes, parking, cycle tracks and sidewalks. The router picks a suitable strip for each part of the route, considering upcoming turns and how adjacent lanes connect. This lets a car keep its lane through a bend even if another lane opens beside it.
+A **strip** represents one element of a street cross-section, such as a driving lane, cycle track or sidewalk. The router selects a sequence of strips across the route, balancing lane changes, turn alignment and connections at junctions. This lets a car keep its lane through a bend even if another lane opens beside it.
 
 On a roundabout, the route can follow mapped connections between lanes. Without them, the router estimates continuity from the shape of the roads. A pedestrian follows the outside of the roundabout and uses a sidewalk when one is available.
 

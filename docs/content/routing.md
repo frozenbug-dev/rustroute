@@ -1,19 +1,19 @@
 ---
 title: How a route is chosen
-description: Why two nearby points can lead to different roads, detours or no route at all.
+description: How snapping, access restrictions and path costs determine the selected route.
 ---
 
-Imagine a café beside a divided road. The nearest line on the map might be the far carriageway, the sidewalk might have its own line, and a driver may need to pass the café before turning back. Three decisions shape the result.
+Rustroute projects the requested coordinates onto the road network, then searches for a legal path between the resulting positions. The search tracks the incoming road and active turn restrictions because the legal exits at a junction depend on the approach.
 
 ## Where a route starts
 
-The router first projects each coordinate onto a road the chosen mode can use. This is called **snapping**. A pedestrian generally stays on the near side of a street. A car needs a road open to motor traffic. The same pin can therefore give different starting points.
+**Snapping** projects each coordinate onto an eligible road within `radius_m` (100 metres by default). For walking and cycling, the router also considers which side of the road the point lies on. A separately mapped sidewalk can therefore be a better match than a closer road centreline.
 
-The `snaps` in the [response](/reference) show the actual locations and distances. Check them first if a route starts on a parallel street. The walk from the pin to the road is outside the reported distance and time.
+The `snaps` in the [response](/reference) report the matched positions and their distances from the input coordinates. Route totals exclude these offsets.
 
 ## Which movements are legal
 
-A connection on the map is only a possibility. A one-way street, barrier or turn restriction can rule out a movement. A destination-only road may reach the café but cannot provide a shortcut through the block.
+A road can be accessible in one direction only, reachable through a restricted turn or blocked by a barrier. Destination-only roads can serve an endpoint while remaining unavailable to through traffic.
 
 With `connected` enabled, rustroute looks for a network shared by all your points. That check ignores direction, turns and barriers. Two points can share a network and still have no legal route in the requested direction.
 

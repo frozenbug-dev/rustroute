@@ -3,7 +3,7 @@ title: Graph size and memory
 description: What determines disk space, build memory and the cost of a request.
 ---
 
-A map of a dense city can contain more junctions than a much larger rural area. The size of the road network and the work each query has to do make better guides to capacity than land area alone.
+Graph size depends on the number of road segments, junctions, shape points and restrictions in the extract. Peak build memory also includes sort buffers and partitioning work. At query time, memory use depends on the graph pages accessed and the search state retained by concurrent requests.
 
 ## Building the graph
 

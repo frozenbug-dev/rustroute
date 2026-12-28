@@ -7,6 +7,6 @@
     "---How-to guides---",
     "serve", "customize", "optimizer", "trips", "live", "prediction",
     "---Reference---",
-    "external:[Scalar API reference](/reference.html)", "http", "reference", "directions", "policies", "cli", "maps", "exports"
+    "external:[HTTP API Reference](/reference.html)", "http", "reference", "directions", "policies", "cli", "maps", "exports"
   ]
 }

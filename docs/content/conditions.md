@@ -1,32 +1,33 @@
 ---
 title: Profiles, traffic and time
-description: What changes between requests when the underlying map stays the same?
+description: How request parameters and traffic data affect access, cost and the search objective.
 ---
 
-A **routing graph** is the network rustroute builds from an OpenStreetMap extract. It records where roads connect, who can use them and which turns are restricted. One graph can answer many different questions about the same streets.
+A routing graph stores road topology, attributes and restrictions from OpenStreetMap. At query time, rustroute combines these with the selected mode, profile, context and traffic data to determine which movements are legal and what they cost.
 
-## Who is travelling?
+## Mode, profile and context
 
-The **mode** sets the basic rules for driving, cycling or walking. A pedestrian can follow a footpath that a car cannot enter.
+The **mode** selects the built-in access rules and speed estimates for `car`, `bike` or `walk`. A **profile** applies additional rules to matching roads and turns. It can restrict access further, adjust speeds, add delays or penalise a movement. It cannot grant access to a prohibited road.
 
-A **profile** adjusts those rules for a particular traveller. For example, a cyclist may prefer a quieter street even when the main road is faster. A preference changes how the router ranks alternatives. A speed limit or a delay changes the estimated time as well. A profile cannot grant access to a closed road.
+The **context** supplies facts used to evaluate conditional restrictions, including trip purpose, local time and wet conditions. For example, `purpose: "delivery"` can satisfy a delivery-only access rule. Context applies to routes, trips and matrices.
 
-The **trip context** describes the circumstances of a request. A delivery vehicle may have permission to enter a delivery-only street. The time of day may determine whether a turn restriction applies. Context also works on ordinary routes and matrices.
+[Use custom profiles](/customize) · [Profile and context fields](/policies)
 
-[Use custom profiles](/customize) or see [profile and context fields](/policies).
+## Snapshot routing
 
-## What is happening on the road?
+By default, the search minimises weight using conditions evaluated at a single instant. Speed reductions and delays affect both duration and weight. Preference penalties affect only weight.
 
-**Live data** describes temporary conditions such as roadworks or slow traffic. Publishing a feed creates a **revision**, a version of the observations that the router can use without rebuilding the graph. A request keeps the same revision even if a new feed arrives halfway through the search.
+Publishing a [live feed](/live) creates a numbered **revision** of traffic observations. Each request uses one revision throughout the search. An update published while a matrix is running cannot change the costs halfway through the table.
 
-A **snapshot** uses one set of conditions for the journey. If a bridge is closed at the time of the snapshot, the router treats it as closed throughout the journey.
+## Departure-time routing
 
-[Publish a closure](/live) to change the conditions for subsequent requests.
+Setting `depart_at` on a route or matrix switches the objective to earliest arrival. Each road's travel time depends on when the route reaches it. For a matrix, every source starts at the same departure time.
 
-## When will you reach each road?
+| Input | Effect on a departure-time search |
+| --- | --- |
+| Typical speeds | Weekly patterns adjust travel speed as the journey crosses time bands. |
+| Live observations | Speeds and delays apply within the forecast horizon. A closure that begins within the horizon stays closed for the rest of the search. |
+| Conditional OSM restrictions | Evaluated once at departure. |
+| Profile rules | Prohibitions, speed adjustments and real delays apply. Weight-only preferences have no effect. |
 
-A **departure time** changes the question to “When can I arrive if I leave at this time?” The router tracks elapsed time along the route. A bridge that's open when you set out may be closed by the time you reach it.
-
-**Typical speeds** describe recurring patterns such as slower weekday mornings. **Live observations** cover specific events within a forecast horizon. A departure-time search prioritises earliest arrival, so a preference for a quiet road carries no extra weight. Conditional OpenStreetMap restrictions are evaluated at departure.
-
-[Plan for a departure time](/prediction) to compare journeys at different times of day.
+[Plan for a departure time](/prediction) to compare arrival estimates.
