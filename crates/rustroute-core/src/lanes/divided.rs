@@ -898,4 +898,54 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn a_footway_at_a_bend_does_not_shorten_the_median_taper() {
+        // Calea Circumvalațiunii, in metres along and left of the two-way road.
+        let points = [
+            [-56.7, 0.],
+            [0., 0.],
+            [12.52, -4.88],
+            [29.8, -5.3],
+            [10.4, 3.8],
+            [21.5, 4.0],
+            [12., -20.],
+        ];
+        let trunk = &[
+            ("highway", "primary"),
+            ("lanes", "5"),
+            ("lanes:forward", "3"),
+            ("lanes:backward", "2"),
+            ("sidewalk", "both"),
+        ];
+        let branch = &[
+            ("highway", "primary"),
+            ("oneway", "yes"),
+            ("lanes", "3"),
+            ("sidewalk", "both"),
+        ];
+        for incoming in [false, true] {
+            let mut roads = [vec![0, 1], vec![1, 2, 3], vec![5, 4, 1]];
+            let mut points = points;
+            if incoming {
+                for road in &mut roads {
+                    road.reverse();
+                }
+                for p in &mut points {
+                    p[0] = -p[0];
+                }
+            }
+            let mut ways: Vec<(&[usize], Tags<'_>)> =
+                vec![(&roads[0], trunk), (&roads[1], branch), (&roads[2], HALF)];
+            let (from, to) = if incoming { (3, 0) } else { (0, 3) };
+            let whole = drive(&network(&points, &ways), from, to);
+            ways.push((&[6, 2], PATH));
+            let split = drive(&network(&points, &ways), from, to);
+            for x in [-12., -6., 0., 6., 12.] {
+                assert!((y_at(&whole, x) - y_at(&split, x)).abs() < 0.1);
+                // The outside lane stays to the right of its divider (5.25 m).
+                assert!(y_at(&split, x) < -6., "{x}: {}", y_at(&split, x));
+            }
+        }
+    }
 }

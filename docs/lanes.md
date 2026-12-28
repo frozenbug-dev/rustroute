@@ -69,6 +69,8 @@ Each traversal's geometry is offset by its strip offset, with mitred corners. A 
 
 Straight on, the strips often do not meet because the next road has them in another place: a carriageway that joins a two-way road, a lane that opens on one side. There the curve is the one rustile draws for the lanes (`tapers` in [`lanes/joins.rs`](../crates/rustroute-core/src/lanes/joins.rs)). It starts 4 m before the vertex for every metre the edges move over, up to 20 m (45 m on motorways), further out on a branch until it is clear of the one beside it, and takes at most 45% of either road. Where other roads cross, it takes at most 10 m. A side road of one lane that is clear of the road it leaves or joins within 25 m follows that road's lane until then, instead of starting from the centre of the road.
 
+At the start or end of a median, a car staying in its lane follows the direction of the carriageway where rustile cuts it. The cut is measured along the road centreline in metres. A footway crossing can split the routing graph at a bend inside that distance. The curve continues across the split so the footway does not pull the route across a divider.
+
 ![Rightmost through lane before the fork, beside the bus lane](screenshots/m7-lane-fork.png)
 ![Lane change on Strada Buzești before Piața Victoriei](screenshots/m7-victoriei-lanes.png)
 ![A bike on the Calea Victoriei cycle track and in the right lane](screenshots/m7-bike-strips.png)
