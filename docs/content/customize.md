@@ -1,11 +1,11 @@
 ---
-title: Prefer quieter roads
-description: Make busy streets less attractive to a cyclist while keeping them available for short connections.
+title: Use custom profiles
+description: Adjust road preferences, speeds and access rules for a request without rebuilding the graph.
 ---
 
 Use a [running server](/serve) and two points inside its graph. The coordinates here are in Monaco.
 
-## Add a preference
+## Prefer quieter roads by bike
 
 Save this as `bike.json`. Set the profile's `base` to the request mode. The rule matches major roads by their OpenStreetMap `highway` tag.
 
@@ -37,7 +37,7 @@ Including `push` lets the rider dismount where walking a bike is allowed. Omit i
 curl -sS http://localhost:8091/route --data-binary @bike.json
 ```
 
-Look for the rule ID in `trace[].explanation`. A minute on a matching road counts as 108 seconds when comparing routes. It still adds one minute to the estimated travel time.
+Look for the rule ID in `trace[].explanation`. The rule multiplies the usual travel weight on matching roads by 1.8. The estimated travel time stays the same for those roads.
 
 Repeat with `"rules": []` and compare the geometry and duration. If the route stays the same, check whether the alternatives require a large detour or have access restrictions. Use `forbid` only if you would accept no route at all.
 

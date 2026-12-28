@@ -2,7 +2,7 @@
 title: Profiles and trip context
 ---
 
-The profile's `base` must match the request mode. A rule contains an ID, a condition and one or more actions. See [prefer quieter roads](/customize) for a complete request.
+The profile's `base` must match the request mode. A rule contains an ID, a condition and one or more actions. See [Use custom profiles](/customize) for a complete cycling request.
 
 ## Example profile
 
