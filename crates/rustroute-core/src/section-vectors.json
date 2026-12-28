@@ -469,5 +469,79 @@
       "junction": "roundabout",
       "lanes": "2"
     }
+  },
+  {
+    "expect": {
+      "line_offset": 3.25,
+      "parts": [
+        [
+          "driving:backward",
+          3.25,
+          null
+        ],
+        [
+          "driving:forward",
+          3.25,
+          null
+        ]
+      ]
+    },
+    "name": "Jiul return lane",
+    "tags": {
+      "highway": "secondary",
+      "lanes": "2",
+      "lanes:forward": "2",
+      "oneway": "no",
+      "turn:lanes": "left|right"
+    }
+  },
+  {
+    "expect": {
+      "line_offset": 3.25,
+      "parts": [
+        [
+          "driving:backward",
+          3.25,
+          null
+        ],
+        [
+          "driving:forward",
+          3.25,
+          null
+        ]
+      ]
+    },
+    "name": "Jiul reversed",
+    "tags": {
+      "highway": "secondary",
+      "lanes": "2",
+      "lanes:backward": "2",
+      "oneway": "no"
+    }
+  },
+  {
+    "expect": {
+      "line_offset": 3.25,
+      "parts": [
+        [
+          "driving:forward",
+          3.25,
+          null
+        ],
+        [
+          "driving:forward",
+          3.25,
+          null
+        ]
+      ]
+    },
+    "name": "Jiul explicit zero",
+    "tags": {
+      "highway": "secondary",
+      "lanes": "2",
+      "lanes:backward": "0",
+      "lanes:forward": "2",
+      "oneway": "no"
+    }
   }
 ]
