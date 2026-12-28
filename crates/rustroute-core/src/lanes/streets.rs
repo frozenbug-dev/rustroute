@@ -226,6 +226,33 @@ impl<'g> Streets<'g> {
         if let Some(&known) = self.shifts.get(&way) {
             return known;
         }
+        let mut stack = vec![(way, 1_f64)];
+        let mut group = HashMap::<i64, f64>::new();
+        let mut offset: Option<f64> = None;
+        while let Some((id, sign)) = stack.pop() {
+            if let Some(&known) = group.get(&id) {
+                if known.is_sign_negative() != sign.is_sign_negative() {
+                    offset = Some(0.);
+                }
+                continue;
+            }
+            group.insert(id, sign);
+            if let Some(shift) = self.way_shift(id, sign, &mut stack) {
+                let value = sign * shift;
+                offset = Some(if offset.is_some_and(|s| !s.total_cmp(&value).is_eq()) {
+                    0.
+                } else {
+                    value
+                });
+            }
+        }
+        let shift = offset.unwrap_or_default();
+        self.shifts
+            .extend(group.into_iter().map(|(id, sign)| (id, sign * shift)));
+        shift
+    }
+
+    fn way_shift(&self, way: i64, sign: f64, stack: &mut Vec<(i64, f64)>) -> Option<f64> {
         let vertices: BTreeSet<u32> = self
             .graph
             .way_rows(way)
@@ -253,6 +280,17 @@ impl<'g> Streets<'g> {
             }
             let arms = self.arms(&ends);
             for i in (0..arms.len()).filter(|&i| arms[i].way == way) {
+                if arms.len() == 2 {
+                    let (a, b) = (&arms[i], &arms[1 - i]);
+                    let reversed = a.at.1 == b.at.1;
+                    if a.way != b.way
+                        && straight(a.bearing, b.bearing)
+                        && same_pocket(&a.section, &b.section, reversed)
+                    {
+                        stack.push((b.way, if reversed { -sign } else { sign }));
+                        continue;
+                    }
+                }
                 let Some(shift) = pocket_shift(&arms, i) else {
                     continue;
                 };
@@ -264,9 +302,7 @@ impl<'g> Streets<'g> {
                 });
             }
         }
-        let shift = kept.unwrap_or(0.);
-        self.shifts.insert(way, shift);
-        shift
+        kept
     }
 
     /// The slip road at a vertex where exactly a motorway and a slip road meet.
@@ -397,6 +433,58 @@ fn length(line: &[[f64; 2]]) -> f64 {
         .sum()
 }
 
+/// A change of way id inside a turn pocket does not end the pocket. Compare in
+/// travel order, including widths in metres, even if the second way was drawn backwards.
+fn same_pocket(a: &CrossSection, b: &CrossSection, reversed: bool) -> bool {
+    let pockets = a.pockets();
+    let mut next = b.pockets();
+    if reversed {
+        next.reverse();
+    }
+    if !pockets.iter().any(|p| p.0 > 0) || pockets != next || a.class != b.class {
+        return false;
+    }
+    let first = a
+        .parts
+        .iter()
+        .filter(|p| p.strip.travel())
+        .map(|p| (p.strip.traffic(), p.width));
+    let second = b
+        .parts
+        .iter()
+        .filter(|p| p.strip.travel())
+        .map(|p| (p.strip.traffic(), p.width));
+    if reversed {
+        first.eq(second.rev().map(|(d, w)| (d.map(Direction::reverse), w)))
+    } else {
+        first.eq(second)
+    }
+}
+
+/// A wider one-way road fed by two whole carriageways already has all its lanes.
+/// Turn arrows at its other end do not mean those lanes open beside the first road.
+/// A single lane that joins from a side street does open beside the through lanes.
+fn supplied_by_merge(arms: &[Arm], i: usize) -> bool {
+    let section = &arms[i].section;
+    let end = arms[i].at.1;
+    let incoming = |j: usize| {
+        let other = &arms[j];
+        let dir = other.section.oneway()?;
+        ((other.at.1 == 1) == (dir == Direction::Forward)
+            && other.section.class == RoadClass::Other
+            && straight(arms[i].bearing, other.bearing))
+        .then(|| other.section.lanes(dir))
+    };
+    arms.len() == 3
+        && section.class == RoadClass::Other
+        && section.oneway().is_some_and(|dir| {
+            (end == 0) == (dir == Direction::Forward)
+                && incoming((i + 1) % 3)
+                    .zip(incoming((i + 2) % 3))
+                    .is_some_and(|(a, b)| a.min(b) > 1 && a + b == section.lanes(dir))
+        })
+}
+
 /// How far to move the road at `arms[i]` so the lanes that carry on line up at this vertex.
 /// Zero means it must stay: the road it continues has just as many lanes. `None` says
 /// nothing about it.
@@ -422,11 +510,12 @@ fn pocket_shift(arms: &[Arm], i: usize) -> Option<f64> {
     // Lanes along and against the way, counted in this way's direction.
     let turned = next.at.1 == *end;
     let ahead = |d: Direction| next.section.lanes(if turned { d.reverse() } else { d });
-    if section
-        .parts
-        .iter()
-        .filter_map(|p| p.strip.traffic())
-        .all(|d| ahead(d) == section.lanes(d))
+    if supplied_by_merge(arms, i)
+        || section
+            .parts
+            .iter()
+            .filter_map(|p| p.strip.traffic())
+            .all(|d| ahead(d) == section.lanes(d))
     {
         return Some(0.);
     }
@@ -615,5 +704,79 @@ mod tests {
         );
         let line = drive(&g, 0, 4);
         assert!((y_at(&line, -60.) + 1.875).abs() < 0.1);
+    }
+
+    #[test]
+    fn oituz_keeps_the_same_divider_across_way_boundaries() {
+        let main: Tags<'_> = &[("highway", "primary"), ("lanes", "4")];
+        let pocket: Tags<'_> = &[
+            ("highway", "primary"),
+            ("lanes", "5"),
+            ("lanes:forward", "3"),
+            ("lanes:backward", "2"),
+            ("turn:lanes:forward", "through|through;right|right"),
+        ];
+        let reversed: Tags<'_> = &[
+            ("highway", "primary"),
+            ("lanes", "5"),
+            ("lanes:backward", "3"),
+            ("lanes:forward", "2"),
+            ("turn:lanes:backward", "through|through;right|right"),
+        ];
+        let g = network(
+            &[[0., 0.], [40., 0.], [70., 0.], [90., 0.], [110., 0.]],
+            &[
+                (&[0, 1], main),
+                (&[1, 2], pocket),
+                (&[2, 3], pocket),
+                (&[4, 3], reversed),
+            ],
+        );
+        for first in [2, 3, 4] {
+            let mut streets = Streets::new(&g);
+            streets.shift(first);
+            assert_eq!(streets.shift(2), -1.75);
+            assert_eq!(streets.shift(3), -1.75);
+            assert_eq!(streets.shift(4), 1.75);
+        }
+    }
+
+    #[test]
+    fn two_incoming_roads_supply_all_five_lanes() {
+        let two: Tags<'_> = &[("highway", "secondary"), ("oneway", "yes"), ("lanes", "2")];
+        let three: Tags<'_> = &[("highway", "secondary"), ("oneway", "yes"), ("lanes", "3")];
+        let five: Tags<'_> = &[
+            ("highway", "secondary"),
+            ("oneway", "yes"),
+            ("lanes", "5"),
+            ("turn:lanes", "left|through|right|right|right"),
+        ];
+        let g = network(
+            &[[-20., 0.], [-20., 6.], [0., 0.], [13., 0.], [40., 0.]],
+            &[
+                (&[0, 2], two),
+                (&[1, 2], three),
+                (&[2, 3], five),
+                (&[3, 4], two),
+            ],
+        );
+        assert_eq!(Streets::new(&g).shift(3), 0.);
+    }
+
+    #[test]
+    fn a_side_street_does_not_supply_the_turn_lane() {
+        let two: Tags<'_> = &[("highway", "primary"), ("oneway", "yes"), ("lanes", "2")];
+        let side: Tags<'_> = &[("highway", "service"), ("oneway", "yes")];
+        let pocket: Tags<'_> = &[
+            ("highway", "primary"),
+            ("oneway", "yes"),
+            ("lanes", "3"),
+            ("turn:lanes", "through|through|right"),
+        ];
+        let g = network(
+            &[[-20., 0.], [-20., 6.], [0., 0.], [40., 0.]],
+            &[(&[0, 2], two), (&[1, 2], side), (&[2, 3], pocket)],
+        );
+        assert!(Streets::new(&g).shift(3) < 0.);
     }
 }
