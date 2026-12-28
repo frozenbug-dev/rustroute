@@ -4,8 +4,10 @@
 //! This mirrors `lanes.rs` of rustile's `rustile-streets`, so the drawn route stays inside the
 //! drawn lanes. Change both together. Distances are in metres.
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::f64::consts::{PI, TAU};
+use std::rc::Rc;
 
 use super::{M_PER_DEG_LAT, M_PER_DEG_LON};
 use crate::section::{CrossSection, Direction, RoadClass};
@@ -15,15 +17,16 @@ use crate::{Coord, Graph, SegmentId, VertexId};
 pub(super) const SLIP_LANE: f64 = 150.;
 
 /// One end of a segment: 0 where it starts along its way, 1 where it stops.
-type End = (SegmentId, usize);
+pub(super) type End = (SegmentId, usize);
 
 /// One road at a vertex.
-struct Arm {
-    at: End,
+#[derive(Clone)]
+pub(super) struct Arm {
+    pub at: End,
     way: i64,
-    section: CrossSection,
+    pub section: CrossSection,
     /// Direction away from the vertex over the first metres, in radians.
-    bearing: f64,
+    pub bearing: f64,
 }
 
 /// A slip road that joins or leaves a motorway.
@@ -50,18 +53,23 @@ pub(super) struct Extra {
     pub length: f64,
 }
 
-/// Cross-sections as rustile places them. Remembers the ways it has looked at.
+/// A way that ends at or passes a vertex, that end, and its direction away from the vertex.
+type WayEnd = (i64, End, f64);
+
+/// Cross-sections as rustile places them. Remembers the ways and vertices it has looked at.
 pub(super) struct Streets<'g> {
     graph: &'g Graph,
     shifts: HashMap<i64, f64>,
+    ends: RefCell<HashMap<VertexId, Rc<[WayEnd]>>>,
+    met: RefCell<HashMap<VertexId, Rc<[Arm]>>>,
 }
 
-fn straight(a: f64, b: f64) -> bool {
+pub(super) fn straight(a: f64, b: f64) -> bool {
     bend(a, b) <= 35_f64.to_radians()
 }
 
 /// How far two roads at a vertex are from running straight on into each other, in radians.
-fn bend(a: f64, b: f64) -> f64 {
+pub(super) fn bend(a: f64, b: f64) -> f64 {
     ((a - b).rem_euclid(TAU) - PI).abs()
 }
 
@@ -81,7 +89,7 @@ fn local(shape: &[Coord]) -> Vec<[f64; 2]> {
 }
 
 /// The point `s` metres along a line, and the direction there.
-fn sample(line: &[[f64; 2]], s: f64) -> ([f64; 2], [f64; 2]) {
+pub(super) fn sample(line: &[[f64; 2]], s: f64) -> ([f64; 2], [f64; 2]) {
     let mut run = 0.;
     let mut last = (line[0], [1., 0.]);
     for w in line.windows(2) {
@@ -103,7 +111,7 @@ fn sample(line: &[[f64; 2]], s: f64) -> ([f64; 2], [f64; 2]) {
 
 /// The nearest point of a line: how far `p` is to the right of it, how far along, and the
 /// direction there.
-fn project(line: &[[f64; 2]], p: [f64; 2]) -> (f64, f64, [f64; 2]) {
+pub(super) fn project(line: &[[f64; 2]], p: [f64; 2]) -> (f64, f64, [f64; 2]) {
     let mut run = 0.;
     let mut best = (f64::INFINITY, 0., 0., [1., 0.]);
     for w in line.windows(2) {
@@ -125,19 +133,21 @@ fn project(line: &[[f64; 2]], p: [f64; 2]) -> (f64, f64, [f64; 2]) {
     (best.1, best.2, best.3)
 }
 
-/// Lead a slip road's line along the lane beside the motorway instead of from the
-/// motorway's centre line, up to where the slip road itself is that far out. Both lines
-/// start at the vertex, in local metres; `lane` is the distance of the lane's centre to the
-/// right of `main`.
-pub(super) fn beside(link: &mut [[f64; 2]], main: &[[f64; 2]], lane: f64) {
+/// Lead a slip road's line along the lane beside the main road instead of from that road's
+/// centre line, up to where the slip road itself is that far out. Both lines start at the
+/// vertex, in local metres; `lane` is the distance of the lane's centre to the right of
+/// `main`. Returns whether the line gets that far out.
+pub(super) fn beside(link: &mut [[f64; 2]], main: &[[f64; 2]], lane: f64) -> bool {
     let clear = link
         .iter()
         .position(|&p| project(main, p).0 * lane.signum() >= lane.abs());
-    for p in &mut link[..clear.unwrap_or(0)] {
+    let until = clear.unwrap_or(link.len());
+    for p in &mut link[..until] {
         let (_, along, d) = project(main, *p);
         let on = sample(main, along).0;
         *p = [on[0] + d[1] * lane, on[1] - d[0] * lane];
     }
+    clear.is_some()
 }
 
 impl<'g> Streets<'g> {
@@ -145,6 +155,8 @@ impl<'g> Streets<'g> {
         Self {
             graph,
             shifts: HashMap::new(),
+            ends: RefCell::default(),
+            met: RefCell::default(),
         }
     }
 
@@ -164,7 +176,16 @@ impl<'g> Streets<'g> {
 
     /// The ways that meet at a vertex, one-way roads that only arrive included, with their
     /// directions away from it over the first metres, in radians.
-    fn ends(&self, v: VertexId) -> Vec<(i64, End, f64)> {
+    fn ends(&self, v: VertexId) -> Rc<[WayEnd]> {
+        if let Some(known) = self.ends.borrow().get(&v) {
+            return known.clone();
+        }
+        let ends: Rc<[WayEnd]> = self.look_around(v).into();
+        self.ends.borrow_mut().insert(v, ends.clone());
+        ends
+    }
+
+    fn look_around(&self, v: VertexId) -> Vec<WayEnd> {
         let graph = self.graph;
         let c = graph.vertices()[v.0 as usize].coord;
         let mut ends = Vec::new();
@@ -196,7 +217,7 @@ impl<'g> Streets<'g> {
     }
 
     /// The roads among [`Self::ends`], with their cross-sections as tagged.
-    fn arms(&self, ends: &[(i64, End, f64)]) -> Vec<Arm> {
+    fn arms(&self, ends: &[WayEnd]) -> Vec<Arm> {
         ends.iter()
             .filter_map(|&(way, at, bearing)| {
                 let section = CrossSection::read(self.graph.facts(at.0)?)?;
@@ -209,6 +230,27 @@ impl<'g> Streets<'g> {
                 })
             })
             .collect()
+    }
+
+    /// Whether nothing but one way passes a vertex, or only paths join it there.
+    pub(super) fn passes(&self, v: VertexId) -> bool {
+        self.ends(v).len() == 2 || self.meeting(v).len() == 2
+    }
+
+    /// The roads that meet at a vertex, paths left out, in way order, with their
+    /// cross-sections as tagged.
+    pub(super) fn meeting(&self, v: VertexId) -> Rc<[Arm]> {
+        if let Some(known) = self.met.borrow().get(&v) {
+            return known.clone();
+        }
+        let arms: Rc<[Arm]> = self.arms(&self.ends(v)).into();
+        self.met.borrow_mut().insert(v, arms.clone());
+        arms
+    }
+
+    /// The same where three or more ways meet. Cheap where they do not.
+    pub(super) fn junction(&self, v: VertexId) -> Option<Rc<[Arm]>> {
+        (self.ends(v).len() >= 3).then(|| self.meeting(v))
     }
 
     /// A segment's line in local metres, starting at one of its ends.
@@ -226,6 +268,33 @@ impl<'g> Streets<'g> {
         if let Some(&known) = self.shifts.get(&way) {
             return known;
         }
+        let mut stack = vec![(way, 1_f64)];
+        let mut group = HashMap::<i64, f64>::new();
+        let mut offset: Option<f64> = None;
+        while let Some((id, sign)) = stack.pop() {
+            if let Some(&known) = group.get(&id) {
+                if known.is_sign_negative() != sign.is_sign_negative() {
+                    offset = Some(0.);
+                }
+                continue;
+            }
+            group.insert(id, sign);
+            if let Some(shift) = self.way_shift(id, sign, &mut stack) {
+                let value = sign * shift;
+                offset = Some(if offset.is_some_and(|s| !s.total_cmp(&value).is_eq()) {
+                    0.
+                } else {
+                    value
+                });
+            }
+        }
+        let shift = offset.unwrap_or_default();
+        self.shifts
+            .extend(group.into_iter().map(|(id, sign)| (id, sign * shift)));
+        shift
+    }
+
+    fn way_shift(&self, way: i64, sign: f64, stack: &mut Vec<(i64, f64)>) -> Option<f64> {
         let vertices: BTreeSet<u32> = self
             .graph
             .way_rows(way)
@@ -253,6 +322,17 @@ impl<'g> Streets<'g> {
             }
             let arms = self.arms(&ends);
             for i in (0..arms.len()).filter(|&i| arms[i].way == way) {
+                if arms.len() == 2 {
+                    let (a, b) = (&arms[i], &arms[1 - i]);
+                    let reversed = a.at.1 == b.at.1;
+                    if a.way != b.way
+                        && straight(a.bearing, b.bearing)
+                        && same_pocket(&a.section, &b.section, reversed)
+                    {
+                        stack.push((b.way, if reversed { -sign } else { sign }));
+                        continue;
+                    }
+                }
                 let Some(shift) = pocket_shift(&arms, i) else {
                     continue;
                 };
@@ -264,14 +344,12 @@ impl<'g> Streets<'g> {
                 });
             }
         }
-        let shift = kept.unwrap_or(0.);
-        self.shifts.insert(way, shift);
-        shift
+        kept
     }
 
     /// The slip road at a vertex where exactly a motorway and a slip road meet.
     pub(super) fn slip(&self, v: VertexId) -> Option<Slip> {
-        let arms = self.arms(&self.ends(v));
+        let arms = self.junction(v)?;
         if arms.len() != 3 {
             return None;
         }
@@ -385,16 +463,68 @@ impl<'g> Streets<'g> {
             .map(|p| p.1)
     }
 
-    fn vertex(&self, (id, end): End) -> VertexId {
+    pub(super) fn vertex(&self, (id, end): End) -> VertexId {
         let s = &self.graph.segments()[id.0 as usize];
         if end == 0 { s.from } else { s.to }
     }
 }
 
-fn length(line: &[[f64; 2]]) -> f64 {
+pub(super) fn length(line: &[[f64; 2]]) -> f64 {
     line.windows(2)
         .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
         .sum()
+}
+
+/// A change of way id inside a turn pocket does not end the pocket. Compare in
+/// travel order, including widths in metres, even if the second way was drawn backwards.
+fn same_pocket(a: &CrossSection, b: &CrossSection, reversed: bool) -> bool {
+    let pockets = a.pockets();
+    let mut next = b.pockets();
+    if reversed {
+        next.reverse();
+    }
+    if !pockets.iter().any(|p| p.0 > 0) || pockets != next || a.class != b.class {
+        return false;
+    }
+    let first = a
+        .parts
+        .iter()
+        .filter(|p| p.strip.travel())
+        .map(|p| (p.strip.traffic(), p.width));
+    let second = b
+        .parts
+        .iter()
+        .filter(|p| p.strip.travel())
+        .map(|p| (p.strip.traffic(), p.width));
+    if reversed {
+        first.eq(second.rev().map(|(d, w)| (d.map(Direction::reverse), w)))
+    } else {
+        first.eq(second)
+    }
+}
+
+/// A wider one-way road fed by two whole carriageways already has all its lanes.
+/// Turn arrows at its other end do not mean those lanes open beside the first road.
+/// A single lane that joins from a side street does open beside the through lanes.
+fn supplied_by_merge(arms: &[Arm], i: usize) -> bool {
+    let section = &arms[i].section;
+    let end = arms[i].at.1;
+    let incoming = |j: usize| {
+        let other = &arms[j];
+        let dir = other.section.oneway()?;
+        ((other.at.1 == 1) == (dir == Direction::Forward)
+            && other.section.class == RoadClass::Other
+            && straight(arms[i].bearing, other.bearing))
+        .then(|| other.section.lanes(dir))
+    };
+    arms.len() == 3
+        && section.class == RoadClass::Other
+        && section.oneway().is_some_and(|dir| {
+            (end == 0) == (dir == Direction::Forward)
+                && incoming((i + 1) % 3)
+                    .zip(incoming((i + 2) % 3))
+                    .is_some_and(|(a, b)| a.min(b) > 1 && a + b == section.lanes(dir))
+        })
 }
 
 /// How far to move the road at `arms[i]` so the lanes that carry on line up at this vertex.
@@ -422,11 +552,12 @@ fn pocket_shift(arms: &[Arm], i: usize) -> Option<f64> {
     // Lanes along and against the way, counted in this way's direction.
     let turned = next.at.1 == *end;
     let ahead = |d: Direction| next.section.lanes(if turned { d.reverse() } else { d });
-    if section
-        .parts
-        .iter()
-        .filter_map(|p| p.strip.traffic())
-        .all(|d| ahead(d) == section.lanes(d))
+    if supplied_by_merge(arms, i)
+        || section
+            .parts
+            .iter()
+            .filter_map(|p| p.strip.traffic())
+            .all(|d| ahead(d) == section.lanes(d))
     {
         return Some(0.);
     }
@@ -465,17 +596,18 @@ fn pocket_shift(arms: &[Arm], i: usize) -> Option<f64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{GraphBuilder, Mode, Span};
 
-    type Tags<'a> = &'a [(&'a str, &'a str)];
+    pub(in crate::lanes) type Tags<'a> = &'a [(&'a str, &'a str)];
     /// Metres to degrees near the equator.
     const LON: f64 = 1. / M_PER_DEG_LON;
     const LAT: f64 = 1. / M_PER_DEG_LAT;
 
-    /// Ways 1, 2, … along the numbered points (in metres), each one segment.
-    fn network(points: &[[f64; 2]], ways: &[(&[usize], Tags<'_>)]) -> Graph {
+    /// Ways 1, 2, … along the numbered points (in metres). A way is cut into segments at the
+    /// points where another one ends.
+    pub(in crate::lanes) fn network(points: &[[f64; 2]], ways: &[(&[usize], Tags<'_>)]) -> Graph {
         let coord = |i: usize| Coord::from_degrees(points[i][1] * LAT, points[i][0] * LON);
         let mut b = GraphBuilder::default();
         let v: Vec<VertexId> = (0..points.len())
@@ -487,14 +619,19 @@ mod tests {
                 .map(|&(k, v)| (k.to_owned(), v.to_owned()))
                 .collect();
             let class = b.add_class(&facts).unwrap();
-            let span = Span {
-                way,
-                first: 0,
-                last: refs.len() as u32 - 1,
-            };
-            let inner: Vec<Coord> = refs[1..refs.len() - 1].iter().map(|&i| coord(i)).collect();
-            b.classified_segment(v[refs[0]], v[refs[refs.len() - 1]], span, &inner, class)
-                .unwrap();
+            let ends = |i: usize| ways.iter().any(|w| w.0[0] == i || w.0.last() == Some(&i));
+            let cuts: Vec<usize> = (0..refs.len()).filter(|&k| ends(refs[k])).collect();
+            for cut in cuts.windows(2) {
+                let (first, last) = (cut[0], cut[1]);
+                let span = Span {
+                    way,
+                    first: first as u32,
+                    last: last as u32,
+                };
+                let inner: Vec<Coord> = refs[first + 1..last].iter().map(|&i| coord(i)).collect();
+                b.classified_segment(v[refs[first]], v[refs[last]], span, &inner, class)
+                    .unwrap();
+            }
         }
         b.build().unwrap()
     }
@@ -540,7 +677,7 @@ mod tests {
     ];
 
     /// The drawn line of a drive, in metres.
-    fn drive(g: &Graph, from: u32, to: u32) -> Vec<[f64; 2]> {
+    pub(in crate::lanes) fn drive(g: &Graph, from: u32, to: u32) -> Vec<[f64; 2]> {
         let policy = g.default_policy(Mode::Car);
         let route = policy
             .route_vertices(VertexId(from), VertexId(to), false)
@@ -549,7 +686,7 @@ mod tests {
         line.iter().map(|p| [p[0] / LON, p[1] / LAT]).collect()
     }
 
-    fn y_at(line: &[[f64; 2]], x: f64) -> f64 {
+    pub(in crate::lanes) fn y_at(line: &[[f64; 2]], x: f64) -> f64 {
         let w = line
             .windows(2)
             .find(|w| w[0][0] <= x && x <= w[1][0])
@@ -615,5 +752,79 @@ mod tests {
         );
         let line = drive(&g, 0, 4);
         assert!((y_at(&line, -60.) + 1.875).abs() < 0.1);
+    }
+
+    #[test]
+    fn oituz_keeps_the_same_divider_across_way_boundaries() {
+        let main: Tags<'_> = &[("highway", "primary"), ("lanes", "4")];
+        let pocket: Tags<'_> = &[
+            ("highway", "primary"),
+            ("lanes", "5"),
+            ("lanes:forward", "3"),
+            ("lanes:backward", "2"),
+            ("turn:lanes:forward", "through|through;right|right"),
+        ];
+        let reversed: Tags<'_> = &[
+            ("highway", "primary"),
+            ("lanes", "5"),
+            ("lanes:backward", "3"),
+            ("lanes:forward", "2"),
+            ("turn:lanes:backward", "through|through;right|right"),
+        ];
+        let g = network(
+            &[[0., 0.], [40., 0.], [70., 0.], [90., 0.], [110., 0.]],
+            &[
+                (&[0, 1], main),
+                (&[1, 2], pocket),
+                (&[2, 3], pocket),
+                (&[4, 3], reversed),
+            ],
+        );
+        for first in [2, 3, 4] {
+            let mut streets = Streets::new(&g);
+            streets.shift(first);
+            assert_eq!(streets.shift(2), -1.75);
+            assert_eq!(streets.shift(3), -1.75);
+            assert_eq!(streets.shift(4), 1.75);
+        }
+    }
+
+    #[test]
+    fn two_incoming_roads_supply_all_five_lanes() {
+        let two: Tags<'_> = &[("highway", "secondary"), ("oneway", "yes"), ("lanes", "2")];
+        let three: Tags<'_> = &[("highway", "secondary"), ("oneway", "yes"), ("lanes", "3")];
+        let five: Tags<'_> = &[
+            ("highway", "secondary"),
+            ("oneway", "yes"),
+            ("lanes", "5"),
+            ("turn:lanes", "left|through|right|right|right"),
+        ];
+        let g = network(
+            &[[-20., 0.], [-20., 6.], [0., 0.], [13., 0.], [40., 0.]],
+            &[
+                (&[0, 2], two),
+                (&[1, 2], three),
+                (&[2, 3], five),
+                (&[3, 4], two),
+            ],
+        );
+        assert_eq!(Streets::new(&g).shift(3), 0.);
+    }
+
+    #[test]
+    fn a_side_street_does_not_supply_the_turn_lane() {
+        let two: Tags<'_> = &[("highway", "primary"), ("oneway", "yes"), ("lanes", "2")];
+        let side: Tags<'_> = &[("highway", "service"), ("oneway", "yes")];
+        let pocket: Tags<'_> = &[
+            ("highway", "primary"),
+            ("oneway", "yes"),
+            ("lanes", "3"),
+            ("turn:lanes", "through|through|right"),
+        ];
+        let g = network(
+            &[[-20., 0.], [-20., 6.], [0., 0.], [40., 0.]],
+            &[(&[0, 2], two), (&[1, 2], side), (&[2, 3], pocket)],
+        );
+        assert!(Streets::new(&g).shift(3) < 0.);
     }
 }

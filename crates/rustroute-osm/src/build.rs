@@ -183,6 +183,12 @@ impl Import<'_> {
                     }
                     Element::Relation(r) => {
                         tags.extend(r.tags());
+                        if Tags(&tags).get("type") == Some("connectivity") {
+                            if let Some(value) = Tags(&tags).get("connectivity") {
+                                connectivity(&r, value, &mut self.builder);
+                            }
+                            continue;
+                        }
                         restriction::collect(
                             &r,
                             Tags(&tags),
@@ -195,6 +201,26 @@ impl Import<'_> {
         }
         self.builder.source_sha256 = hash.finalize().into();
         Ok(())
+    }
+}
+
+fn connectivity(r: &osmpbf::Relation<'_>, value: &str, builder: &mut GraphBuilder) {
+    use osmpbf::RelMemberType::{Node, Way};
+    let (mut from, mut via, mut to) = (None, None, None);
+    for m in r.members() {
+        let slot = match (m.role().ok(), m.member_type) {
+            (Some("from"), Way) => &mut from,
+            (Some("via"), Node) => &mut via,
+            (Some("to"), Way) => &mut to,
+            (Some("from" | "via" | "to"), _) => return,
+            _ => continue,
+        };
+        if slot.replace(m.member_id).is_some() {
+            return;
+        }
+    }
+    if let (Some(a), Some(v), Some(b)) = (from, via, to) {
+        builder.add_connectivity(v, a, b, value);
     }
 }
 
