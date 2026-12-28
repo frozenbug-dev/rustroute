@@ -212,3 +212,18 @@ The grouped index saved 40% of the exact index size for 90 ms more on this edit.
 A separate `impact` export for the same edit reached 14 affected IDs and required 46,047 objects per side after expanding all relation members. Limiting member expansion to multipolygon and boundary relations kept all 14 affected IDs and reduced the result to 18 objects per side. Tile consumers should select relation types according to their style. Europe and planet throughput and long-term replication storage remain unmeasured.
 
 With automatic indexing, two consecutive synthetic speed changes on Romania way 1760 took 11.41 s and 1.86 s in one replay. The first update spent 9.57 s building the 35,507,481-byte managed index. The second reused it and read 40 PBF blocks (7,813,111 bytes). These times include graph publication.
+
+## Indexed updates in Europe
+
+Two consecutive synthetic speed changes on Ballards Lane in London (way 74) used the same 35,720,126,217-byte PBF and an existing 32.30 GB RR v4 graph. Each updater ran in a 39 GiB Linux memory cgroup with swap disabled for that scope, a 4 GiB sort budget and a Btrfs store. The managed index took 17 min 29 s to build and occupied 4,634,560,167 bytes (13.0% of the PBF). Each edit fetched 42 of 550,422 source blocks (11,516,272 bytes) after indexing and recut seven roads.
+
+| Edit | Elapsed including publication | New graph exclusive space | Cumulative writes |
+|---|---:|---:|---:|
+| 30 mph to 10 km/h, including indexing | 22 min 20 s | 29.67 GiB | 106.45 GiB |
+| 10 to 20 km/h, reusing the index | 3 min 25 s | 120 KiB | 66.25 GiB |
+
+The initial graph predates ferry support. Its PBF digest matched, but build rules had changed. The first update retained the partition and repriced all cells. The second reused prices outside one dirty cell per level. Treat the first result as a cross-version observation. For production, start with a fresh graph built by the current importer, since updates leave unaffected roads in place.
+
+A 16.761 m car route on the edited way kept identical geometry across all three graphs. The posted limits were 48, 10 and 20 km/h and the durations were 1,588, 7,542 and 3,772 ms. This checks the edited road only. These timings do not establish throughput for real replication batches.
+
+Exclusive graph space comes from Btrfs after each publication. Cumulative writes come from the process filesystem output counters, including scratch. Sampling every two seconds showed about 25 GiB of simultaneous unlinked scratch and up to 6.54 GiB of anonymous memory. Small final revisions still require substantial temporary I/O.
