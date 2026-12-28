@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>rustroute API reference</title>
+  <style>
+    body { margin: 0; font-family: system-ui, sans-serif }
+    body > nav { display: flex; gap: 2rem; padding: 1rem; background: #0e1718 }
+    body > nav a { color: #77ded0 }
+  </style>
+</head>
+<body>
+  <nav><a href="./">← rustroute docs</a><a href="./openapi.json">OpenAPI JSON</a></nav>
+  <div id="reference"></div>
+  <script src="./scalar.js"></script>
+  <script>
+    Scalar.createApiReference('#reference', {
+      url: './openapi.json',
+      servers: [{ url: 'http://127.0.0.1:8091', description: 'Local rustroute server' }],
+      hideClientButton: true,
+      withDefaultFonts: false,
+      showDeveloperTools: 'never',
+      telemetry: false,
+      agent: { disabled: true },
+    })
+  </script>
+</body>
+</html>

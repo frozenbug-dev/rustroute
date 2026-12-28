@@ -1,0 +1,13 @@
+{
+  "pages": [
+    "index",
+    "---Getting started---",
+    "quick-start", "cli", "viewer", "maps",
+    "---HTTP API---",
+    "http", "external:[Scalar API reference](/reference.html)", "serve",
+    "---Routing---",
+    "policies", "directions", "lanes", "trips", "live", "prediction", "optimizer",
+    "---Reference---",
+    "reference", "scale", "development"
+  ]
+}

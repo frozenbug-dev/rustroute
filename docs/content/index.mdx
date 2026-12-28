@@ -1,0 +1,27 @@
+---
+title: Welcome to rustroute
+description: Find routes by car, by bike or on foot using OpenStreetMap data.
+---
+
+import { ApiLinks } from "../src/api-links"
+
+Give rustroute an OpenStreetMap extract and two points. It returns a line you can draw, a travel time and turn-by-turn directions. Zoom in and you can follow the route through individual lanes.
+
+![Lane guidance at a roundabout](../screenshots/lanes-roundabout.png)
+
+Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright).
+
+## Your first route
+
+[Start with Monaco](/quick-start). Build a graph once, then ask for a walk over HTTP and [open the route viewer](/viewer). You can also [use the command line](/cli) with the same graph and JSON requests.
+
+## Build an application
+
+<ApiLinks />
+
+- [Try the HTTP API](/http) to inspect request and response schemas.
+- [Choose routing rules](/policies) for your vehicles, then add [directions](/directions) and [lane guidance](/lanes) to the map.
+- [Compare stops with a matrix](/optimizer) for a delivery planner or [combine driving and walking](/trips) to choose a car park.
+- [Apply live closures](/live) or [plan for a departure time](/prediction).
+
+Rustroute is a prototype. Check the [graph diagnostics and routing coverage](/reference#routing-coverage) before relying on a route. Unresolved restrictions can leave prohibited turns available.
