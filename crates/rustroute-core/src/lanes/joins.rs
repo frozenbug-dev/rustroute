@@ -14,7 +14,7 @@ use crate::{SegmentId, VertexId};
 
 /// A side road of one lane follows the lanes of the road it leaves only if it is clear of them
 /// within this distance. A longer one gets asphalt of its own, which the line has to follow.
-pub(super) const ASIDE: f64 = 25.;
+pub(super) const ASIDE: f64 = 60.;
 /// The most of a road that the curves at one of its ends take up.
 const MOST: f64 = 0.45;
 
@@ -618,6 +618,85 @@ mod tests {
             .share(VertexId(2), SegmentId(from), SegmentId(to))
             .unwrap();
         (s.splits, s.first, s.lanes)
+    }
+
+    #[test]
+    fn short_roundabout_arc_keeps_the_outer_lane_between_single_lane_roads() {
+        // Brașov, Grigore Ureche. The entry and exit both have zero
+        // offset, but averaging them puts the car on the ring divider.
+        let ring: Tags<'_> = &[
+            ("highway", "secondary"),
+            ("junction", "roundabout"),
+            ("lanes", "2"),
+        ];
+        let g = network(
+            &[
+                [-1.7, 18.2],
+                [0.9, 9.7],
+                [2.7, 2.6],
+                [-0.2, -0.2],
+                [-2.4, -3.6],
+                [-26.5, -12.3],
+                [10., 5.],
+                [-5., -12.],
+            ],
+            &[
+                (&[0, 1, 2], ONE),
+                (&[6, 2], ring),
+                (&[2, 3, 4], ring),
+                (&[4, 7], ring),
+                (&[4, 5], ONE),
+            ],
+        );
+        let mut line = drive(&g, 0, 5);
+        line.reverse();
+        assert!(y_at(&line, 0.) > 1., "{line:?}");
+    }
+
+    #[test]
+    fn left_turn_crosses_the_centre_line_inside_the_intersection() {
+        let road: Tags<'_> = &[("highway", "secondary"), ("lanes", "2")];
+        let g = network(
+            &[[-40., 0.], [-8., 0.], [0., 0.], [0., 40.], [40., 0.]],
+            &[
+                (&[0, 1], road),
+                (&[1, 2], road),
+                (&[2, 3], road),
+                (&[2, 4], road),
+            ],
+        );
+        let line = drive(&g, 0, 3);
+        assert!(y_at(&line, -4.) < 0., "{line:?}");
+        assert!(y_at(&line, 0.) > 0., "{line:?}");
+    }
+
+    #[test]
+    fn pestalozzi_follows_the_outer_lane_past_the_crossing() {
+        // The crossing splits the graph just before the end of the taper.
+        // The divided road bends there, so use the tangent past the crossing.
+        let trunk = &[("highway", "secondary"), ("lanes", "4")];
+        let out = &[("highway", "secondary"), ("oneway", "yes"), ("lanes", "2")];
+        let g = network(
+            &[
+                [60., 6.],
+                [-7.5, -4.1],
+                [-18.5, -2.2],
+                [-34.9, -2.8],
+                [-18.4, -7.5],
+                [-18.3, -10.8],
+                [-18.5, 15.],
+            ],
+            &[
+                (&[0, 1], trunk),
+                (&[1, 2, 3], out),
+                (&[4, 1], ONE),
+                (&[5, 1], ONE),
+                (&[2, 6], &[("highway", "footway")]),
+            ],
+        );
+        let mut line = drive(&g, 0, 3);
+        line.reverse();
+        assert!(y_at(&line, 0.) > 1., "{line:?}");
     }
 
     #[test]

@@ -75,6 +75,8 @@ New RR v4 builds store single-node OSM `type=connectivity` relations in an optio
 
 At a shallow one-way fork entering or leaving a roundabout, the driving line follows the taper used for the lane markings when it extends beyond the usual six metres. At a mapped fork with separate lane groups the branches follow the same aligned axes as the street tiles. Where another junction follows immediately, the entry curve ends on the first short section of the ring. On a wide two-way approach, the curve can start joining the ring alongside the selected lane, past the point where the road centre lines meet.
 
+On a short roundabout arc between two single-lane roads, the driving line keeps the selected ring lane. At an oblique entry onto a wider road, the turn starts where the outer lane meets the approach. At a left turn across opposing traffic, the line stays in its lane until close to the intersection when the approaches are straight.
+
 On a nearly straight road a widening can span small bends where footways split the graph. At a one-way fork where a middle lane ends, a branch that straightens at its first bend can take the route there even if the other branch takes longer to separate.
 
 When a two-way road divides into wider carriageways, a turn pocket on the left shifts the through lanes to the right. If both directions gain the same even number of lanes and the outgoing carriageway has no turn arrows, the route assumes the through lanes stay centred. Explicit lane placement takes precedence.

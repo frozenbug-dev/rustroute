@@ -950,6 +950,7 @@ impl Policy<'_> {
                 traversals[i + 1].offset_m,
             );
             if t.start_mm.abs_diff(t.end_mm) < SPIKE_MM
+                && !(ring[i] && !ring[i - 1] && !ring[i + 1])
                 && (before - after).abs() <= SPIKE_SAME_M
                 && (here - before).abs() > SPIKE_JUMP_M
                 && !options[i].lanes.is_empty()
@@ -988,17 +989,33 @@ impl Policy<'_> {
                     .get(entry(i, chosen[i], chosen[i + 1]))?;
                 let here = options[i].lanes.get(chosen[i])?.offset;
                 let (a, b) = (route.trace[i].arc, route.trace[i + 1].arc);
-                let angle = angle_at(i).abs();
+                let turn = angle_at(i);
+                let angle = turn.abs();
                 let step = (next.offset - here).abs();
-                if (ring[i] && ring[i + 1])
-                    || joined(i)
+                if joined(i)
                     || draw[i].is_some()
                     || draw[i + 1].is_some()
-                    || angle > 35.
                     || step < 0.05
                     || slips.iter().any(|s| s.link == i + usize::from(s.exit))
                 {
                     return None;
+                }
+                let car = self.mode == Mode::Car;
+                if ring[i] && ring[i + 1] {
+                    // When a lane leaves the ring, hold it to the fork.
+                    return (car && width(i) > width(i + 1) && angle < 35.)
+                        .then_some([JOIN_M / 2., JOIN_M]);
+                }
+                if angle > 35. {
+                    // On an oblique entry the outer lane meets the side
+                    // road before the two mapped centre lines intersect.
+                    return (car
+                        && !ring[i + 1]
+                        && (35. ..85.).contains(&turn)
+                        && width(i) == 1
+                        && width(i + 1) > 1
+                        && next.offset - here >= 3.)
+                        .then(|| [JOIN_M + step / angle.to_radians().sin(), JOIN_M / 2.]);
                 }
                 let vertex = graph.segment(a).ends(a.reverse()).1;
                 let (a, b) = (a.segment(), b.segment());
@@ -1040,20 +1057,41 @@ impl Policy<'_> {
                     let side = usize::from(outgoing);
                     let arms = streets.meeting(vertex);
                     if fits[i + side].is_none()
-                        && arms.len() == 3
-                        && arms.iter().filter(|a| a.section.oneway().is_some()).count() == 2
+                        && arms.len() >= 3
+                        && arms.iter().filter(|a| a.section.oneway().is_none()).count() == 1
                     {
                         medians.push((i + side, outgoing, trim[side]));
                     }
                 }
-                let cuts = cuts.unwrap_or_else(|| {
-                    // Between the corners of a junction there is less room.
-                    let half = here.abs().max(next.offset.abs());
-                    let bend = 2. * half * (angle.to_radians() / 2.).tan() + 3.;
-                    [(4. * step).max(bend).min(CROSS_M); 2]
-                });
-                // The lanes jog across on a very short road. A vehicle takes a little longer.
-                Some(cuts.map(|c| c.max(1.5 * step)))
+                if let Some(cuts) = cuts {
+                    // On a single-lane exit beside a median a long approach
+                    // would cut across the opposing lane before the split.
+                    if car
+                        && options[i].two_way
+                        && !options[i + 1].two_way
+                        && width(i) == 1
+                        && width(i + 1) == 1
+                        && cuts[0] > 2. * cuts[1]
+                    {
+                        return Some([cuts[0].min(JOIN_M), cuts[1]]);
+                    }
+                    return Some(cuts.map(|c| c.max(1.5 * step)));
+                }
+                // With no marked taper, make the shift in the junction.
+                // Keep the wider road's divider alongside the car up to
+                // the corner, particularly at a bend beside a median.
+                let half = here.abs().max(next.offset.abs());
+                let bend = 2. * half * (angle.to_radians() / 2.).tan() + 3.;
+                let length = (4. * step).max(bend).min(CROSS_M);
+                Some([i, i + 1].map(|k| {
+                    let other = if k == i { i + 1 } else { i };
+                    let median = !options[other].two_way && angle >= JOIN_BEND_DEG;
+                    if car && options[k].two_way && (median || width(k) > width(other)) {
+                        length.min(4.)
+                    } else {
+                        length
+                    }
+                }))
             })
             .collect();
         let mut start_from: Vec<Option<f64>> = vec![None; n];
@@ -1128,6 +1166,32 @@ impl Policy<'_> {
                         options[i - 1].two_way,
                         angle_at(i - 1),
                     );
+                }
+            }
+            // Keep left turns close to the intersection so they cross opposing
+            // traffic at the junction. Preserve the full rounding around bends.
+            for i in 0..n.saturating_sub(1) {
+                let turn = angle_at(i);
+                if cuts[i].is_none()
+                    && !ring[i]
+                    && !ring[i + 1]
+                    && (-120. ..-35.).contains(&turn)
+                    && [offsets[i][2], offsets[i + 1][0]]
+                        .iter()
+                        .all(|d| (0. ..3.).contains(d))
+                {
+                    // At a marked one-way corner the turn must clear
+                    // the outer dividers even on a curved approach.
+                    let marked_corner =
+                        turn < -60. && (i..=i + 1).all(|k| !options[k].two_way && width(k) > 1);
+                    let reach = turn_cut(turn.abs()) + 2.;
+                    let incoming = parts[..=i].iter().rev().flat_map(|p| p.iter().rev());
+                    let outgoing = parts[i + 1..].iter().flatten();
+                    if marked_corner
+                        || straight_approach(incoming, reach) && straight_approach(outgoing, reach)
+                    {
+                        cuts[i] = Some([JOIN_M; 2]);
+                    }
                 }
             }
         }
@@ -1212,8 +1276,12 @@ fn median_tangent(
     let mut i = start;
     let offset = offsets[start][0];
     let mut inside: Vec<(usize, usize, f64)> = Vec::new();
+    // A footway can split the taper into several traversals.
+    // Compare their offsets at the precision of the reported lanes.
+    let spans_crossing = streets::length(&parts[start]) < cut;
+    let tolerance = if spans_crossing { 0.005_001 } else { 0.001 };
     loop {
-        if offsets[i].iter().any(|d| (d - offset).abs() > 0.001) {
+        if offsets[i].iter().any(|d| (d - offset).abs() > tolerance) {
             return None;
         }
         let line = &parts[i];
@@ -1499,6 +1567,33 @@ fn cumulative(xy: &[[f64; 2]]) -> Vec<f64> {
 /// cuts before and after it where the drawn lanes set them.
 type Joint = (usize, f64, Option<[f64; 2]>);
 
+/// A short turn must not expose a sharp bend previously inside the curve.
+/// Walk across the splits at footways, using local metres.
+fn straight_approach<'a>(mut points: impl Iterator<Item = &'a [f64; 2]>, mut reach: f64) -> bool {
+    let Some(mut p) = points.next() else {
+        return false;
+    };
+    let mut initial = None;
+    for q in points {
+        let d = [q[0] - p[0], q[1] - p[1]];
+        p = q;
+        let len = d[0].hypot(d[1]);
+        if len < 0.01 {
+            continue;
+        }
+        let u = d.map(|x| x / len);
+        let v = initial.get_or_insert(u);
+        if u[0] * v[0] + u[1] * v[1] < JOIN_BEND_DEG.to_radians().cos() {
+            return false;
+        }
+        reach -= len;
+        if reach <= 0. {
+            return true;
+        }
+    }
+    false
+}
+
 /// Metres used to round a turn of this many degrees on either side.
 fn turn_cut(bend: f64) -> f64 {
     (JOIN_M * (1. + bend.min(150.) / 90.)).min(JOIN_MAX_M)
@@ -1592,11 +1687,18 @@ fn join(parts: Vec<Vec<[f64; 2]>>, cuts: &[Option<[f64; 2]>]) -> Vec<[f64; 2]> {
                 .atan2(din[0] * dout[0] + din[1] * dout[1])
                 .to_degrees()
                 .abs();
-            if (end[0] - start[0]).hypot(end[1] - start[1]) >= 0.05 || bend >= JOIN_BEND_DEG {
+            let gap = [start[0] - end[0], start[1] - end[1]];
+            let length = gap[0].hypot(gap[1]);
+            if length >= 0.05 || bend >= JOIN_BEND_DEG {
                 let cut = i
                     .checked_sub(1)
                     .and_then(|i| cuts.get(i).copied().flatten());
                 joints.push((pts.len() - 1, bend, cut));
+            } else if gap[0] * din[0] + gap[1] * din[1] < -0.5 * length {
+                // A tiny overlap at a graph split would draw a backwards
+                // step between the two nearly coincident lane endpoints.
+                pts.extend_from_slice(&part[1..]);
+                continue;
             }
         }
         pts.extend(part);
@@ -1675,6 +1777,15 @@ mod tests {
         let mut fork = joints;
         fork[2].1 = 8.;
         assert!(curves(&fork, &spans, 40.)[2].unwrap().0 > 15.);
+    }
+
+    #[test]
+    fn small_overlap_at_a_split_does_not_reverse_the_driving_line() {
+        let line = join(
+            vec![vec![[0., 0.], [8., 0.]], vec![[7.97, 0.], [18., 0.]]],
+            &[],
+        );
+        assert!(line.windows(2).all(|w| w[0][0] < w[1][0]));
     }
 
     #[test]
