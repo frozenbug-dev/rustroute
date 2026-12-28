@@ -84,6 +84,54 @@ impl Extent {
 }
 
 impl Streets<'_> {
+    /// Where the continuing lanes begin on a wider carriageway, counted
+    /// from the driver's left. Leave ambiguous joins to the usual lane choice.
+    pub(super) fn median_shift(
+        &self,
+        v: VertexId,
+        trunk: SegmentId,
+        branch: SegmentId,
+        extra: usize,
+    ) -> Option<usize> {
+        let arms = self.junction(v)?;
+        if arms.len() != 3 {
+            return None;
+        }
+        let a = arms.iter().find(|a| a.at.0 == trunk)?;
+        let b = arms.iter().find(|a| a.at.0 == branch)?;
+        let c = arms.iter().find(|a| a.at.0 != trunk && a.at.0 != branch)?;
+        let direction = b.section.oneway()?;
+        if a.section.oneway().is_some()
+            || a.section.placed
+            || b.section.placed
+            || !straight(a.bearing, b.bearing)
+            || (b.at.1 == 0) != (direction == Direction::Forward)
+            || (c.at.1 == 0) == (c.section.oneway()? == Direction::Forward)
+            || bend(a.bearing, c.bearing) > 45_f64.to_radians()
+            || b.section.lanes(direction)
+                != a.section.lanes(if a.at.1 == 1 {
+                    Direction::Forward
+                } else {
+                    Direction::Backward
+                }) + extra
+        {
+            return None;
+        }
+        let left = usize::from(direction == Direction::Backward);
+        let pockets = b.section.pockets();
+        if pockets[0].0 + pockets[1].0 == extra {
+            // A pocket only on the right leaves the usual left-based numbering intact.
+            return (pockets[left].0 > 0).then_some(pockets[left].0);
+        }
+        // If both carriageways widen equally with no arrows, keep the
+        // through lanes centred, leaving the outer lanes free to fan out.
+        (extra.is_multiple_of(2)
+            && travel_lanes(c) == travel_lanes(b)
+            && travel_lanes(a) + 2 * extra == 2 * travel_lanes(b)
+            && b.section.parts.iter().all(|p| p.turn.is_none()))
+        .then_some(extra / 2)
+    }
+
     /// Which lanes carry on between two segments where a one-way road splits, or where
     /// one-way roads merge.
     pub(super) fn share(&self, v: VertexId, from: SegmentId, to: SegmentId) -> Option<Share> {
@@ -498,5 +546,38 @@ mod tests {
         // The mapped line starts at the centre of the road. The drawn one never goes there.
         assert!(line.iter().all(|p| p[1] < -5.2), "{line:?}");
         assert!((y_at(&line, 5.) + 5.25).abs() < 0.05);
+    }
+
+    #[test]
+    fn through_lanes_keep_their_order_beside_a_median_turn_pocket() {
+        let points = [[-100., 0.], [0., 0.], [100., -25.], [100., 25.]];
+        let trunk = &[("highway", "primary"), ("lanes", "4")];
+        for (turns, expected) in [
+            ("left|through|through;right", 2),
+            ("through|through|right", 1),
+        ] {
+            let branch = [THREE, &[("turn:lanes", turns)]].concat();
+            let g = network(
+                &points,
+                &[(&[0, 1], trunk), (&[1, 2], &branch), (&[3, 1], TWO)],
+            );
+            assert_eq!(lanes(&g, 0, 2), (vec![1, expected], 0));
+        }
+    }
+
+    #[test]
+    fn both_carriageways_widen_at_horea() {
+        let trunk = &[("highway", "primary"), ("lanes", "4")];
+        let four = &[("highway", "primary"), ("oneway", "yes"), ("lanes", "4")];
+        let points = [[-25., 0.], [0., 0.], [55., -15.], [55., 15.]];
+        let g = network(
+            &points,
+            &[(&[0, 1], trunk), (&[1, 2], four), (&[3, 1], four)],
+        );
+        assert_eq!(
+            Streets::new(&g).median_shift(VertexId(1), SegmentId(0), SegmentId(1), 2),
+            Some(1)
+        );
+        assert_eq!(lanes(&g, 0, 2), (vec![1, 3], 0));
     }
 }

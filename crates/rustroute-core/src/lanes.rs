@@ -602,6 +602,26 @@ impl Policy<'_> {
                 streets.lines(vertex, a.segment(), b.segment())
             })
             .collect();
+        let median_shifts: Vec<_> = (0..n - 1)
+            .map(|i| {
+                let arc = route.trace[i].arc;
+                if self.mode != Mode::Car
+                    || width(i) >= width(i + 1)
+                    || !options[i].two_way
+                    || options[i + 1].two_way
+                    || ring[i]
+                    || ring[i + 1]
+                {
+                    return None;
+                }
+                streets.median_shift(
+                    graph.segment(arc).ends(arc.reverse()).1,
+                    arc.segment(),
+                    route.trace[i + 1].arc.segment(),
+                    width(i + 1) - width(i),
+                )
+            })
+            .collect();
         // Across a near-straight join off rings, the strip on traversal i + 1 nearest lane j
         // of traversal i, with its distance. Offsets compare directly when both ways are
         // drawn the same way (placement included); between a one-way carriageway and a
@@ -755,6 +775,17 @@ impl Policy<'_> {
         // heading for lane `toward` there: where two lanes sit equally close (a lane added
         // half a lane to each side of the line), either is natural.
         let entry = |i: usize, j: usize, toward: usize| -> usize {
+            if let Some(shift) = median_shifts[i] {
+                // A new outer lane can be entered directly from the lane beside it.
+                let on = j + shift;
+                let first = if j == 0 { 0 } else { on };
+                let last = if j + 1 == width(i) {
+                    width(i + 1) - 1
+                } else {
+                    on
+                };
+                return toward.clamp(first, last);
+            }
             if let Some((lane, _)) = continued(i, j) {
                 return lane;
             }
