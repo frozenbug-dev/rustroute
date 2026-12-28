@@ -1,0 +1,24 @@
+---
+title: Routing with rustroute
+description: A routing engine for driving, cycling and walking on OpenStreetMap data.
+---
+
+[Get started](/quick-start) with a local routing server and an interactive map of Monaco, or [compare routes, trips and matrices](/concepts) to choose an API operation.
+
+[HTTP API Reference](/http) · <a href={import.meta.env.BASE_URL + 'openapi.json'} download>Download OpenAPI JSON</a>
+
+![A driving route following the selected lane through a roundabout](../screenshots/lanes-roundabout.png)
+
+Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright).
+
+## Guides and reference
+
+| Task | Documentation |
+| --- | --- |
+| Host a routing service | [Regional extracts](/serve) · [Server limits](/http#server-limits) · [Memory use](/scale) |
+| Display a route | [Response fields](/reference) · [Directions and lanes](/directions) · [Viewer settings](/maps) |
+| Adjust route selection | [Custom profiles](/customize) · [Live closures](/live) · [Departure times](/prediction) |
+| Compare alternatives | [Travel-time matrices](/optimizer) · [Parking and walking](/trips) |
+| Work offline | [Command line](/cli) · [Graph exports and Rust API](/exports) |
+
+Rustroute is a prototype. Review [routing coverage](/routing#what-the-map-can-miss) before relying on a route, particularly where the import reports unresolved turn restrictions.

@@ -1,0 +1,37 @@
+{
+  "name": "rustroute-docs",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "fumapress dev --port 4321",
+    "build": "fumapress build",
+    "start": "fumapress start",
+    "check": "tsc --noEmit",
+    "predev": "node generate.mjs",
+    "prebuild": "node generate.mjs",
+    "postbuild": "node check-site.mjs"
+  },
+  "dependencies": {
+    "fumadocs-core": "^17.0.7",
+    "fumadocs-mdx": "^16.1.7",
+    "fumadocs-openapi": "^13.0.3",
+    "fumadocs-ui": "^17.0.7",
+    "fumapress": "^2.2.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/mdx": "^2.0.14",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "pele": "^1.13.0",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}

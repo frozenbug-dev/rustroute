@@ -1,0 +1,12 @@
+{
+  "pages": [
+    "index",
+    "quick-start",
+    "---Concepts---",
+    "concepts", "conditions", "routing", "lanes", "scale",
+    "---How-to guides---",
+    "serve", "customize", "optimizer", "trips", "live", "prediction",
+    "---Reference---",
+    "http", "reference", "directions", "policies", "cli", "maps", "exports"
+  ]
+}

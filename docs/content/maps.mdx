@@ -1,0 +1,43 @@
+---
+title: Viewer configuration
+---
+
+import { Mermaid } from '../src/mermaid'
+
+## Routing servers
+
+The viewer server forwards route queries to `RUSTROUTE_SERVE`, while the viewer's interactive API reference at `/docs` sends requests directly from the browser to `RUSTROUTE_PUBLIC_API`.
+
+```mermaid
+flowchart TD
+    accTitle: Routing API addresses for the viewer and browser
+    accDescr: The viewer forwards route queries through RUSTROUTE_SERVE. Interactive requests from the browser use RUSTROUTE_PUBLIC_API to reach the same routing server.
+    Browser -->|Route queries| Viewer["Viewer server"]
+    Viewer -->|RUSTROUTE_SERVE| API["rustroute serve"]
+    Browser -->|RUSTROUTE_PUBLIC_API| API
+```
+
+For a Docker service named `router` with port 8091 published on the browser's host, set these variables at viewer startup.
+
+```sh
+export RUSTROUTE_SERVE=http://router:8091
+export RUSTROUTE_PUBLIC_API=http://localhost:8091
+```
+
+`RUSTROUTE_SERVE` defaults to `http://127.0.0.1:8091` and accepts comma-separated `URL` or `NAME=URL` entries. The viewer discovers graph names from `/health` unless overridden. Select a graph with `?graph=NAME`.
+
+List browser URLs in server order. Each missing entry uses the corresponding server URL, so an internal Docker hostname can break interactive API requests even when routing works in the viewer.
+
+## Viewer settings
+
+| Variable | Purpose | Default |
+| --- | --- | --- |
+| `PORT` | Viewer listen port | 8090 |
+| `RUSTROUTE_OUT` | Review reports and overlays | `/data` in Docker, `data/out` in a checkout |
+| `RUSTROUTE_TILES` | Browser-accessible [Martin](https://martin.maplibre.org/) tile server | Viewer host on port 3001 |
+| `RUSTROUTE_BASE` | Initial map style | `reroute-light` |
+| `RUSTROUTE_SEARCH` | Address lookup and reverse geocoding. An empty value disables both. | `https://search.frozenbug.dev` |
+
+## Street tiles
+
+Use `positron` or `liberty` for a hosted map. For [lane detail](/lanes) at zoom 16, configure Martin with [reroute-styles](https://github.com/frozenbug-dev/reroute-styles) and select `reroute-light`, `reroute-dark` or `rustile`.

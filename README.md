@@ -1,5 +1,7 @@
 # rustroute
 
+[Documentation](https://frozenbug-dev.github.io/rustroute/) · [HTTP API Reference](https://frozenbug-dev.github.io/rustroute/http/) · [Build the docs locally](docs/README.md)
+
 rustroute is a routing engine for [OpenStreetMap](https://www.openstreetmap.org/) data, written in Rust, in the same family as OSRM, GraphHopper or Valhalla. Give it an OSM extract of a city, a country or a region, and it answers "how do I get from A to B?" by car, by bike or on foot.
 
 - **Routes** with distance, travel time, the line to draw (GeoJSON), turn-by-turn directions and, if you ask, the lane to be in at every point.

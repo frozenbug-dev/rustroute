@@ -1,0 +1,57 @@
+---
+title: HTTP API Reference
+---
+
+Select **Try in Playground** on an operation page to send a request from your browser to `http://127.0.0.1:8091`. Your browser may ask for permission to reach the local server.
+
+The route example uses Romania, so substitute the [walking request](/quick-start#4-ask-for-a-walk) for a Monaco server.
+
+<a href={import.meta.env.BASE_URL + 'openapi.json'} download>Download OpenAPI JSON</a>
+
+## Endpoints
+
+| Request | Result |
+| --- | --- |
+| [`POST /route`](/http/routing/route) | [Continuous path](/reference) through ordered locations |
+| [`POST /matrix`](/http/routing/matrix) | [Pairwise costs](/optimizer) and status per cell |
+| [`POST /trip`](/http/routing/trip) | [Selected transfer](/trips), both legs and candidate costs |
+| [`GET /live`](/http/live/liveStatus) | Stored revisions and active traffic snapshot |
+| [`GET /live/features`](/http/live/liveFeatures) | GeoJSON lines for closed or slowed road segments |
+| [`POST /live/feeds`](/http/live/publishFeed) | New revision from a [feed](/live) |
+| [`POST /live/rollback`](/http/live/rollback) | Restored revision selected by `{"revision": 3}` |
+| [`GET /health`](/http/service/health) | Server status, graph name, source digest, format, live report and in-flight request count |
+| `GET /openapi.json` | OpenAPI document for the running version |
+| `OPTIONS *` | CORS preflight (204), allowing any origin |
+
+## Status codes
+
+Use `error.code` for client logic and `error.message` for diagnostics. The error body also carries `"schema": 1`.
+
+| HTTP | Cause | Recovery |
+| --- | --- | --- |
+| 400 | `invalid_request` | Check JSON types, required fields and unknown keys against the server's schema. |
+| 401 | `unauthorized` | Supply the correct `Authorization: Bearer <key>` for live writes. |
+| 403 | `forbidden` | Configure `RUSTROUTE_API_KEY` on the server to enable writes. |
+| 404 | `not_found` | Check the endpoint path. |
+| 408 | Body read timeout | Check upload speed and `--read-timeout-ms`. |
+| 409 | `rebuild_required` | Rebuild the graph with the current binary. |
+| 409 | `live_disabled` | Start the server with `--live DIR`. |
+| 413 | Body too large | Reduce the payload or adjust `--max-body`. |
+| 422 | Routing failure | Inspect [route errors](/reference#route-errors) or [transfer constraints](/trips#use-the-chosen-transfer). |
+| 503 | `overloaded` | Respect `Retry-After: 1` and reduce concurrency. |
+| 503 | `search_too_large` | Reduce simultaneous searches or increase the shared search budget. |
+| 504 | `cancelled` | Check for shutdown or a search deadline before retrying. |
+
+## Server limits
+
+| Option | Default | Scope |
+| --- | --- | --- |
+| `--workers` | Available parallelism | Concurrent searches |
+| `--queue` | 32 | Additional requests admitted |
+| `--max-body` | 1 MiB | Request size in bytes |
+| `--read-timeout-ms` | 5000 | Request body upload |
+| `--timeout-ms` | 10000 | Route and matrix deadline including queue time |
+| `--search-memory-mib` | 8192 | Shared search memory budget |
+| `--grace-s` | 30 | Drain time on shutdown |
+
+Clients can shorten the route or matrix deadline with `?timeout_ms=`. Trip searches do not enforce this deadline.
