@@ -73,7 +73,7 @@ Straight on, the strips often do not meet because the next road has them in anot
 
 New RR v4 builds store single-node OSM `type=connectivity` relations in an optional section. On a roundabout, complete ordered connections assign the lanes of a split or merge in travel order. A continuing branch can also map directly into the middle lanes of a shared merge. Parenthesised targets require a lane change. Older graphs keep the geometric fallback until rebuilt. Lane guidance leaves the road route and access rules unchanged.
 
-At a shallow one-way fork entering or leaving a roundabout, the driving line follows the taper used for the lane markings when it extends beyond the usual six metres. At a mapped fork with separate lane groups the branches follow the same aligned axes as the street tiles.
+At a shallow one-way fork entering or leaving a roundabout, the driving line follows the taper used for the lane markings when it extends beyond the usual six metres. At a mapped fork with separate lane groups the branches follow the same aligned axes as the street tiles. Where another junction follows immediately, the entry curve ends on the first short section of the ring. On a wide two-way approach, the curve can start joining the ring alongside the selected lane, past the point where the road centre lines meet.
 
 On a nearly straight road a widening can span small bends where footways split the graph. At a one-way fork where a middle lane ends, a branch that straightens at its first bend can take the route there even if the other branch takes longer to separate.
 

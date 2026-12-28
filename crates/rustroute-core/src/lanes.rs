@@ -1110,6 +1110,27 @@ impl Policy<'_> {
             let [from, to, end] = offsets[i];
             *part = offset_line(part, from, to, end, holds[i]);
         }
+        if self.mode == Mode::Car {
+            for i in 1..n.saturating_sub(1) {
+                if !ring[i - 1]
+                    && ring[i]
+                    && ring[i + 1]
+                    && width(i - 1) >= 2
+                    && width(i) >= 2
+                    && angle_at(i - 1) > 35.
+                    && cuts[i - 1].is_none()
+                    && !joined(i - 1)
+                {
+                    let (before, after) = parts.split_at_mut(i);
+                    cuts[i - 1] = ring_entry(
+                        &before[i - 1],
+                        &mut after[0],
+                        options[i - 1].two_way,
+                        angle_at(i - 1),
+                    );
+                }
+            }
+        }
         for aside in &asides {
             aside.lead(&mut parts, flat);
         }
@@ -1125,6 +1146,42 @@ impl Policy<'_> {
             conflicts,
         }
     }
+}
+
+/// The usual turn can cut across the first divider when another road
+/// meets the ring within a few metres. Finish the turn on that first arc.
+fn ring_entry(
+    approach: &[[f64; 2]],
+    ring: &mut Vec<[f64; 2]>,
+    two_way: bool,
+    turn: f64,
+) -> Option<[f64; 2]> {
+    let len = streets::length(ring);
+    if len <= 1. || len >= turn_cut(turn) {
+        return None;
+    }
+    let end = *approach.last()?;
+    // Where the two lane centres already meet, round the corner without
+    // skipping the first arc. Keep the usual blend for a lateral shift.
+    if (ring[0][0] - end[0]).hypot(ring[0][1] - end[1]) < 0.05 {
+        return Some([JOIN_M, len]);
+    }
+    // A wide two-way road meets the ring at its centre line. The outer
+    // approach lane can already be alongside a later point on the ring.
+    // Start there so the curve never doubles back towards the centre line.
+    if !two_way {
+        return None;
+    }
+    let (_, along, _) = streets::project(ring, end);
+    let at = along.min(len - 1.);
+    if at <= 1. {
+        return None;
+    }
+    let start = streets::sample(ring, at).0;
+    let k = cumulative(ring).partition_point(|&s| s <= at);
+    ring.drain(..k - 1);
+    ring[0] = start;
+    Some([JOIN_M, len - at])
 }
 
 /// A slip road on the route, and the lane rustile draws for it beside the motorway.

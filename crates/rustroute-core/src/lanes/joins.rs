@@ -621,6 +621,98 @@ mod tests {
     }
 
     #[test]
+    fn ialomitei_enters_the_outer_lane_without_swinging_inward() {
+        let ring: Tags<'_> = &[
+            ("highway", "tertiary"),
+            ("junction", "roundabout"),
+            ("lanes", "2"),
+        ];
+        let road: Tags<'_> = &[("highway", "tertiary"), ("lanes", "4")];
+        let g = network(
+            &[
+                [-9.5, 36.3],
+                [1.1, 6.5],
+                [4.9, -4.8],
+                [3.4, -5.8],
+                [2.2, -7.2],
+                [1.4, -8.8],
+                [1.2, -10.6],
+                [1.4, -12.4],
+                [2.1, -14.1],
+                [3.3, -15.5],
+                [4.8, -16.5],
+                [6.5, -17.],
+                [8.3, -17.1],
+                [10., -16.7],
+                [17.3, -40.6],
+                [13.9, -12.3],
+                [13., -6.9],
+                [8.4, -4.2],
+            ],
+            &[
+                (&[0, 1, 2], road),
+                (&[2, 3, 4, 5], ring),
+                (&[5, 6, 7], ring),
+                (&[7, 8, 9, 10, 11, 12, 13], ring),
+                (&[13, 14], road),
+                (&[13, 15, 16, 17, 2], ring),
+            ],
+        );
+        let line = drive(&g, 0, 14);
+        // Look south along the approach. At y = 0 the divider is at x = 0.
+        let south: Vec<_> = line.iter().map(|&[x, y]| [-y, x]).collect();
+        let x = y_at(&south, 0.);
+        assert!((-2.5..-0.5).contains(&x), "{x}");
+    }
+
+    #[test]
+    fn stadionului_reaches_the_middle_lane_before_the_next_exit() {
+        let ring: Tags<'_> = &[
+            ("highway", "primary"),
+            ("junction", "roundabout"),
+            ("lanes", "3"),
+        ];
+        let g = network(
+            &[
+                [28., 3.],
+                [16.5, -1.9],
+                [11.9, -2.5],
+                [6.5, -3.],
+                [0.3, -3.6],
+                [-0.8, -1.8],
+                [-2.1, -0.1],
+                [-5.5, 3.2],
+                [-9.6, 5.7],
+                [-14., 7.2],
+                [-18.7, 7.8],
+                [-23.4, 7.4],
+                [-29.6, 5.2],
+                [-34.9, 1.2],
+                [-38.7, -4.1],
+                [-60., -28.],
+                [-0.4, 4.8],
+                [0., 9.],
+                [3., -12.8],
+                [2.2, -8.1],
+            ],
+            &[
+                (&[0, 1, 2, 3, 4], THREE),
+                (&[4, 5, 6], ring),
+                (&[6, 7, 8, 9, 10, 11], ring),
+                (&[11, 12, 13, 14], ring),
+                (&[14, 15], THREE),
+                (&[6, 16, 17], ONE),
+                (&[18, 19, 4], ring),
+            ],
+        );
+        let mut line = drive(&g, 0, 15);
+        line.reverse();
+        // The short arc's outside divider crosses x = 0 at y = 0.
+        let y = y_at(&line, 0.);
+        assert!((-3.5..-0.8).contains(&y), "{y}");
+    }
+
+    #[test]
     fn shallow_roundabout_entry_follows_the_outer_lane() {
         // Mureșenilor joins the ring almost tangentially. The outside
         // lane starts to move away before the last six metres.

@@ -188,7 +188,7 @@ rustroute route data/out/monaco.rr --request examples/monaco-bike.json
 
 ### Directions and lanes
 
-`--steps` adds manoeuvres, roundabout exits, intersections and lane guidance from `turn:lanes`. Car directions skip routine straight crossings, street name changes and exits you pass. They still call out forks where you need to choose a branch. `--lanes` picks a lane or strip for every part of the route (driving lanes for cars, cycle lanes for bikes, sidewalks on foot) and returns the route drawn in it. On roundabouts, car routes use direct lane connections from OSM when available. Rebuild older graphs to include those relations. Lane tags only guide: turn restrictions decide the route, and a lane tag that contradicts it is reported as a conflict. See [directions](docs/directions.md) and [lanes](docs/lanes.md).
+`--steps` adds manoeuvres, roundabout exits, intersections and lane guidance from `turn:lanes`. Car directions skip routine straight crossings, street name changes and exits you pass. They still call out forks where you need to choose a branch. `--lanes` picks a lane or strip for every part of the route (driving lanes for cars, cycle lanes for bikes, sidewalks on foot) and returns the route drawn in it. On roundabouts, car routes use direct lane connections from OSM when available. At closely spaced junctions, the driving line follows the first short section of the roundabout to stay in its lane. Rebuild older graphs to include those relations. Lane tags only guide: turn restrictions decide the route, and a lane tag that contradicts it is reported as a conflict. See [directions](docs/directions.md) and [lanes](docs/lanes.md).
 
 ### Matrices and exports for optimizers
 
