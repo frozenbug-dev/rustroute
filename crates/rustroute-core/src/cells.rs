@@ -323,6 +323,56 @@ impl Graph {
     }
 }
 
+impl Graph {
+    /// With fixed arc identities, access and histories, every boundary row stays
+    /// valid. Recompute just the matrices touched by the new costs, bottom up.
+    pub(super) fn reprice_speeds(&mut self, segments: &[usize]) -> Result<()> {
+        let Some(mut cells) = self.cells.take() else {
+            return Ok(());
+        };
+        let mut dirty = Open::default();
+        for &i in segments {
+            let s = &self.segments()[i];
+            cells.open(&mut dirty, self.finest_cell(s.from));
+            cells.open(&mut dirty, self.finest_cell(s.to));
+        }
+        // Only car costing reads maxspeed. Turn restrictions and controls are unchanged.
+        let mode = Mode::Car;
+        let mut overlay = std::mem::take(&mut cells.modes[mode as usize]);
+        let policy = self.default_policy(mode);
+        let levels = std::mem::take(&mut overlay.levels);
+        'levels: for (level, mut current) in levels.into_iter().enumerate() {
+            let ids = &dirty.0[level];
+            let mut ids: Vec<_> = ids.iter().copied().collect();
+            ids.sort_unstable();
+            let mut local = Local::new(&policy, &cells, &overlay);
+            for cell in ids {
+                let [a, b] = [current.rows[cell as usize], current.rows[cell as usize + 1]];
+                let entries = &current.entries[a.entries as usize..b.entries as usize];
+                let exits = &current.exits[a.exits as usize..b.exits as usize];
+                if entries.is_empty() || exits.is_empty() {
+                    continue;
+                }
+                local.scope(level, cell);
+                let Some(values) = local.matrix(entries, exits, u32::MAX) else {
+                    // This cell now needs wider costs. Rebuild the overlay so its
+                    // parent descends through the cell instead of using stale prices.
+                    overlay = price_mode(self, &cells, mode, u32::MAX, None)?;
+                    break 'levels;
+                };
+                let range = a.prices as usize..b.prices as usize;
+                if current.prices[range.clone()] != values {
+                    current.prices.edit()?[range].copy_from_slice(&values);
+                }
+            }
+            overlay.levels.push(current);
+        }
+        cells.modes[mode as usize] = overlay;
+        self.cells = Some(cells);
+        Ok(())
+    }
+}
+
 /// Everything a trip of this mode may do in each cell, priced from the finest level up.
 fn price_mode(
     graph: &Graph,
@@ -472,16 +522,7 @@ fn price_level(
                         return Some((entries, exits, prices));
                     }
                     local.scope(level, cell);
-                    let mut found = Vec::with_capacity(entries.len() * exits.len());
-                    for &from in &entries {
-                        local.run(from, None);
-                        for &to in &exits {
-                            found.push(match local.cost(to) {
-                                Some(cost) => price(cost, plan.limit)?,
-                                None => NO_WAY,
-                            });
-                        }
-                    }
+                    let found = local.matrix(&entries, &exits, plan.limit)?;
                     Some((entries, exits, found))
                 },
             )
@@ -605,6 +646,25 @@ impl<'p, 'g> Local<'p, 'g> {
         self.hops.clear();
         self.costs.clear();
         self.from.clear();
+    }
+
+    fn matrix(
+        &mut self,
+        entries: &[Crossing],
+        exits: &[Crossing],
+        limit: u32,
+    ) -> Option<Vec<Price>> {
+        let mut found = Vec::with_capacity(entries.len() * exits.len());
+        for &from in entries {
+            self.run(from, None);
+            for &to in exits {
+                found.push(match self.cost(to) {
+                    Some(cost) => price(cost, limit)?,
+                    None => NO_WAY,
+                });
+            }
+        }
+        Some(found)
     }
 
     fn number(&mut self, state: Crossing) -> u32 {
@@ -950,6 +1010,63 @@ mod tests {
         }
         graph.set_restrictions(rules).unwrap();
         graph.with_cells(&[6, 24, 70], limit).unwrap()
+    }
+
+    #[test]
+    fn mapped_speed_edits_match_complete_cell_pricing() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("town.rr");
+        town(81).save(&base).unwrap();
+        let original = std::fs::read(&base).unwrap();
+        let mut graph = Graph::verify(&base).unwrap();
+        let ways: Vec<_> = graph
+            .segments()
+            .iter()
+            .filter(|s| graph.data.classes.get(s.class).unwrap().get("maxspeed") == Some("70"))
+            .map(|s| s.span.way)
+            .take(4)
+            .collect();
+        assert_eq!(ways.len(), 4);
+        for (i, speed) in [Some("10"), Some("90"), None, Some("70")]
+            .into_iter()
+            .enumerate()
+        {
+            let edits = ways
+                .iter()
+                .map(|&way| {
+                    let mut tags = vec![("highway".to_owned(), "primary".to_owned())];
+                    if let Some(value) = speed {
+                        tags.push(("maxspeed".into(), value.into()));
+                    }
+                    (way, tags.into_iter().collect::<Facts>())
+                })
+                .collect();
+            assert!(graph.patch_speed_limits(&edits).unwrap());
+            assert_eq!(
+                graph.bounds,
+                crate::search::Bounds::build(graph.segments(), &graph.data.classes)
+            );
+            let next = dir.path().join(format!("patch-{i}.rr"));
+            graph.save_revision(&next, Some(&base), u64::MAX).unwrap();
+            graph = Graph::verify(&next).unwrap();
+            for &way in &ways {
+                for (_, s) in graph.way_segments(way) {
+                    assert_eq!(
+                        graph.data.classes.get(s.class).unwrap().get("maxspeed"),
+                        speed
+                    );
+                }
+            }
+            let cells = graph.cells.as_ref().unwrap();
+            for mode in MODES {
+                let rebuilt = price_mode(&graph, cells, mode, u32::MAX, None).unwrap();
+                for (a, b) in cells.modes[mode as usize].levels.iter().zip(rebuilt.levels) {
+                    assert_eq!(&*a.prices, &*b.prices);
+                }
+            }
+            compare(&graph, None, 81);
+        }
+        assert_eq!(std::fs::read(&base).unwrap(), original);
     }
 
     fn places(dice: &mut Dice, graph: &Graph, count: usize) -> Vec<Coord> {

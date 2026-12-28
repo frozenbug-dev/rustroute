@@ -15,6 +15,7 @@ pub(crate) enum Table<T: 'static> {
     Heap(Vec<T>),
     Scratch(Scratch<T>),
     Mapped(Mapped<T>),
+    Private(MmapMut),
 }
 
 /// Rows in an unlinked temporary file. Under pressure the kernel writes pages back to it
@@ -31,7 +32,7 @@ pub(crate) struct Mapped<T: 'static> {
     /// Cut out and checked once, because a search looks up several rows per step. It only
     /// lives as long as `map`, so it never leaves this module with this lifetime.
     rows: &'static [T],
-    map: Arc<Mmap>,
+    map: Arc<Mapping>,
 }
 
 impl<T: 'static> Default for Table<T> {
@@ -58,6 +59,7 @@ impl<T: 'static> std::fmt::Debug for Table<T> {
             Self::Heap(rows) => ("heap", rows.len()),
             Self::Scratch(rows) => ("scratch", rows.len),
             Self::Mapped(table) => ("mapped", table.rows.len()),
+            Self::Private(map) => ("private", map.len() / size_of::<T>()),
         };
         write!(f, "Table({kind}, {len} rows)")
     }
@@ -71,6 +73,7 @@ impl<T: Pod> Deref for Table<T> {
             Self::Heap(rows) => rows,
             Self::Scratch(rows) => bytemuck::cast_slice(&rows.map[..rows.len * size_of::<T>()]),
             Self::Mapped(table) => table.rows,
+            Self::Private(map) => bytemuck::cast_slice(map),
         }
     }
 }
@@ -85,7 +88,7 @@ impl<T: Pod> Table<T> {
     }
 
     /// Rows `bytes` of a graph file, whose offset must suit the row's alignment.
-    pub(crate) fn mapped(map: &Arc<Mmap>, start: usize, bytes: usize) -> Result<Self> {
+    pub(crate) fn mapped(map: &Arc<Mapping>, start: usize, bytes: usize) -> Result<Self> {
         let end = start.checked_add(bytes).context("graph section overflow")?;
         let raw = map.get(start..end).context("truncated graph section")?;
         let rows = bytemuck::try_cast_slice::<u8, T>(raw)
@@ -117,7 +120,9 @@ impl<T: Pod> Table<T> {
                 rows.map[rows.len * size..end * size].copy_from_slice(bytemuck::cast_slice(new));
                 rows.len = end;
             }
-            Self::Mapped(_) => anyhow::bail!("a table in a graph file cannot grow"),
+            Self::Mapped(_) | Self::Private(_) => {
+                anyhow::bail!("a table in a graph file cannot grow")
+            }
         }
         Ok(())
     }
@@ -127,7 +132,7 @@ impl<T: Pod> Table<T> {
         match self {
             Self::Heap(rows) => rows.try_reserve_exact(len)?,
             Self::Scratch(rows) => rows.reserve(rows.len + len)?,
-            Self::Mapped(_) => (),
+            Self::Mapped(_) | Self::Private(_) => (),
         }
         Ok(())
     }
@@ -137,6 +142,7 @@ impl<T: Pod> Table<T> {
     pub(crate) fn read_in_order(&self) -> Result<()> {
         match self {
             Self::Heap(_) => (),
+            Self::Private(map) => map.advise(Advice::Sequential)?,
             Self::Scratch(rows) => rows.map.advise(Advice::Sequential)?,
             Self::Mapped(table) => {
                 let start = table.rows.as_ptr() as usize - table.map.as_ptr() as usize;
@@ -145,6 +151,54 @@ impl<T: Pod> Table<T> {
             }
         }
         Ok(())
+    }
+
+    fn owned(&mut self, additional: usize) -> Result<&mut Vec<T>> {
+        if !matches!(self, Self::Heap(_)) {
+            let mut rows = Vec::new();
+            rows.try_reserve_exact(self.len().saturating_add(additional.max(4096)))?;
+            rows.extend_from_slice(self);
+            *self = Self::Heap(rows);
+        }
+        let Self::Heap(rows) = self else {
+            unreachable!()
+        };
+        Ok(rows)
+    }
+
+    pub(super) fn append_owned(&mut self, rows: &[T]) -> Result<()> {
+        let target = self.owned(rows.len())?;
+        target.try_reserve(rows.len())?;
+        target.extend_from_slice(rows);
+        Ok(())
+    }
+
+    /// Share the checked read-only section until either graph needs to edit it.
+    pub(super) fn share_mapping(&self) -> Option<Self> {
+        let Self::Mapped(table) = self else {
+            return None;
+        };
+        Some(Self::Mapped(Mapped {
+            rows: table.rows,
+            map: Arc::clone(&table.map),
+        }))
+    }
+
+    /// A sparse update gets a private mapping of this section. Only pages that
+    /// actually change consume anonymous memory, and none go to the scratch disk.
+    pub(crate) fn edit(&mut self) -> Result<&mut [T]> {
+        if let Self::Mapped(table) = self
+            && !table.rows.is_empty()
+        {
+            let offset = table.rows.as_ptr() as usize - table.map.as_ptr() as usize;
+            let mut options = memmap2::MmapOptions::new();
+            options.offset(offset as u64).len(size_of_val(table.rows));
+            // SAFETY: the retained handle denotes the same immutable published inode
+            // as the checked section. Writes are private to this new mapping.
+            let map = unsafe { options.map_copy(&table.map.file) }?;
+            *self = Self::Private(map);
+        }
+        Ok(self.make_mut())
     }
 
     /// Rows to change in place. A graph file is never written through its mapping: its rows
@@ -158,6 +212,7 @@ impl<T: Pod> Table<T> {
             Self::Scratch(rows) => {
                 bytemuck::cast_slice_mut(&mut rows.map[..rows.len * size_of::<T>()])
             }
+            Self::Private(map) => bytemuck::cast_slice_mut(map),
             Self::Mapped(_) => unreachable!("copied above"),
         }
     }
@@ -196,13 +251,28 @@ fn map_scratch(file: &File) -> Result<MmapMut> {
     Ok(unsafe { MmapMut::map_mut(file) }?)
 }
 
+pub(crate) struct Mapping {
+    map: Mmap,
+    file: File,
+}
+impl Deref for Mapping {
+    type Target = Mmap;
+    fn deref(&self) -> &Mmap {
+        &self.map
+    }
+}
+
 /// Map a published graph file.
-pub(crate) fn map_file(file: &File) -> Result<Arc<Mmap>> {
+pub(crate) fn map_file(file: &File) -> Result<Arc<Mapping>> {
     // SAFETY: graph files are published by rename and never written in place, so the mapped
     // inode keeps its contents even when a new graph replaces the path. Every bit pattern is a
     // valid row, so a file changed by something else can give wrong answers, or panic on an
     // index out of range, but not create an invalid value.
-    Ok(Arc::new(unsafe { Mmap::map(file) }?))
+    let map = unsafe { Mmap::map(file) }?;
+    Ok(Arc::new(Mapping {
+        map,
+        file: file.try_clone()?,
+    }))
 }
 
 #[cfg(test)]
@@ -241,7 +311,7 @@ mod tests {
         assert!(Table::<u32>::mapped(&map, 0, 6).is_err());
         assert!(Table::<u32>::mapped(&map, 8, 12).is_err());
         assert!(rows.push(5).is_err());
-        rows.make_mut()[0] = 9;
+        rows.edit().unwrap()[0] = 9;
         assert_eq!(*rows, [9, 3]);
         assert_eq!(std::fs::read(&path).unwrap()[4], 2);
     }

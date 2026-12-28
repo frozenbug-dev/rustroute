@@ -24,18 +24,29 @@ impl GraphBuilder {
             replacements.insert((s.span.way, s.span.first), i);
         }
         let (classes, fresh_classes) = self.merge_classes(old, recut)?;
-        let keep = self.retain_shapes(old, recut, shapes.len())?;
+        // Every replacement must fit its old slot before sharing a fixed-length mapping.
+        let fixed = recut
+            .iter()
+            .flat_map(|&way| old.way_segments(way))
+            .filter(|(_, s)| {
+                replacements
+                    .get(&(s.span.way, s.span.first))
+                    .is_some_and(|&i| parts[i].span.last <= s.span.last)
+            })
+            .count()
+            == parts.len();
+        let keep = self.retain_shapes(old, recut, shapes.len(), fixed)?;
         for s in old.segments() {
             if recut.contains(&s.span.way) {
                 if let Some(j) = replacements.remove(&(s.span.way, s.span.first)) {
                     let slot = (keep && parts[j].span.last <= s.span.last).then_some(s.offset);
-                    self.append_part(parts[j], &shapes, &after, &fresh_classes, slot)?;
+                    self.append_part(parts[j], Some(&shapes), &after, &fresh_classes, slot)?;
                 }
                 continue;
             }
             self.append_part(
                 *s,
-                &old.data.points,
+                (!keep).then_some(&old.data.points[..]),
                 &before,
                 &classes,
                 keep.then_some(s.offset),
@@ -43,7 +54,7 @@ impl GraphBuilder {
         }
         for s in parts.iter() {
             if replacements.contains_key(&(s.span.way, s.span.first)) {
-                self.append_part(*s, &shapes, &after, &fresh_classes, None)?;
+                self.append_part(*s, Some(&shapes), &after, &fresh_classes, None)?;
             }
         }
         ensure!(!self.segments.is_empty(), "update removes the entire graph");
@@ -191,7 +202,13 @@ impl GraphBuilder {
 
     // A longer shape must not shift all subsequent offsets. Reuse slots until a
     // compact rewrite would recover at least 2% of this table, or capacity demands it.
-    fn retain_shapes(&mut self, old: &Graph, recut: &HashSet<i64>, added: usize) -> Result<bool> {
+    fn retain_shapes(
+        &mut self,
+        old: &Graph,
+        recut: &HashSet<i64>,
+        added: usize,
+        fixed: bool,
+    ) -> Result<bool> {
         let n = old.data.points.len();
         if n + added > self.limits.shape_points as usize {
             return Ok(false);
@@ -205,8 +222,12 @@ impl GraphBuilder {
         if kept < n.saturating_sub(n / 50) {
             return Ok(false);
         }
-        self.points.reserve_exact(n)?;
-        self.points.extend(&old.data.points)?;
+        if fixed && let Some(shared) = old.data.points.share_mapping() {
+            self.points = shared;
+        } else {
+            self.points.reserve_exact(n)?;
+            self.points.extend(&old.data.points)?;
+        }
         for s in old
             .segments()
             .iter()
@@ -214,7 +235,7 @@ impl GraphBuilder {
         {
             let at = s.offset as usize;
             let end = at + (s.span.last - s.span.first) as usize;
-            self.points.make_mut()[at..=end].fill(crate::Coord {
+            self.points.edit()?[at..=end].fill(crate::Coord {
                 lat_e7: 0,
                 lon_e7: 0,
             });
@@ -225,7 +246,7 @@ impl GraphBuilder {
     fn append_part(
         &mut self,
         mut s: Segment,
-        shapes: &[crate::Coord],
+        shapes: Option<&[crate::Coord]>,
         ids: &[VertexId],
         classes: &[u32],
         slot: Option<u32>,
@@ -242,7 +263,10 @@ impl GraphBuilder {
         crate::capacity("segment", self.segments.len(), self.limits.segments)?;
         if let Some(slot) = slot {
             let at = slot as usize;
-            self.points.make_mut()[at..=at + end - start].copy_from_slice(&shapes[start..=end]);
+            // The retained table already holds every unaffected segment.
+            if let Some(shapes) = shapes {
+                self.points.edit()?[at..=at + end - start].copy_from_slice(&shapes[start..=end]);
+            }
             s.offset = slot;
         } else {
             crate::capacity(
@@ -251,7 +275,8 @@ impl GraphBuilder {
                 self.limits.shape_points,
             )?;
             s.offset = self.points.len() as u32;
-            self.points.extend(&shapes[start..=end])?;
+            self.points
+                .extend(&shapes.context("missing replacement geometry")?[start..=end])?;
         }
         // Restrictions are resolved again against the new adjacency.
         s.set_restriction_start(false, false);
@@ -290,5 +315,154 @@ impl Graph {
             s.group = ids[s.group as usize];
         }
         self.defaults = Default::default();
+    }
+}
+
+impl Graph {
+    /// Apply replacements whose source node lists have already been checked by
+    /// the importer. Return false without modifying the graph for other edits.
+    pub fn patch_speed_limits(
+        &mut self,
+        ways: &std::collections::BTreeMap<i64, crate::access::Facts>,
+    ) -> Result<bool> {
+        use crate::access::{Tags, pairs};
+        if ways.is_empty() || !self.by_place || self.cells.is_none() {
+            return Ok(false);
+        }
+        let mut fresh = Vec::new();
+        let mut numbers = HashMap::new();
+        let mut updates = std::collections::BTreeMap::new();
+        let car = crate::Mode::Car as usize;
+        let mut bound = Some(self.bounds[car]);
+        for (&way, facts) in ways {
+            let tags = pairs(facts.view());
+            let tags = Tags(&tags);
+            if tags.ferry() || tags.conditional() {
+                return Ok(false);
+            }
+            let Some(speeds) = tags.potential() else {
+                return Ok(false);
+            };
+            let class = *numbers.entry(facts).or_insert_with(|| {
+                fresh.push(facts.clone());
+                fresh.len() - 1
+            });
+            let mut found = false;
+            for (i, s) in self.way_segments(way) {
+                found = true;
+                let Some(old) = self.data.classes.get(s.class) else {
+                    return Ok(false);
+                };
+                // A zero limit can disable a direction. The public crossings,
+                // repeated signals and component labels must remain identical.
+                if !old
+                    .iter()
+                    .filter(|(k, _)| *k != "maxspeed")
+                    .eq(facts.view().iter().filter(|(k, _)| *k != "maxspeed"))
+                    || old.get("maxspeed") == facts.get("maxspeed")
+                    || s.speeds
+                        .iter()
+                        .flatten()
+                        .zip(speeds.iter().flatten())
+                        .any(|(a, b)| (*a == 0) != (*b == 0))
+                {
+                    return Ok(false);
+                }
+                if Tags(&pairs(old)).potential() != Some(s.speeds)
+                    || s.speeds.iter().zip(speeds).any(|(a, b)| a[1..] != b[1..])
+                {
+                    return Ok(false);
+                }
+                bound = bound.and_then(|b| b.changed_road(s, speeds));
+                updates.insert(i, (class, speeds));
+            }
+            if !found {
+                return Ok(false);
+            }
+        }
+        let mut used = vec![false; self.data.classes.len() + 1];
+        for s in self.segments() {
+            if !used[s.class as usize] && !ways.contains_key(&s.span.way) {
+                used[s.class as usize] = true;
+            }
+        }
+        let (before, after) = self.data.classes.patch_classes(&used, &fresh)?;
+        ensure!(
+            self.data.classes.len() <= self.data.limits.classes as usize,
+            "road class capacity exceeded"
+        );
+        self.regroup(&used, &before, &after, &updates)?;
+        self.defaults = Default::default();
+        if let Some(bound) = bound {
+            self.bounds[car] = bound;
+        } else {
+            self.bounds = crate::search::Bounds::build(self.segments(), &self.data.classes);
+        }
+        self.reprice_speeds(&updates.keys().copied().collect::<Vec<_>>())?;
+        self.data.format = Some(crate::storage::PATCHED);
+        tracing::info!(
+            ways = ways.len(),
+            segments = updates.len(),
+            "patched speed limits on mapped graph"
+        );
+        Ok(true)
+    }
+
+    fn regroup(
+        &mut self,
+        used: &[bool],
+        before: &[u32],
+        after: &[u32],
+        updates: &std::collections::BTreeMap<usize, (usize, crate::Speeds)>,
+    ) -> Result<()> {
+        let (mut groups, ids) = crate::policy_groups::classify(&self.data.classes);
+        let mut mapping = vec![0; groups.len() + 1];
+        let mut taken = vec![false; mapping.len()];
+        for s in self.segments() {
+            if s.class == 0 || !used[s.class as usize] {
+                continue;
+            }
+            let group = ids[before[s.class as usize] as usize - 1] as usize;
+            if mapping[group] == 0 && (s.group as usize) < taken.len() && !taken[s.group as usize] {
+                mapping[group] = s.group;
+                taken[s.group as usize] = true;
+            }
+        }
+        let mut free = (1..mapping.len()).filter(|&i| !taken[i]);
+        for id in &mut mapping[1..] {
+            if *id == 0 {
+                *id = free.next().context("missing policy group")? as u32;
+            }
+        }
+        for (&i, &(class, speeds)) in updates {
+            let s = &mut self.data.segments.edit()?[i];
+            s.class = after[class];
+            s.speeds = speeds;
+        }
+        let mut changed = updates.keys().copied().peekable();
+        for (i, s) in self.data.segments.edit()?.iter_mut().enumerate() {
+            if s.class == 0 {
+                continue;
+            }
+            if changed.next_if_eq(&i).is_none() && before[s.class as usize] != s.class {
+                s.class = before[s.class as usize];
+            }
+            let group = ids[s.class as usize - 1];
+            let first = &mut groups[group as usize - 1].first_way;
+            *first = (*first).min(s.span.way);
+            let id = mapping[group as usize];
+            if id != s.group {
+                s.group = id;
+            }
+        }
+        self.groups.clone_from(&groups);
+        for (g, &id) in groups.into_iter().zip(&mapping[1..]) {
+            self.groups[id as usize - 1] = g;
+        }
+        Ok(())
+    }
+
+    pub fn set_source_fingerprint(&mut self, digest: [u8; 32]) {
+        self.data.source_sha256 = digest;
     }
 }

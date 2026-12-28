@@ -250,7 +250,7 @@ pub fn update_with_index(
     path: &Path,
     index: Option<&Path>,
     base: &str,
-    previous: Graph,
+    mut previous: Graph,
     changes: &mut Changes,
     batch: Changes,
     options: &BuildOptions<'_>,
@@ -281,7 +281,16 @@ pub fn update_with_index(
             idx.source() == base,
             "source index does not match the published graph"
         );
-        patch.indexed(&mut idx, changes, batch, &mut import)?;
+        if patch.indexed(&mut idx, changes, batch, &mut import, &mut previous)? {
+            if options.strict {
+                ensure!(
+                    *previous.diagnostics() == rustroute_core::Diagnostics::default(),
+                    "incomplete update under strict import"
+                );
+            }
+            previous.set_source_fingerprint(changes.fingerprint(base)?);
+            return Ok(previous);
+        }
     } else {
         let mut file = File::open(path)?;
         patch.dirty = affected(&mut file, base, changes, &batch, &mut patch.blocks)?;

@@ -43,6 +43,18 @@ fn guidance_only(key: &str) -> bool {
 }
 
 pub(crate) fn group(classes: &TagStore, segments: &mut [Segment]) -> Vec<Group> {
+    let (mut groups, ids) = classify(classes);
+    for segment in segments {
+        if segment.class != 0 {
+            segment.group = ids[segment.class as usize - 1];
+            let first = &mut groups[segment.group as usize - 1].first_way;
+            *first = segment.span.way.min(*first);
+        }
+    }
+    groups
+}
+
+pub(super) fn classify(classes: &TagStore) -> (Vec<Group>, Vec<u32>) {
     let mut groups = Vec::new();
     let mut index = HashMap::new();
     let mut ids = Vec::with_capacity(classes.len());
@@ -64,12 +76,5 @@ pub(crate) fn group(classes: &TagStore, segments: &mut [Segment]) -> Vec<Group> 
         groups[id as usize - 1].count += 1;
         ids.push(id);
     }
-    for segment in segments {
-        if segment.class != 0 {
-            segment.group = ids[segment.class as usize - 1];
-            let first = &mut groups[segment.group as usize - 1].first_way;
-            *first = segment.span.way.min(*first);
-        }
-    }
-    groups
+    (groups, ids)
 }

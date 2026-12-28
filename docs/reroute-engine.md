@@ -8,6 +8,14 @@ Run `rustroute graph --store DIR update` with the usual base PBF, change file, s
 
 The graph store budget includes the finished managed index. Allow extra scratch space for staging and sorting. `--tmp-dir` moves the sort runs to another directory. To avoid creating an index, use `--scan` on each update. This option leaves any existing index in place. If a managed index is damaged, stop the updater, remove that index and retry with the unchanged PBF. The original digest is checked before a new index is installed.
 
+## Updating speed limits
+
+Indexed updates automatically take a shorter path when every edit changes only the general `maxspeed` of an existing road. Rustroute checks the previous source objects, including node order, and checks that access and non-car speeds stay unchanged. It retains geometry, adjacency, connectivity and cell boundaries, then recalculates car costs in the affected cells and their parents. A change that could alter a global speed ceiling triggers a full recalculation of the A* bounds.
+
+The updater changes mapped pages privately. Publication still verifies the revision and benefits from a filesystem with reflink support. It still reads graph-wide tables to maintain road classes and policy groups. Unused tag pairs can persist until a rebuild. The revision retains the original import diagnostics.
+
+Mixed edits, ferries, conditional roads, graphs without usable cells and `--scan` use the general reconstruction path. This path can also share the old shape table when every replacement fits its original slot and compaction is unnecessary. See [Europe measurements](scale.md#updating-speed-limits-in-europe).
+
 ## Prebuild an index
 
 ```sh

@@ -211,6 +211,121 @@ impl TagStore {
     }
 }
 
+impl TagStore {
+    /// Translate a small set of new classes into the existing pair dictionary.
+    /// Search once for all requested pairs instead of interning the entire extract.
+    fn replacements(&mut self, fresh: &[Facts]) -> Result<Vec<Vec<u32>>> {
+        let mut wanted: HashMap<_, _> = fresh
+            .iter()
+            .flat_map(|f| f.view().iter())
+            .map(|(k, v)| (joined(k, v), None))
+            .collect();
+        for i in 0..self.pair_ends.len() {
+            if let Some(slot) = wanted.get_mut(self.pair(i as u32)) {
+                *slot = Some(i as u32);
+            }
+        }
+        let mut rows = Vec::new();
+        for facts in fresh {
+            let mut ids = Vec::new();
+            for (k, v) in facts.view().iter() {
+                let pair = joined(k, v);
+                let slot = wanted.get_mut(&pair).context("missing tag pair")?;
+                if slot.is_none() {
+                    *slot = Some(u32::try_from(self.pair_ends.len())?);
+                    self.bytes.append_owned(&pair)?;
+                    self.pair_ends
+                        .append_owned(&[u32::try_from(self.bytes.len())?])?;
+                }
+                ids.push(slot.context("missing tag number")?);
+            }
+            rows.push(ids);
+        }
+        Ok(rows)
+    }
+
+    /// Keep class numbers stable by filling vacated slots before appending.
+    pub(super) fn patch_classes(
+        &mut self,
+        used: &[bool],
+        fresh: &[Facts],
+    ) -> Result<(Vec<u32>, Vec<u32>)> {
+        let rows = self.replacements(fresh)?;
+        let wanted: HashMap<_, _> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.as_slice(), i))
+            .collect();
+        let mut after = vec![0; rows.len()];
+        let mut vacant = Vec::new();
+        let mut start = 0;
+        for (i, &end) in self.ends.iter().enumerate() {
+            if let Some(&j) = wanted.get(&self.tags[start..end as usize]) {
+                after[j] = i as u32 + 1;
+            } else if !used[i + 1] {
+                vacant.push(i + 1);
+            }
+            start = end as usize;
+        }
+        let mut replacements = Vec::new();
+        let mut vacant = vacant.into_iter();
+        for (row, id) in rows.iter().zip(&mut after) {
+            if *id != 0 {
+                continue;
+            }
+            if let Some(slot) = vacant.next() {
+                replacements.push((slot, row));
+                *id = slot as u32;
+            } else {
+                self.tags.append_owned(row)?;
+                self.ends.append_owned(&[u32::try_from(self.tags.len())?])?;
+                *id = u32::try_from(self.len())?;
+            }
+        }
+        let mut before: Vec<u32> = (0..=self.len() as u32).collect();
+        if vacant.len() == 0
+            && replacements
+                .iter()
+                .all(|(i, row)| range(&self.ends, i - 1).is_some_and(|r| r.len() == row.len()))
+        {
+            for (slot, row) in replacements {
+                let at = range(&self.ends, slot - 1).context("missing class slot")?;
+                self.tags.edit()?[at].copy_from_slice(row);
+            }
+        } else {
+            // A merge or a different number of tags shifts class boundaries.
+            // Copy numeric rows once, without re-interning strings or pairs.
+            let mut tags = Vec::with_capacity(self.tags.len());
+            let mut ends = Vec::with_capacity(self.ends.len());
+            let mut replacements = replacements.into_iter().peekable();
+            // Fill holes from the tail. Sliding all later classes down would
+            // dirty millions of unrelated segment rows.
+            let mut slots = before.clone();
+            for id in vacant.rev() {
+                slots.swap_remove(id);
+            }
+            for (id, &source) in slots.iter().enumerate().skip(1) {
+                if let Some((_, row)) = replacements.next_if(|(slot, _)| *slot == id) {
+                    tags.extend_from_slice(row);
+                } else {
+                    tags.extend_from_slice(
+                        &self.tags
+                            [range(&self.ends, source as usize - 1).context("missing class")?],
+                    );
+                }
+                ends.push(u32::try_from(tags.len())?);
+                before[source as usize] = u32::try_from(ends.len())?;
+            }
+            for id in &mut after {
+                *id = before[*id as usize];
+            }
+            self.tags = tags.into();
+            self.ends = ends.into();
+        }
+        Ok((before, after))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,6 +334,34 @@ mod tests {
         tags.iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect()
+    }
+
+    #[test]
+    fn patched_classes_reuse_slots_and_remap_tail_rows_after_merges() {
+        let mut store = TagStore::default();
+        let original = ["A", "B", "C", "D", "E"].map(|v| facts(&[("name", v)]));
+        for row in &original {
+            store.add(row).unwrap();
+        }
+        store.finish();
+        let changed = facts(&[("name", "A"), ("maxspeed", "50")]);
+        let (before, after) = store
+            .patch_classes(
+                &[false, false, false, true, false, false],
+                &[changed.clone(), original[4].clone()],
+            )
+            .unwrap();
+        assert_eq!(store.len(), 3);
+        assert_eq!(store.get(before[3]).unwrap().to_owned(), original[2]);
+        assert_eq!(store.get(after[0]).unwrap().to_owned(), changed);
+        assert_eq!(store.get(after[1]).unwrap().to_owned(), original[4]);
+        let (_, added) = store
+            .patch_classes(&[false, true, true, true], &original[..2])
+            .unwrap();
+        assert_eq!(added, [4, 5]);
+        for (&id, row) in added.iter().zip(&original) {
+            assert_eq!(store.get(id).unwrap().to_owned(), *row);
+        }
     }
 
     #[test]

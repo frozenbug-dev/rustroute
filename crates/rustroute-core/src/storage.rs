@@ -6,6 +6,7 @@
 //! page and the small sections it decodes; [`Graph::verify`] checks every byte.
 mod old;
 
+use crate::table::Mapping;
 use crate::{
     ArcId, BarrierUse, Coord, Diagnostics, Graph, GraphBuilder, Mode, Segment, Vertex,
     cells::{Cells, Level, Overlay},
@@ -17,7 +18,6 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use bytemuck::Pod;
-use memmap2::Mmap;
 use rayon::prelude::*;
 use std::{
     fs::File,
@@ -110,7 +110,7 @@ pub(crate) struct Writer<'a> {
     out: BufWriter<&'a mut File>,
     at: u64,
     entries: Vec<Entry>,
-    previous: Option<Arc<Mmap>>,
+    previous: Option<Arc<Mapping>>,
     limit: u64,
     shared: u64,
     version: u32,
@@ -219,7 +219,7 @@ impl Writer<'_> {
 
 /// The sections of a mapped file.
 pub(crate) struct Sections {
-    map: Arc<Mmap>,
+    map: Arc<Mapping>,
     entries: Vec<Entry>,
 }
 
@@ -374,7 +374,7 @@ const BARRIERS: [Section; 4] = [
     Section::BarrierBytes,
 ];
 
-fn clone_pages(target: &File, previous: Option<&Path>, limit: u64) -> Result<Option<Arc<Mmap>>> {
+fn clone_pages(target: &File, previous: Option<&Path>, limit: u64) -> Result<Option<Arc<Mapping>>> {
     #[cfg(target_os = "linux")]
     if let Some(path) = previous {
         let source = File::open(path)?;

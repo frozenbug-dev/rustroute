@@ -5,6 +5,30 @@ use anyhow::Result;
 use reroute_engine::{Index, Keys, Kind, RULES, Snapshot};
 use rustroute_core::access::Tags;
 
+fn speed_edits(
+    old: &reroute_engine::Objects,
+    batch: &Changes,
+) -> Option<std::collections::BTreeMap<i64, rustroute_core::access::Facts>> {
+    if !batch.nodes.is_empty() || !batch.relations.is_empty() || batch.ways.is_empty() {
+        return None;
+    }
+    batch
+        .ways
+        .iter()
+        .map(|(&id, object)| {
+            let prior = old.get(&(Kind::Way, id))?;
+            let next = object.as_ref()?;
+            let unchanged = prior.refs == next.refs
+                && prior
+                    .tags
+                    .iter()
+                    .filter(|(k, _)| *k != "maxspeed")
+                    .eq(next.tags.iter().filter(|(k, _)| *k != "maxspeed"));
+            unchanged.then(|| (id, Tags(&next.tags()).facts()))
+        })
+        .collect()
+}
+
 impl Patch {
     pub(super) fn indexed(
         &mut self,
@@ -12,7 +36,8 @@ impl Patch {
         changes: &mut Changes,
         batch: Changes,
         import: &mut Import<'_>,
-    ) -> Result<()> {
+        previous: &mut rustroute_core::Graph,
+    ) -> Result<bool> {
         let edits = batch
             .entries()
             .map(|(k, _)| k)
@@ -23,6 +48,15 @@ impl Patch {
             changes,
         }
         .objects(&edits)?;
+        // Rejoin incomplete extracts so a missing reference on an edited road
+        // still fails before publication.
+        if previous.diagnostics().missing_refs == 0
+            && let Some(edits) = speed_edits(&old, &batch)
+            && previous.patch_speed_limits(&edits)?
+        {
+            changes.merge(batch);
+            return Ok(true);
+        }
         self.dirty.extend(batch.nodes.keys());
         for o in old.values().chain(batch.entries().filter_map(|(_, o)| o)) {
             self.dirty.extend(&o.refs);
@@ -97,6 +131,36 @@ impl Patch {
             bytes = idx.bytes_read,
             "read indexed source"
         );
-        Ok(())
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reroute_engine::{Object, Objects};
+
+    #[test]
+    fn speed_edits_require_unchanged_references_and_other_tags() {
+        let mut road = Object {
+            refs: vec![1, 2, 3],
+            tags: [("highway".into(), "primary".into())].into(),
+            ..Object::default()
+        };
+        let old = Objects::from([((Kind::Way, 7), road.clone())]);
+        let eligible = |way: &Object| {
+            let batch = Changes {
+                ways: [(7, Some(way.clone()))].into(),
+                ..Changes::default()
+            };
+            speed_edits(&old, &batch).is_some()
+        };
+        road.tags.insert("maxspeed".into(), "50".into());
+        assert!(eligible(&road));
+        road.refs.reverse();
+        assert!(!eligible(&road));
+        road.refs.reverse();
+        road.tags.insert("access".into(), "private".into());
+        assert!(!eligible(&road));
     }
 }

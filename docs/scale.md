@@ -227,3 +227,11 @@ The initial graph predates ferry support. Its PBF digest matched, but build rule
 A 16.761 m car route on the edited way kept identical geometry across all three graphs. The posted limits were 48, 10 and 20 km/h and the durations were 1,588, 7,542 and 3,772 ms. This checks the edited road only. These timings do not establish throughput for real replication batches.
 
 Exclusive graph space comes from Btrfs after each publication. Cumulative writes come from the process filesystem output counters, including scratch. Sampling every two seconds showed about 25 GiB of simultaneous unlinked scratch and up to 6.54 GiB of anonymous memory. Small final revisions still require substantial temporary I/O.
+
+### Updating speed limits in Europe
+
+With [mapped speed-limit updates](reroute-engine.md#updating-speed-limits), replaying the same two London edits from the original graph with the index already available took 48.14 s and 29.71 s including publication. The two revisions used 124 KiB and 120 KiB of exclusive Btrfs space. Process filesystem output counters recorded 21.1 MiB and 31.4 MiB of cumulative writes. Two-second sampling detected no allocated unlinked scratch and peaked at 1.61 GiB of anonymous memory. The memory limit and sort budget were unchanged.
+
+The second edit is the comparable one. Both runs reused the index. It previously took 205.32 s and wrote 66.25 GiB. Route geometry, durations, posted limits and guidance matched the earlier run for both edits. The mapped revisions retained the older base graph’s import diagnostics, including 318,069 conditional objects. The general updater had counted 318,191 under the newer importer. These are single runs on one way. Cache state affects timing and general edits can still need substantial scratch.
+
+On Romania, the second speed edit to way 1760 took 0.407 s with the managed index. The 20 ms sampler in `bench/updates.py` recorded 476 KiB of writes and no allocated unlinked scratch. A fresh Romania build matched the existing graph byte for byte. For the first edit, `bench/routing.py --compare` found no differences in route or matrix answers between the indexed update and the general `--scan` update.
