@@ -1,8 +1,7 @@
 {
   "pages": [
     "index",
-    "---Tutorials---",
-    "quick-start", "viewer",
+    "quick-start",
     "---How-to guides---",
     "serve", "customize", "optimizer", "trips", "live", "prediction",
     "---Reference---",

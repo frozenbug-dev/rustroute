@@ -20,4 +20,4 @@ The graph list comes from the servers: each one's `/health` names the graph it s
 
 Use `positron` or `liberty` for a hosted map without local street tiles. To show individual lanes, run `mise run data`, `mise run build` and `mise run serve` in a [reroute-styles checkout](https://github.com/frozenbug-dev/reroute-styles). Set `RUSTROUTE_TILES` to the Martin URL reachable from the browser, then choose `reroute-light`, `reroute-dark` or `rustile` and zoom to level 16.
 
-[Follow a route in the viewer](/viewer) or read [how lane guidance works](/lanes).
+[Follow a route in the viewer](/quick-start#see-the-route-on-a-map-optional) or read [how lane guidance works](/lanes).

@@ -1,5 +1,5 @@
 ---
-title: Your first walking route
+title: Get started
 description: Build a graph of Monaco and get turn-by-turn directions over HTTP.
 ---
 
@@ -30,7 +30,7 @@ docker run --rm --name monaco-router -p 127.0.0.1:8091:8091 -p 127.0.0.1:8090:80
   quay.io/frozenbug/rustroute serve out/monaco.rr --listen 0.0.0.0:8091
 ```
 
-Port 8091 serves the API. Port 8090 is reserved for the viewer in the next tutorial. Leave this terminal running. In your second terminal, check which graph the server opened.
+Port 8091 serves the API. Port 8090 is reserved for the optional map viewer. Leave this terminal running. In your second terminal, check that the server is ready.
 
 ```sh
 curl -sS http://localhost:8091/health
@@ -54,8 +54,22 @@ curl -sS http://localhost:8091/route -d '{
 
 Find `distance_mm` and divide it by 1,000 to get metres. Divide `duration_ms` by 60,000 to get minutes. Read the first `instruction` in `legs[0].steps`. That's where the walk begins. The exact instructions can change as the map changes.
 
-## 5. Try a different mode
+## See the route on a map (optional)
 
-Repeat the request with `"mode": "bike"`. Compare the first instruction and the duration. Both requests used the same graph, but a cyclist can use different roads and travels at a different speed.
+Leave the server running. In your second terminal, start the viewer. It shares the router's network and uses a hosted base map.
 
-Keep the server running for [the map tutorial](/viewer). When you're finished, press Ctrl+C in the server terminal. Next time you can start at step 3.
+```sh
+docker run --rm --network container:monaco-router \
+  -e RUSTROUTE_SERVE=http://127.0.0.1:8091 \
+  -e RUSTROUTE_PUBLIC_API=http://localhost:8091 \
+  -e RUSTROUTE_BASE=positron quay.io/frozenbug/rustroute-viewer
+```
+
+Open [the Monaco walk](http://localhost:8090/?graph=monaco&mode=walk&a=7.4212,43.7379&b=7.4281,43.7412). The link uses the same two points as your API request. Select cycling to see how the path and travel time change when you switch modes.
+
+## Where to go next
+
+- [Serve your own region](/serve) using a different OpenStreetMap extract.
+- [Explore the route response](/reference) to use the geometry and directions in your app.
+
+When you're finished, press Ctrl+C in the viewer terminal first, then in the server terminal. Next time you can reuse the graph and start at step 3.
