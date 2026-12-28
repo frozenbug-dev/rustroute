@@ -1437,9 +1437,18 @@ fn turn_cut(bend: f64) -> f64 {
 /// Where the curve at each joint starts and ends along the line, which is `total` metres long.
 /// `spans` has the end of the strip before each joint and the start of the one after it.
 fn curves(joints: &[Joint], spans: &[(f64, f64)], total: f64) -> Vec<Option<(f64, f64)>> {
-    // A curve between drawn lanes may run past a mere bend beside it, and takes its place.
-    let bends = |j: usize| joints[j].2.is_none() && spans[j].1 - spans[j].0 < 0.05;
+    // A small bend split by a footway leaves a gap between the offset
+    // endpoints even when the lane continues. Let the taper span it.
+    let bends = |j: usize, taper_angle: f64| {
+        let gap = spans[j].1 - spans[j].0;
+        joints[j].2.is_none()
+            && (gap < 0.05 || (taper_angle < 5. && joints[j].1 < 5. && gap < 0.25))
+    };
     let mut curves: Vec<Option<(f64, f64)>> = vec![None; joints.len()];
+    let mut previous = 0.;
+    let mut upcoming = (0..joints.len())
+        .filter(|&j| joints[j].2.is_some())
+        .peekable();
     for tapers in [true, false] {
         for (j, &(_, bend, cut)) in joints.iter().enumerate() {
             if cut.is_some() != tapers {
@@ -1449,7 +1458,7 @@ fn curves(joints: &[Joint], spans: &[(f64, f64)], total: f64) -> Vec<Option<(f64
             // Even without a step the two lines can miss each other by a little.
             let want = cut.map_or([round; 2], |c| c.map(|c| c.max(1.)));
             let (s0, s1) = spans[j];
-            let blocks = |&k: &usize| !tapers || !bends(k);
+            let blocks = |&k: &usize| !tapers || !bends(k, bend);
             let before = (0..j).rev().find(blocks).map_or(s0, |k| match curves[k] {
                 Some((_, to)) if !tapers && joints[k].2.is_some() => s0 - to,
                 _ => (s0 - spans[k].1) / 2.,
@@ -1461,13 +1470,28 @@ fn curves(joints: &[Joint], spans: &[(f64, f64)], total: f64) -> Vec<Option<(f64
                         Some((from, _)) if !tapers && joints[k].2.is_some() => from - s1,
                         _ => (spans[k].0 - s1) / 2.,
                     });
-            if !tapers && (before < 0. || after < 0.) {
-                continue;
+            let (mut before, mut after) = (before, after);
+            if !tapers {
+                // A taper can span several bends. Only round the portions
+                // left between consecutive tapers.
+                while let Some(k) = upcoming.next_if(|&k| k < j) {
+                    if let Some((_, end)) = curves[k] {
+                        previous = end;
+                    }
+                }
+                before = before.min(s0 - previous);
+                if let Some(&k) = upcoming.peek()
+                    && let Some((start, _)) = curves[k]
+                {
+                    after = after.min(start - s1);
+                }
+                if before < 0. || after < 0. {
+                    continue;
+                }
             }
-            curves[j] = Some((
-                s0 - want[0].min(before.max(0.)),
-                s1 + want[1].min(after.max(0.)),
-            ));
+            let from = s0 - want[0].min(before.max(0.));
+            let to = s1 + want[1].min(after.max(0.));
+            curves[j] = Some((from, to));
         }
     }
     curves
@@ -1565,6 +1589,23 @@ fn join(parts: Vec<Vec<[f64; 2]>>, cuts: &[Option<[f64; 2]>]) -> Vec<[f64; 2]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn widening_taper_spans_small_bends_at_a_crossing() {
+        // Two short graph segments before the extra lane on Avram Iancu.
+        // Their offset ends miss by centimetres. Neither needs its own curve.
+        let joints = [(1, 2.1, None), (3, 2.5, None), (5, 0.1, Some([6.5; 2]))];
+        let spans = [(10., 10.12), (14.95, 15.09), (16., 17.625)];
+        assert_eq!(
+            curves(&joints, &spans, 40.),
+            vec![None, None, Some((9.5, 24.125))]
+        );
+
+        // At a fork the bend marks where the branch turns away.
+        let mut fork = joints;
+        fork[2].1 = 8.;
+        assert!(curves(&fork, &spans, 40.)[2].unwrap().0 > 15.);
+    }
 
     #[test]
     fn join_bridges_a_lane_shift_without_folding_back() {

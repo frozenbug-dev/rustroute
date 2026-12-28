@@ -328,6 +328,9 @@ pub(super) fn tapers(
     let trunk = taper.min(MOST * length(&line(single.at)?));
     let limit = MOST * length(&own);
     let mut branch = clear.min(limit);
+    if let Some(end) = dropped_lane_cut(&single, &branches, at, &own) {
+        branch = branch.min(end.max(trunk));
+    }
     if branches.len() == 2
         && single.section.oneway().is_none()
         && branches.iter().all(|(a, _)| {
@@ -350,6 +353,34 @@ pub(super) fn tapers(
     } else {
         [branch, trunk]
     })
+}
+
+/// At a one-way fork with a disappearing middle lane, the outside
+/// groups already have their own lanes. Where the branch straightens,
+/// settle half a lane width before the bend to clear the inside divider.
+fn dropped_lane_cut(
+    single: &Arm,
+    branches: &[(Arm, Range<usize>)],
+    at: usize,
+    axis: &[[f64; 2]],
+) -> Option<f64> {
+    let [_, p, q, ..] = axis else { return None };
+    single.section.oneway()?;
+    if branches.len() != 2
+        || branches
+            .iter()
+            .any(|(arm, _)| arm.section.oneway().is_none())
+        || branches.iter().map(|(a, _)| travel_lanes(a)).sum::<usize>() >= travel_lanes(single)
+    {
+        return None;
+    }
+    let arm = &branches[at].0;
+    let next = (q[1] - p[1]).atan2(q[0] - p[0]);
+    if bend(single.bearing, next) >= bend(single.bearing, arm.bearing) {
+        return None;
+    }
+    let lane = arm.section.parts.iter().find(|p| p.strip.travel())?;
+    Some(p[0].hypot(p[1]) - lane.width / 2.)
 }
 
 /// A mapped carriageway can fan out from a shared node before running
@@ -523,6 +554,38 @@ mod tests {
             &[(&[0, 2], THREE), (&[1, 2], TWO), (&[3, 2], reversed)],
         );
         assert_eq!(share(&g, 1, 2), (false, 1, 2));
+    }
+
+    #[test]
+    fn dropping_the_middle_lane_at_stefan_cel_mare() {
+        // Only the left branch straightens at its first bend. The right
+        // branch continues peeling away and must keep the longer approach.
+        let points = [
+            [-13.5, 0.],
+            [0., 0.],
+            [12.4, 2.],
+            [58., 7.],
+            [6., -0.5],
+            [42., -9.],
+        ];
+        let g = network(
+            &points,
+            &[(&[0, 1], FIVE), (&[1, 2, 3], TWO), (&[1, 4, 5], TWO)],
+        );
+        let mut streets = Streets::new(&g);
+        let mut divided = Divided::default();
+        let mut cut = |id| {
+            tapers(
+                &mut streets,
+                &mut divided,
+                VertexId(1),
+                SegmentId(0),
+                SegmentId(id),
+            )
+            .unwrap()[1]
+        };
+        assert!((cut(1) + 1.75 - 12.4_f64.hypot(2.)).abs() < 0.05);
+        assert!(cut(2) > 15.);
     }
 
     #[test]
