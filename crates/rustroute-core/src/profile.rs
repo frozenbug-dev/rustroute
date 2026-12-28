@@ -430,10 +430,9 @@ impl Program {
     pub(super) fn class(&self, facts: FactsRef<'_>) -> u64 {
         let mut mask = 0;
         for test in &self.tests {
-            let matched = test.field.value(facts).map_or_else(
-                || test.values.is_empty(),
-                |v| test.values.iter().any(|s| s == v),
-            );
+            let matched = test.field.value(facts).map_or(test.values.is_empty(), |v| {
+                test.values.iter().any(|s| s == v)
+            });
             if matched {
                 mask |= test.mask;
             }
