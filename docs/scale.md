@@ -47,7 +47,7 @@ Two synthetic edits were applied separately to the same 339.92 MiB Romania graph
 | Speed | 5.09 s | 13.83 s | 4.86 MiB | 1.90 GiB | 1.19 GiB |
 | Road insertion | 5.16 s | 13.73 s | 8.98 MiB | 1.88 GiB | 1.25 GiB |
 
-Exclusive space is the new RR file's unshared extents from `btrfs filesystem du`, excluding the source, journal, temporary tables and metadata. Peak RSS from GNU time includes mapped pages. The updater scans the compressed PBF for dependencies, joins only changed ways and their affected neighbours, and reconstructs global tables including connectivity, bounds and spatial indexes. Reusing the partition saves pricing work. A disconnected addition or an empty or overfull cell can trigger full repartitioning. Changes to restriction histories or repeated signals can require repricing every cell. Large edits, deletions and changes that shift section offsets can still rewrite most pages. Filesystems without Linux reflinks store full copies.
+Exclusive space is the new RR file's unshared extents from `btrfs filesystem du`, excluding the source, journal, temporary tables and metadata. Peak RSS from GNU time includes mapped pages. The scan-based updater reads the compressed PBF for dependencies, joins only changed ways and their affected neighbours, and reconstructs global tables including connectivity, bounds and spatial indexes. Reusing the partition saves pricing work. A disconnected addition or an empty or overfull cell can trigger full repartitioning. Changes to restriction histories or repeated signals can require repricing every cell. Large edits, deletions and changes that shift section offsets can still rewrite most pages. Filesystems without Linux reflinks store full copies.
 
 Replaying the two edits in sequence used about 283 MiB of simultaneously allocated unlinked scratch files per update, sampled from open descriptors on Linux. The kernel charged about 288 and 292 MiB of writes to the two processes. Reserve scratch space separately from the retained graphs.
 
@@ -196,3 +196,17 @@ curl -fL -o data/in/germany.osm.pbf https://download.geofabrik.de/europe/germany
 target/release/rustroute validate data/out/germany.rr       # includes "capacity"
 target/release/rustroute route data/out/germany.rr --from 13.3777,52.5163 --to 11.5755,48.1374 --mode car --connected
 ```
+
+### Indexed source updates
+
+In a second run on the same Romania extract (336,010,569 bytes), the speed edit to way 1760 produced byte-identical RR files with a sequential scan, both index layouts and the shared source store. These are individual warm runs on Linux with Btrfs, using a 256 MiB sort budget. Index size includes the routing rule subset. Temporary writes count compressed sort runs only. The graph update times include validation and publication.
+
+| Source lookup | Index bytes | Index build | Temporary writes | PBF bytes fetched by update | Graph update | Peak RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| Sequential | 0 | — | — | Three passes | 4.95 s | 1.77 GiB |
+| Exact | 59,063,174 | 11.07 s | 55,246,534 | 2,932,181 | 1.72 s | 1.22 GiB |
+| Groups of 16 | 35,507,481 | 10.05 s | 46,531,648 | 7,813,111 | 1.81 s | 1.22 GiB |
+
+The grouped index saved 40% of the exact index size for 90 ms more on this edit. Exact lookup read 25 of 5,822 PBF data blocks. Grouped lookup read 40. These figures count source reads by the process, including any repeated blocks, independently of the OS page cache. Broad edits can touch many more blocks. [Build an index](reroute-engine.md) and pass `--index PATH` to the replay benchmark to measure your own feed.
+
+A separate `impact` export for the same edit reached 14 affected IDs and required 46,047 objects per side after expanding all relation members. Limiting member expansion to multipolygon and boundary relations kept all 14 affected IDs and reduced the result to 18 objects per side. Tile consumers should select relation types according to their style. Europe and planet throughput and long-term replication storage remain unmeasured.

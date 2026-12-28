@@ -36,6 +36,7 @@ must_use_candidate = "allow"
 many_single_char_names = "allow"
 
 [workspace.dependencies]
+reroute-engine = { path = "crates/reroute-engine" }
 rustroute-core = { path = "crates/rustroute-core" }
 rustroute-osm = { path = "crates/rustroute-osm" }
 

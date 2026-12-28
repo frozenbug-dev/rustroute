@@ -1,0 +1,62 @@
+# reroute-engine
+
+The experimental Rust library and CLI in [crates/reroute-engine](../crates/reroute-engine) let several consumers use one immutable OSM PBF, a compressed lookup index and an optional shared replication store. Ordinary rustroute builds and queries need none of these extra files.
+
+## Index an extract once
+
+```sh
+cargo build --release --locked -p reroute-engine -p rustroute-cli
+export PATH="$PWD/target/release:$PATH"
+base=data/in/romania.osm.pbf
+idx=data/out/romania.idx
+reroute-engine index "$base" "$idx" --sort-mib 256
+reroute-engine verify "$base" "$idx"
+reroute-engine probe "$base" "$idx" 6193443330 10699211811 10699211812 255848765
+```
+
+Use a new output path. Indexing hashes the PBF, records block offsets and ID ranges, sorts typed child-to-parent pairs and compresses the deduplicated delta-coded postings in independent pages. It retains a small subset of source objects for global access, restriction and connectivity checks. The sort can spill compressed runs beside the index. The sort budget excludes PBF decoding, rule objects and directory metadata. The Docker image also contains the CLI at `/reroute-engine`.
+
+Exact postings are the default. Add `--group 16` to save disk by sharing candidate parents between nearby node IDs. The engine reads the candidates and checks actual membership, so results stay exact. See the [Romania comparison](scale.md#indexed-source-updates). `probe` prints parent count, compressed PBF bytes fetched, blocks read and elapsed time as JSON.
+
+Keep the PBF immutable. Opening checks its size and modification time. Reads verify the directory and touched blocks by CRC. The graph updater checks the index’s original SHA-256 against the published graph. Use `verify` to hash the entire source and check every posting page after transfer or suspected damage. If the file’s modification time changed, build a new index. Overlapping ranges in unsorted inputs and geographically scattered edits can still require reading most blocks.
+
+## Update one graph
+
+For an existing [graph store](serve.md#graph-updates), add the index to the usual update. Replace the sample sequence and source with the next sequence and matching provider for your extract.
+
+```sh
+graphs=data/out/romania-store
+rustroute graph --store "$graphs" update 101.osc.gz --base "$base" --index "$idx" --source romania --sequence 101
+```
+
+This keeps the graph’s existing compact journal, rollback and hot swap. Both [catch-up](../examples/updates/catch_up.py) and [the replay benchmark](../bench/updates.py) accept `--index`. Omitting it uses the original full scan.
+
+## Share a source checkpoint
+
+Use this workflow from the initial publication when several consumers need the same changes. Use separate directories for graph and source state. The example assumes sequence 100 in both the PBF and the published graph.
+
+```sh
+src=data/out/romania-source
+reroute-engine init "$base" "$idx" "$src" --source romania --sequence 100
+reroute-engine checkpoint "$src" routing 100
+reroute-engine apply "$src" 101.osc.gz --source romania --sequence 101
+rustroute graph --store "$graphs" update 101.osc.gz --base "$base" --index "$idx" --source-store "$src" --source romania --sequence 101
+reroute-engine checkpoint "$src" routing 101
+reroute-engine status "$src"
+```
+
+Use the same file bytes for both commands. The source cursor and output publication are independent. If graph publication fails, keep the input file, correct the failure and retry the same sequence. An identical retry is safe. A conflicting retry or a gap fails. The graph verifies the previous source overlay against its own fingerprint and skips its private journal in this mode. Keep passing `--source-store` on subsequent updates.
+
+Only the current and previous source revisions are retained. Register each consumer with `checkpoint` before advancing the feed and acknowledge only durable output. A lagging checkpoint blocks the next source publication. After a graph rollback, move its checkpoint back too before advancing the feed. Reapply the current batch to catch up. Use `release "$src" NAME` to remove a retired consumer. A consumer that loses its required history needs a fresh matching publication.
+
+The writer merges equal-sized runs of batches, syncs new immutable files, atomically replaces the manifest and collects obsolete runs. Readers materialize a snapshot under a shared lock. Pass `--max-mib N` on each `reroute-engine apply` to cap the logical bytes of retained and staged compressed runs together. A merge that would exceed that limit leaves the previous cursor active. Budget separately for the manifest, original extract, index, temporary sort files and graph store. Reserve the source directory for the engine, which removes abandoned staging files and unreferenced runs on subsequent updates. Source compaction and queries currently materialize changes in RAM. Watch unique modified object count and memory as the feed ages. To rebase, build a fresh index, source directory and graph from a matching newer extract and publish the verified graph. Keep the old source available until rollback is no longer needed.
+
+## Geometry for downstream consumers
+
+```sh
+reroute-engine impact "$base" "$idx" "$src" 101.osc.gz --limit 100000 > impact.json
+```
+
+Run this while 101 is current. The result includes affected typed IDs, both old and new parent chains, ordered members, tags and the child objects needed to reconstruct geometry. Absent IDs distinguish missing data from objects with empty tags. Coordinates are E7 integers, with optional original nanodegrees in `precise_lat_lon` for finer inputs. Repeat `--relation-type` to expand members only for selected relation types, for example `--relation-type multipolygon --relation-type boundary`. All affected parent IDs are still reported. The object limit guards recursive expansion. The command fails if the limit is exceeded.
+
+This is input for tile invalidation. It does not generate tiles. A renderer still needs to expand style-dependent neighbours, cover old and new buffered footprints, regenerate affected tiles and remove tiles that became empty. Feed selection, extract clipping and scheduling remain the operator’s responsibility.

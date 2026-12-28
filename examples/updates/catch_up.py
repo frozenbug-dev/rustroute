@@ -19,6 +19,7 @@ def main():
     parser.add_argument("--limit", type=int, default=1, help="maximum sequences to apply")
     parser.add_argument("--max-mib", type=int, help="logical graph store budget")
     parser.add_argument("--tmp-dir", type=Path)
+    parser.add_argument("--index", type=Path, help="reroute-engine index for the base")
     args = parser.parse_args()
     if urllib.parse.urlsplit(args.source).scheme not in {"https", "file"}:
         parser.error("use an HTTPS feed or a file:// mirror")
@@ -62,7 +63,8 @@ def main():
                 raise ValueError(f"invalid state for sequence {seq}")
             with fetch(stem + ".osc.gz") as response, batch.open("wb") as out:
                 shutil.copyfileobj(response, out)
-            subprocess.run([*command, "update", batch, "--base", args.base,
+            extra = ["--index", args.index] if args.index else []
+            subprocess.run([*command, "update", batch, "--base", args.base, *extra,
                             "--source", args.source, "--sequence", str(seq), "--tmp-dir", tmp],
                            check=True)
             batch.unlink()

@@ -54,6 +54,12 @@ struct Update {
     /// The original, unchanged PBF from which the initial graph was built.
     #[arg(long)]
     base: PathBuf,
+    /// Optional reroute-engine index for this immutable PBF.
+    #[arg(long)]
+    index: Option<PathBuf>,
+    /// Use the shared source revision published by reroute-engine apply.
+    #[arg(long, requires = "index")]
+    source_store: Option<PathBuf>,
     #[arg(long)]
     source: String,
     #[arg(long)]
@@ -71,6 +77,8 @@ struct Root {
     id: u64,
     base: String,
     batch: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    shared: bool,
     hash: String,
     source: Option<String>,
     sequence: Option<u64>,
@@ -348,7 +356,7 @@ pub(super) fn run(args: Args) -> Result<()> {
                 .and_then(|m| m.previous.clone())
                 .context("no previous graph")?;
             previous.open(dir, number)?;
-            if previous.batch.is_some() {
+            if previous.batch.is_some() && !previous.shared {
                 Changes::load(&journal(dir, previous.id))?
                     .verify(&previous.base, &previous.hash)?;
             }
@@ -386,6 +394,7 @@ pub(super) fn run(args: Args) -> Result<()> {
                 id: number,
                 base: hash.clone(),
                 batch: None,
+                shared: false,
                 hash,
                 source,
                 sequence,
@@ -422,7 +431,10 @@ impl Update {
         change: File,
     ) -> Result<Root> {
         let root = &manifest.active;
-        let mut changes = if root.batch.is_some() {
+        let mut changes = if let Some(store) = &self.source_store {
+            reroute_engine::Store::before(store, &root.base, &self.source, self.sequence, &digest)?
+        } else if root.batch.is_some() {
+            ensure!(!root.shared, "previous graph requires --source-store");
             Changes::load(&journal(dir, root.id))?
         } else {
             Changes::default()
@@ -444,27 +456,35 @@ impl Update {
             temp_dir: scratch.path(),
             strict: self.strict,
         };
-        let graph = rustroute_osm::update(
+        let graph = rustroute_osm::update_with_index(
             &self.base,
+            self.index.as_deref(),
             &root.base,
             revision.graph,
             &mut changes,
             batch,
             &options,
         )?;
-        let mut tmp = stage(dir)?;
-        changes.save(Limited {
-            file: tmp.as_file_mut(),
-            remaining: budget.remaining(dir)?,
-        })?;
-        tmp.as_file().sync_all()?;
+        let journal_file = if self.source_store.is_none() {
+            let mut tmp = stage(dir)?;
+            changes.save(Limited {
+                file: tmp.as_file_mut(),
+                remaining: budget.remaining(dir)?,
+            })?;
+            tmp.as_file().sync_all()?;
+            Some(tmp)
+        } else {
+            None
+        };
         let output = path(dir, number);
         let limit = budget.remaining(dir)?;
         ensure!(!output.try_exists()?, "graph output already exists");
         graph.save_revision(&output, Some(&path(dir, root.id)), limit)?;
         drop(graph);
         let hash = Graph::verify(&output)?.source_sha256();
-        tmp.persist_noclobber(journal(dir, number))?;
+        if let Some(tmp) = journal_file {
+            tmp.persist_noclobber(journal(dir, number))?;
+        }
         Ok(Root {
             id: number,
             hash,
@@ -472,6 +492,7 @@ impl Update {
             source: Some(self.source.clone()),
             sequence: Some(self.sequence),
             batch: Some(digest),
+            shared: self.source_store.is_some(),
         })
     }
 }

@@ -438,6 +438,32 @@ fn patch_matches_independent_full_snapshot() {
         &options,
     )
     .unwrap();
+    for group in [1, 16] {
+        let index = dir.join(format!("{group}.idx"));
+        reroute_engine::Index::build(
+            Path::new(INPUT),
+            &index,
+            1024,
+            group,
+            reroute_engine::RULES,
+            reroute_engine::rules,
+        )
+        .unwrap();
+        let original = import(dir, 128);
+        let mut changes = Changes::default();
+        let patched = rustroute_osm::update_with_index(
+            Path::new(INPUT),
+            Some(&index),
+            &original.source_sha256(),
+            original,
+            &mut changes,
+            Changes::read(&path).unwrap(),
+            &options,
+        )
+        .unwrap();
+        assert_eq!(network(&patched), network(&reference));
+        assert_eq!(patched.diagnostics(), reference.diagnostics());
+    }
     let original = import(dir, 128);
     let base = original.source_sha256();
     let mut changes = Changes::default();
@@ -472,5 +498,80 @@ fn patch_matches_independent_full_snapshot() {
             .vertices()
             .iter()
             .any(|v| v.node == 27 || v.node == 300)
+    );
+}
+
+#[test]
+fn shared_source_update_and_rollback() {
+    use reroute_engine::{Index, RULES, Store, rules};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let source = dir.join("shared");
+    let graph = dir.join("graph");
+    let index = dir.join("base.idx");
+    Index::build(Path::new(INPUT), &index, 1024, 1, RULES, rules).unwrap();
+    Store::init(
+        &source,
+        &Index::open(Path::new(INPUT), &index).unwrap(),
+        "local".into(),
+        0,
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_rustroute"))
+            .args(["graph", "--store"])
+            .arg(&graph)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let base = dir.join("base.rr");
+    import(dir, 128).save(&base).unwrap();
+    run(&[
+        "publish",
+        base.to_str().unwrap(),
+        "--source",
+        "local",
+        "--sequence",
+        "0",
+    ]);
+    let edit = dir.join("batch.osc");
+    for n in [1, 2] {
+        fs::write(&edit,format!(r#"<osmChange version="0.6"><modify><node id="3" lat="0.00{}" lon="0.001"/></modify></osmChange>"#,n+2)).unwrap();
+        Store::apply(&source, "local", n, &edit).unwrap();
+        let apply = || {
+            run(&[
+                "update",
+                edit.to_str().unwrap(),
+                "--base",
+                INPUT,
+                "--index",
+                index.to_str().unwrap(),
+                "--source-store",
+                source.to_str().unwrap(),
+                "--sequence",
+                &n.to_string(),
+                "--source",
+                "local",
+            ])
+        };
+        let next = apply();
+        assert_eq!(next["active"]["sequence"], n);
+        assert_eq!(next, apply());
+        assert_eq!(run(&["rollback"])["active"]["sequence"], n - 1);
+        assert_eq!(apply()["active"]["sequence"], n);
+    }
+    assert!(
+        fs::read_dir(graph).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".gz"))
     );
 }

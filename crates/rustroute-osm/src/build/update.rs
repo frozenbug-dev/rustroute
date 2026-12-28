@@ -1,5 +1,5 @@
-//! Use the original compressed PBF as the source index. Repeated sequential passes trade
-//! CPU for disk space. Only affected references go through either external sort.
+//! Use the compressed PBF with either indexed lookups or sequential scans.
+//! Only affected references go through either external sort.
 use super::{
     BuildOptions, Fingerprinted, Import, Sort, SpillStats, join, members, restriction, segments,
 };
@@ -131,15 +131,15 @@ fn affected(
     Ok(dirty)
 }
 
-struct Patch {
+pub(super) struct Patch {
     blocks: Blocks,
-    dirty: HashSet<i64>,
-    recut: HashSet<i64>,
-    needed: HashSet<i64>,
+    pub(super) dirty: HashSet<i64>,
+    pub(super) recut: HashSet<i64>,
+    pub(super) needed: HashSet<i64>,
 }
 
 impl Patch {
-    fn way(
+    pub(super) fn way(
         &mut self,
         import: &mut Import<'_>,
         id: i64,
@@ -242,20 +242,30 @@ pub fn update(
     batch: Changes,
     options: &BuildOptions<'_>,
 ) -> Result<Graph> {
+    update_with_index(path, None, base, previous, changes, batch, options)
+}
+
+/// An index is optional so that existing installations can keep using the scan.
+pub fn update_with_index(
+    path: &Path,
+    index: Option<&Path>,
+    base: &str,
+    previous: Graph,
+    changes: &mut Changes,
+    batch: Changes,
+    options: &BuildOptions<'_>,
+) -> Result<Graph> {
     ensure!(
         matches!(previous.format_version(), 4 | 5) && options.sort_bytes >= 128,
         "updates require RR v4 or v5 and a valid sort budget"
     );
     changes.verify(base, &previous.source_sha256())?;
-    let mut file = File::open(path)?;
-    let mut blocks = Blocks::default();
     let mut patch = Patch {
-        dirty: affected(&mut file, base, changes, &batch, &mut blocks)?,
-        blocks,
+        dirty: HashSet::new(),
+        blocks: Blocks::default(),
         recut: batch.ways.keys().copied().collect(),
         needed: HashSet::new(),
     };
-    changes.merge(batch);
     let dir = tempfile::tempdir_in(options.temp_dir)?;
     let sort = options.sort_bytes / 2;
     let mut import = Import {
@@ -265,8 +275,20 @@ pub fn update(
         restrictions: vec![],
         stats: SpillStats::default(),
     };
-    patch.roads(&mut file, changes, &mut import)?;
-    patch.nodes(&mut file, changes, &mut import)?;
+    if let Some(index) = index {
+        let mut idx = reroute_engine::Index::open(path, index)?;
+        ensure!(
+            idx.source() == base,
+            "source index does not match the published graph"
+        );
+        patch.indexed(&mut idx, changes, batch, &mut import)?;
+    } else {
+        let mut file = File::open(path)?;
+        patch.dirty = affected(&mut file, base, changes, &batch, &mut patch.blocks)?;
+        changes.merge(batch);
+        patch.roads(&mut file, changes, &mut import)?;
+        patch.nodes(&mut file, changes, &mut import)?;
+    }
     let Import {
         nodes,
         mut builder,

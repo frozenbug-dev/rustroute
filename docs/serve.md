@@ -39,7 +39,7 @@ curl -s localhost:8091/health
 
 The updater accepts plain or gzip-compressed XML. It checks the source label, next sequence, original PBF digest and journal identity. Repeating the current sequence with identical input bytes does nothing. Gaps, conflicting duplicates, malformed documents and missing node references on recut roads fail before publication. `--strict` also rejects nonzero import diagnostics, including existing unresolved restrictions. A previously incomplete base can retain its original missing-reference count. Start with complete extracts where possible.
 
-For automatic catch-up, use the replication root URL itself as the source label at publication. [The catch-up example](../examples/updates/catch_up.py) reads a standard numbered HTTPS or local `file://` mirror, checks state files and downloads one batch at a time. It stops at the observed head or the requested limit. Run it again to resume. Each sequence incurs a source scan, so measure whether updates can keep up with the feed.
+For automatic catch-up, use the replication root URL itself as the source label at publication. [The catch-up example](../examples/updates/catch_up.py) reads a standard numbered HTTPS or local `file://` mirror, checks state files and downloads one batch at a time. It stops at the observed head or the requested limit. Run it again to resume. Pass `--index PATH` to use a [reroute-engine index](reroute-engine.md) and skip the full source scan. The same guide covers sharing replication state between consumers.
 
 ```sh
 python3 examples/updates/catch_up.py "$store" data/in/romania.osm.pbf "$REPLICATION_URL" --limit 24

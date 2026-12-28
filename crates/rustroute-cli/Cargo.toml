@@ -11,6 +11,7 @@ name = "rustroute"
 path = "src/main.rs"
 
 [dependencies]
+reroute-engine.workspace = true
 jiff.workspace = true
 self_cell.workspace = true
 sha2.workspace = true

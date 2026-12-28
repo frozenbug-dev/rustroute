@@ -16,31 +16,47 @@ use std::{
     path::Path,
 };
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Changes {
-    pub(crate) nodes: BTreeMap<i64, Option<Object>>,
-    pub(crate) ways: BTreeMap<i64, Option<Object>>,
-    pub(crate) relations: BTreeMap<i64, Option<Object>>,
+    pub nodes: BTreeMap<i64, Option<Object>>,
+    pub ways: BTreeMap<i64, Option<Object>>,
+    pub relations: BTreeMap<i64, Option<Object>>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-pub(crate) struct Object {
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Object {
+    /// OSM object version when the extract or diff provides one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<i32>,
+    /// Original nanodegrees only when E7 would lose source precision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precise_lat_lon: Option<[i64; 2]>,
+    /// Latitude in 1e-7 degrees.
     pub lat: i32,
+    /// Longitude in 1e-7 degrees.
     pub lon: i32,
     pub refs: Vec<i64>,
     pub members: Vec<(String, String, i64)>,
-    tags: BTreeMap<String, String>,
+    pub tags: BTreeMap<String, String>,
 }
 
 impl Object {
-    pub(crate) fn tags(&self) -> Vec<(&str, &str)> {
+    pub(crate) fn coordinates(&mut self, lat: i64, lon: i64) {
+        self.lat = (lat / 100) as i32;
+        self.lon = (lon / 100) as i32;
+        if lat % 100 != 0 || lon % 100 != 0 {
+            self.precise_lat_lon = Some([lat, lon]);
+        }
+    }
+
+    pub fn tags(&self) -> Vec<(&str, &str)> {
         self.tags
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect()
     }
 
-    pub(crate) fn members(&self) -> impl Iterator<Item = (Option<&str>, RelMemberType, i64)> {
+    pub fn members(&self) -> impl Iterator<Item = (Option<&str>, RelMemberType, i64)> {
         self.members.iter().map(|(role, kind, id)| {
             let kind = match kind.as_str() {
                 "node" => RelMemberType::Node,
@@ -59,10 +75,10 @@ fn attr(e: &BytesStart<'_>, key: &str) -> Result<String> {
         .into_owned())
 }
 
-fn coordinate(e: &BytesStart<'_>, key: &str, max: f64) -> Result<i32> {
+fn coordinate(e: &BytesStart<'_>, key: &str, max: f64) -> Result<i64> {
     let n: f64 = attr(e, key)?.parse()?;
     ensure!(n.abs() <= max, "invalid {key}");
-    Ok((n * 1e7).round() as i32)
+    Ok((n * 1e9).round() as i64)
 }
 
 fn child(obj: &mut Object, kind: &str, e: &BytesStart<'_>) -> Result<()> {
@@ -90,7 +106,7 @@ fn child(obj: &mut Object, kind: &str, e: &BytesStart<'_>) -> Result<()> {
 }
 
 impl Changes {
-    pub(crate) fn fingerprint(&self, base: &str) -> Result<[u8; 32]> {
+    pub fn fingerprint(&self, base: &str) -> Result<[u8; 32]> {
         let mut hash = Sha256::new();
         hash.update(base);
         serde_json::to_writer(&mut hash, self)?;
@@ -167,9 +183,16 @@ impl Changes {
                             id = attr(&e, "id")?.parse()?;
                             ensure!(id > 0, "expected a positive OSM ID");
                             object = Object::default();
+                            if e.try_get_attribute("version")?.is_some() {
+                                let version = attr(&e, "version")?.parse()?;
+                                ensure!(version > 0, "invalid version");
+                                object.version = Some(version);
+                            }
                             if name.as_ref() == "node" && stack[1] != "delete" {
-                                object.lat = coordinate(&e, "lat", 90.)?;
-                                object.lon = coordinate(&e, "lon", 180.)?;
+                                object.coordinates(
+                                    coordinate(&e, "lat", 90.)?,
+                                    coordinate(&e, "lon", 180.)?,
+                                );
                             }
                         }
                         (3, _) => child(&mut object, &stack[2], &e)?,
@@ -188,6 +211,12 @@ impl Changes {
                             stack[1] == "delete" || stack[2] != "way" || object.refs.len() >= 2,
                             "way {id} needs its complete node list"
                         );
+                        if let (Some(next), Some(Some(last))) = (object.version, map.get(&id)) {
+                            ensure!(
+                                last.version.is_none_or(|v| v < next),
+                                "stale object version"
+                            );
+                        }
                         map.insert(
                             id,
                             (stack[1] != "delete").then(|| std::mem::take(&mut object)),
@@ -205,7 +234,7 @@ impl Changes {
         Ok(changes)
     }
 
-    pub(crate) fn merge(&mut self, next: Self) {
+    pub fn merge(&mut self, next: Self) {
         self.nodes.extend(next.nodes);
         self.ways.extend(next.ways);
         self.relations.extend(next.relations);

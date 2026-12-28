@@ -1,0 +1,449 @@
+use super::{
+    Key, Keys, Kind, Objects, key, owned,
+    spill::{Sort, SpillStats},
+};
+use anyhow::{Context, Result, ensure};
+use flate2::{Compression, read::DeflateDecoder, write::DeflateEncoder};
+use osmpbf::{BlobReader, Element};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::VecDeque,
+    fs::File,
+    io::{BufReader, Read, Seek, SeekFrom, Write},
+    path::Path,
+    time::SystemTime,
+};
+use tempfile::NamedTempFile;
+
+/// Number of distinct parent edges per independently seekable page.
+const PAGE: usize = 8192;
+const MAGIC: &[u8; 8] = b"REROUT01";
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Span {
+    offset: u64,
+    len: u64,
+    crc: u32,
+}
+impl Span {
+    fn read(&self, f: &mut File) -> Result<Vec<u8>> {
+        f.seek(SeekFrom::Start(self.offset))?;
+        let mut bytes = vec![0; usize::try_from(self.len)?];
+        f.read_exact(&mut bytes)?;
+        ensure!(
+            crc32fast::hash(&bytes) == self.crc,
+            "damaged source block at {}",
+            self.offset
+        );
+        Ok(bytes)
+    }
+}
+#[derive(Debug, Serialize, Deserialize)]
+struct Block {
+    span: Span,
+    ranges: [(i64, i64); 3],
+}
+#[derive(Debug, Serialize, Deserialize)]
+struct Page {
+    span: Span,
+    first: i64,
+    last: i64,
+}
+#[derive(Debug, Serialize, Deserialize)]
+struct Directory {
+    source: String,
+    modified: SystemTime,
+    bytes: u64,
+    group: i64,
+    blocks: Vec<Block>,
+    pages: Vec<Page>,
+    profile: String,
+    context: Span,
+}
+#[derive(Debug, Serialize)]
+pub struct Report {
+    pub source: String,
+    pub bytes: u64,
+    pub postings: u64,
+    pub spill_bytes: u64,
+    pub blocks: usize,
+    pub context_bytes: u64,
+}
+#[derive(Debug)]
+pub struct Index {
+    dir: Directory,
+    pbf: File,
+    file: File,
+    pub bytes_read: u64,
+    pub blocks_read: u64,
+    cache: VecDeque<(u64, osmpbf::PrimitiveBlock)>,
+}
+
+#[derive(Default)]
+struct Counter {
+    digest: Sha256,
+    crc: crc32fast::Hasher,
+    len: u64,
+}
+struct Meter<'a>(&'a mut BufReader<File>, &'a mut Counter);
+impl Read for Meter<'_> {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.0.read(b)?;
+        self.1.digest.update(&b[..n]);
+        self.1.crc.update(&b[..n]);
+        self.1.len += n as u64;
+        Ok(n)
+    }
+}
+
+fn pack((kind, id): Key) -> Result<i64> {
+    ensure!((1..=i64::MAX / 4).contains(&id), "invalid OSM ID {id}");
+    Ok(id * 4 + kind as i64)
+}
+fn unpack(n: i64) -> Key {
+    (
+        match n % 4 {
+            0 => Kind::Node,
+            1 => Kind::Way,
+            _ => Kind::Relation,
+        },
+        n / 4,
+    )
+}
+fn bucket((kind, id): Key, group: i64) -> Result<i64> {
+    let code = pack((kind, id))?;
+    Ok(if kind == Kind::Node {
+        (id / group) * group * 4
+    } else {
+        code
+    })
+}
+fn varint(mut v: u64, b: &mut Vec<u8>) {
+    while v >= 128 {
+        b.push(v as u8 | 128);
+        v >>= 7;
+    }
+    b.push(v as u8);
+}
+fn number(b: &mut &[u8]) -> Result<u64> {
+    let mut n = 0;
+    for shift in (0..64).step_by(7) {
+        let (&v, tail) = b.split_first().context("short posting")?;
+        *b = tail;
+        n |= u64::from(v & 127) << shift;
+        if v < 128 {
+            return Ok(n);
+        }
+    }
+    anyhow::bail!("invalid posting")
+}
+fn append(out: &mut File, b: &[u8]) -> Result<Span> {
+    let offset = out.stream_position()?;
+    out.write_all(b)?;
+    Ok(Span {
+        offset,
+        len: b.len() as u64,
+        crc: crc32fast::hash(b),
+    })
+}
+fn pages(
+    out: &mut File,
+    sort: Sort<'_, 2, true>,
+    stats: &mut SpillStats,
+) -> Result<(Vec<Page>, u64)> {
+    let mut rows = sort.finish(stats)?;
+    let mut pages = vec![];
+    let mut count = 0usize;
+    let mut prev = None;
+    loop {
+        let mut buf = Vec::new();
+        let (mut a, mut b) = (0, 0);
+        let mut first = None;
+        let limit = count + PAGE;
+        while count < limit {
+            let Some(row) = rows.next() else { break };
+            let [x, y] = row?;
+            if prev == Some([x, y]) {
+                continue;
+            }
+            prev = Some([x, y]);
+            first.get_or_insert(x);
+            varint((x - a) as u64, &mut buf);
+            let d = y - b;
+            varint(((d << 1) ^ (d >> 63)) as u64, &mut buf);
+            a = x;
+            b = y;
+            count += 1;
+        }
+        let Some(first) = first else { break };
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&buf)?;
+        pages.push(Page {
+            first,
+            last: a,
+            span: append(out, &encoder.finish()?)?,
+        });
+    }
+    Ok((pages, count as u64))
+}
+fn validate_header(header: &osmpbf::HeaderBlock) -> Result<()> {
+    for feature in header.required_features() {
+        ensure!(
+            matches!(
+                feature.as_str(),
+                "OsmSchema-V0.6" | "DenseNodes" | "LocationsOnWays" | "Sort.Type_then_ID"
+            ),
+            "unsupported PBF feature {feature}"
+        );
+    }
+    Ok(())
+}
+
+fn retain_object(context: &mut super::Changes, e: &Element<'_>) -> Result<()> {
+    let (kind, id) = key(e);
+    let map = match kind {
+        Kind::Node => &mut context.nodes,
+        Kind::Way => &mut context.ways,
+        Kind::Relation => &mut context.relations,
+    };
+    map.insert(id, Some(owned(e)?));
+    Ok(())
+}
+
+impl Index {
+    pub fn build(
+        path: &Path,
+        target: &Path,
+        budget: usize,
+        group: i64,
+        profile: &str,
+        mut retain: impl FnMut(&Element<'_>) -> bool,
+    ) -> Result<Report> {
+        ensure!(budget >= 1024 && group > 0, "invalid index options");
+        let parent = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut tmp = NamedTempFile::new_in(parent)?;
+        let mut input = BufReader::new(File::open(path)?);
+        let meta = input.get_ref().metadata()?;
+        let mut meter = Counter::default();
+        let mut sort = Sort::new(parent, budget);
+        let mut stats = SpillStats::default();
+        let mut blocks = vec![];
+        let mut context = super::Changes::default();
+        loop {
+            let offset = meter.len;
+            let Some(blob) = BlobReader::new(Meter(&mut input, &mut meter)).next() else {
+                ensure!(meter.len == offset, "short PBF header");
+                break;
+            };
+            let blob = blob?;
+            let span = Span {
+                offset,
+                len: meter.len - offset,
+                crc: std::mem::take(&mut meter.crc).finalize(),
+            };
+            if offset == 0 {
+                validate_header(&blob.to_headerblock()?)?;
+                continue;
+            }
+            let data = blob.to_primitiveblock()?;
+            let mut ranges = [(i64::MAX, i64::MIN); 3];
+            for e in data.elements() {
+                let (kind, id) = key(&e);
+                let code = pack((kind, id))?;
+                let r = &mut ranges[kind as usize];
+                r.0 = r.0.min(id);
+                r.1 = r.1.max(id);
+                if retain(&e) {
+                    retain_object(&mut context, &e)?;
+                }
+                match e {
+                    Element::Way(w) => {
+                        for n in w.refs() {
+                            sort.push([bucket((Kind::Node, n), group)?, code], &mut stats)?;
+                        }
+                    }
+                    Element::Relation(r) => {
+                        for m in r.members() {
+                            sort.push(
+                                [
+                                    bucket((Kind::member(&m.member_type), m.member_id), group)?,
+                                    code,
+                                ],
+                                &mut stats,
+                            )?;
+                        }
+                    }
+                    _ => (),
+                }
+            }
+            blocks.push(Block { span, ranges });
+        }
+        ensure!(
+            meter.len > 0
+                && meter.len == meta.len()
+                && input.get_ref().metadata()?.modified()? == meta.modified()?,
+            "source changed during indexing"
+        );
+        let out = tmp.as_file_mut();
+        let (pages, postings) = pages(out, sort, &mut stats)?;
+        let mut buf = vec![];
+        context.save(&mut buf)?;
+        let context = append(out, &buf)?;
+        let dir = Directory {
+            source: format!("{:x}", meter.digest.finalize()),
+            bytes: meter.len,
+            modified: meta.modified()?,
+            blocks,
+            pages,
+            group,
+            profile: profile.to_owned(),
+            context,
+        };
+        let footer = append(out, &serde_json::to_vec(&dir)?)?;
+        out.write_all(&footer.len.to_le_bytes())?;
+        out.write_all(&footer.crc.to_le_bytes())?;
+        out.write_all(MAGIC)?;
+        out.sync_all()?;
+        let bytes = out.metadata()?.len();
+        tmp.persist_noclobber(target)?;
+        File::open(parent)?.sync_all()?;
+        Ok(Report {
+            source: dir.source,
+            bytes,
+            blocks: dir.blocks.len(),
+            postings,
+            spill_bytes: stats.bytes,
+            context_bytes: dir.context.len,
+        })
+    }
+
+    pub fn open(path: &Path, target: &Path) -> Result<Self> {
+        let pbf = File::open(path)?;
+        let mut file = File::open(target)?;
+        let end = file.seek(SeekFrom::End(-20))?;
+        let mut b = [0; 20];
+        file.read_exact(&mut b)?;
+        ensure!(&b[12..] == MAGIC, "unknown index format");
+        let len = u64::from_le_bytes(b[..8].try_into()?);
+        let footer = Span {
+            offset: end.checked_sub(len).context("invalid directory length")?,
+            len,
+            crc: u32::from_le_bytes(b[8..12].try_into()?),
+        };
+        let dir: Directory = serde_json::from_slice(&footer.read(&mut file)?)?;
+        let meta = pbf.metadata()?;
+        ensure!(
+            dir.bytes == meta.len() && dir.modified == meta.modified()?,
+            "source PBF changed since indexing"
+        );
+        Ok(Self {
+            dir,
+            pbf,
+            file,
+            bytes_read: 0,
+            blocks_read: 0,
+            cache: VecDeque::new(),
+        })
+    }
+    pub fn source(&self) -> &str {
+        &self.dir.source
+    }
+    pub fn context(&mut self, profile: &str) -> Result<super::Changes> {
+        ensure!(self.dir.profile == profile, "index profile mismatch");
+        let b = self.dir.context.read(&mut self.file)?;
+        Ok(serde_json::from_reader(flate2::read::GzDecoder::new(
+            &b[..],
+        ))?)
+    }
+    pub fn verify(&mut self) -> Result<()> {
+        self.pbf.rewind()?;
+        let mut h = Sha256::new();
+        std::io::copy(&mut self.pbf, &mut h)?;
+        ensure!(
+            format!("{:x}", h.finalize()) == self.dir.source,
+            "PBF checksum mismatch"
+        );
+        for p in &self.dir.pages {
+            p.span.read(&mut self.file)?;
+        }
+        self.dir.context.read(&mut self.file)?;
+        Ok(())
+    }
+    pub fn objects(&mut self, keys: &Keys) -> Result<Objects> {
+        let mut out = Objects::new();
+        for block in &self.dir.blocks {
+            if ![Kind::Node, Kind::Way, Kind::Relation]
+                .into_iter()
+                .any(|k| {
+                    let (a, b) = block.ranges[k as usize];
+                    a <= b && keys.range((k, a)..=(k, b)).next().is_some()
+                })
+            {
+                continue;
+            }
+            // Grouped postings may have decoded these blocks while verifying candidates.
+            let offset = block.span.offset;
+            if let Some(i) = self.cache.iter().position(|(id, _)| *id == offset) {
+                let hit = self.cache.remove(i).context("cache entry missing")?;
+                self.cache.push_back(hit);
+            } else {
+                let bytes = block.span.read(&mut self.pbf)?;
+                self.bytes_read += block.span.len;
+                self.blocks_read += 1;
+                let blob = BlobReader::new(&bytes[..])
+                    .next()
+                    .context("missing blob")??;
+                if self.cache.len() == 16 {
+                    self.cache.pop_front();
+                }
+                self.cache.push_back((offset, blob.to_primitiveblock()?));
+            }
+            let (_, data) = self.cache.back().context("empty block cache")?;
+            for e in data.elements() {
+                let k = key(&e);
+                if keys.contains(&k) {
+                    ensure!(out.insert(k, owned(&e)?).is_none(), "duplicate OSM object");
+                }
+            }
+        }
+        Ok(out)
+    }
+    pub fn parents(&mut self, keys: &Keys) -> Result<Keys> {
+        let wanted = keys
+            .iter()
+            .map(|&k| bucket(k, self.dir.group))
+            .collect::<Result<std::collections::BTreeSet<_>>>()?;
+        let mut result = Keys::new();
+        for p in &self.dir.pages {
+            if wanted.range(p.first..=p.last).next().is_none() {
+                continue;
+            }
+            let bytes = p.span.read(&mut self.file)?;
+            let mut data = vec![];
+            DeflateDecoder::new(&bytes[..]).read_to_end(&mut data)?;
+            let mut buf = &data[..];
+            let (mut x, mut y) = (0, 0);
+            while !buf.is_empty() {
+                x += number(&mut buf)? as i64;
+                let d = number(&mut buf)?;
+                y += ((d >> 1) as i64) ^ -((d & 1) as i64);
+                if wanted.contains(&x) {
+                    result.insert(unpack(y));
+                }
+            }
+        }
+        if self.dir.group > 1 {
+            let objects = self.objects(&result)?;
+            result.retain(|k| {
+                objects
+                    .get(k)
+                    .is_some_and(|o| o.children().any(|c| keys.contains(&c)))
+            });
+        }
+        Ok(result)
+    }
+}

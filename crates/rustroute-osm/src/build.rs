@@ -1,4 +1,5 @@
 //! Join nodes to way occurrences, then restore way order. Both sorts can spill.
+mod indexed;
 mod update;
 use super::{
     restriction::{self, Raw},
@@ -16,7 +17,7 @@ use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
 use std::time::Instant;
-pub use update::update;
+pub use update::{update, update_with_index};
 
 #[derive(Debug)]
 pub struct BuildOptions<'a> {

@@ -32,24 +32,28 @@ ENV CARGO_PROFILE_RELEASE_STRIP=true
 # Compile the dependencies in a layer of their own, against empty crates. It is reused until a
 # manifest or Cargo.lock changes. CI keeps layers between runs, but not cache mounts.
 COPY Cargo.toml Cargo.lock ./
+COPY crates/reroute-engine/Cargo.toml crates/reroute-engine/
 COPY crates/rustroute-cli/Cargo.toml crates/rustroute-cli/
 COPY crates/rustroute-core/Cargo.toml crates/rustroute-core/
 COPY crates/rustroute-osm/Cargo.toml crates/rustroute-osm/
-RUN mkdir crates/rustroute-cli/src crates/rustroute-core/src crates/rustroute-osm/src \
+RUN mkdir crates/reroute-engine/src crates/rustroute-cli/src crates/rustroute-core/src crates/rustroute-osm/src \
+    && echo 'fn main() {}' > crates/reroute-engine/src/main.rs \
     && echo 'fn main() {}' > crates/rustroute-cli/src/main.rs \
-    && touch crates/rustroute-core/src/lib.rs crates/rustroute-osm/src/lib.rs \
-    && cargo zigbuild --release --locked -p rustroute-cli --target "$(cat /target)"
+    && touch crates/reroute-engine/src/lib.rs crates/rustroute-core/src/lib.rs crates/rustroute-osm/src/lib.rs \
+    && cargo zigbuild --release --locked -p rustroute-cli -p reroute-engine --target "$(cat /target)"
 
 # Cargo compares modification times, and the real sources can be older than the empty ones.
 # The build output is removed so that it does not end up in the layer cache.
 COPY crates/ crates/
 RUN find crates -name '*.rs' -exec touch {} + \
-    && cargo zigbuild --release --locked -p rustroute-cli --target "$(cat /target)" \
+    && cargo zigbuild --release --locked -p rustroute-cli -p reroute-engine --target "$(cat /target)" \
     && cp "target/$(cat /target)/release/rustroute" /rustroute \
+    && cp "target/$(cat /target)/release/reroute-engine" /reroute-engine \
     && rm -rf target
 
 FROM scratch
 COPY --from=build /rustroute /rustroute
+COPY --from=build /reroute-engine /reroute-engine
 WORKDIR /data
 EXPOSE 8091
 ENTRYPOINT ["/rustroute"]

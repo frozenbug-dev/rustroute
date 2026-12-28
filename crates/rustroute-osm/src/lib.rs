@@ -1,11 +1,11 @@
 //! OSM PBF reading for rustroute.
 mod build;
-mod changes;
-pub use changes::Changes;
 mod restriction;
-mod spill;
-pub use build::{BuildOptions, build, update};
 mod survey;
+
+pub use build::{BuildOptions, build, update, update_with_index};
+pub use reroute_engine::Changes;
+use reroute_engine::spill;
 pub use survey::{Survey, survey};
 
 use std::path::Path;
