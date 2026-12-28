@@ -2,7 +2,7 @@
 title: Route requests and responses
 ---
 
-`POST /route` and `rustroute route GRAPH --request FILE` accept the same [schema 1 document](https://github.com/frozenbug-dev/rustroute/blob/main/schemas/route-request-v1.json).
+[`POST /route`](/http/routing/route) and `rustroute route GRAPH --request FILE` accept the same [schema 1 document](https://github.com/frozenbug-dev/rustroute/blob/main/schemas/route-request-v1.json).
 
 ## Request
 

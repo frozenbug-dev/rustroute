@@ -1,25 +1,25 @@
 ---
-title: HTTP endpoints and errors
+title: HTTP API Reference
 ---
 
-import { ApiLinks } from '../src/api-links'
+Select **Try in Playground** on an operation page to send a request from your browser to `http://127.0.0.1:8091`. Your browser may ask for permission to reach the local server.
 
-<ApiLinks />
+The route example uses Romania, so substitute the [walking request](/quick-start#4-ask-for-a-walk) for a Monaco server.
 
-Interactive requests target `http://127.0.0.1:8091`. The sample route uses Romania, so substitute the [walking request](/quick-start#4-ask-for-a-walk) for a Monaco server.
+<a href={import.meta.env.BASE_URL + 'openapi.json'} download>Download OpenAPI JSON</a>
 
 ## Endpoints
 
 | Request | Result |
 | --- | --- |
-| `GET /health` | Server status, graph name, source digest, format, live report and in-flight request count |
-| `POST /route` | [Continuous path](/reference) through ordered locations |
-| `POST /matrix` | [Pairwise costs](/optimizer) and status per cell |
-| `POST /trip` | [Selected transfer](/trips), both legs and candidate costs |
-| `GET /live` | Stored revisions and active traffic snapshot |
-| `GET /live/features` | GeoJSON lines for closed or slowed road segments |
-| `POST /live/feeds` | New revision from a [feed](/live) |
-| `POST /live/rollback` | Restored revision selected by `{"revision": 3}` |
+| [`POST /route`](/http/routing/route) | [Continuous path](/reference) through ordered locations |
+| [`POST /matrix`](/http/routing/matrix) | [Pairwise costs](/optimizer) and status per cell |
+| [`POST /trip`](/http/routing/trip) | [Selected transfer](/trips), both legs and candidate costs |
+| [`GET /live`](/http/live/liveStatus) | Stored revisions and active traffic snapshot |
+| [`GET /live/features`](/http/live/liveFeatures) | GeoJSON lines for closed or slowed road segments |
+| [`POST /live/feeds`](/http/live/publishFeed) | New revision from a [feed](/live) |
+| [`POST /live/rollback`](/http/live/rollback) | Restored revision selected by `{"revision": 3}` |
+| [`GET /health`](/http/service/health) | Server status, graph name, source digest, format, live report and in-flight request count |
 | `GET /openapi.json` | OpenAPI document for the running version |
 | `OPTIONS *` | CORS preflight (204), allowing any origin |
 

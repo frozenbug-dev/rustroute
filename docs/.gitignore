@@ -4,4 +4,3 @@ dist/
 .waku/
 .fumapress/
 public/openapi.json
-public/scalar.js

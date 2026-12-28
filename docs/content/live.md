@@ -11,7 +11,7 @@ Configure the same `RUSTROUTE_API_KEY` in the [native server](/serve) and publis
 rustroute serve data/out/region.rr --listen 127.0.0.1:8091 --live data/out/region.live
 ```
 
-If the store already has a revision, record `store.current` from `GET /live` for rollback.
+If the store already has a revision, record `store.current` from [`GET /live`](/http/live/liveStatus) for rollback.
 
 ## Identify the road
 
@@ -52,5 +52,5 @@ Compare the published revision with `live.revision`. During the work window, the
 | Scope | Action |
 | --- | --- |
 | Scheduled reopening | Allow the closure to expire at `valid_until`. |
-| One observation | Publish a [feed](https://github.com/frozenbug-dev/rustroute/blob/main/schemas/live-feed-v1.json) containing `{"id":"bridge-repair","delete":true}` in `observations`. |
-| Entire store | Send the saved revision, for example `{"revision":3}`, to `POST /live/rollback` with the same bearer token. This restores all observations as of that revision. |
+| One observation | Publish a [feed](/http/live/publishFeed) containing `{"id":"bridge-repair","delete":true}` in `observations`. |
+| Entire store | Send the saved revision, for example `{"revision":3}`, to [`POST /live/rollback`](/http/live/rollback) with the same bearer token to restore all observations as of that revision. |

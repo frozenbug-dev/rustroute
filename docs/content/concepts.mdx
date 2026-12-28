@@ -29,7 +29,7 @@ flowchart TD
 
 The fastest legal route takes **5 minutes via X**. Optimising the legs independently gives 3 minutes by combining an approach and exit that cannot be used together.
 
-[Walking request](/quick-start#4-ask-for-a-walk) · [Route fields](/reference)
+[Walking request](/quick-start#4-ask-for-a-walk) · [Route fields](/reference) · [Route API](/http/routing/route)
 
 ## Trips
 
@@ -37,7 +37,7 @@ A trip selects the feasible **transfer point** with the lowest combined weight f
 
 Parking time contributes to both weight and duration, while fees affect only weight. A distance limit on the walk applies to the actual path from the car park to the destination.
 
-[Compare car parks](/trips) · [Trip request schema](https://github.com/frozenbug-dev/rustroute/blob/main/schemas/trip-request-v1.json)
+[Compare car parks](/trips) · [Trip API](/http/routing/trip)
 
 ## Matrices
 
@@ -45,4 +45,4 @@ An M × N matrix evaluates independent journeys from M sources to N destinations
 
 For reachable pairs, distance, duration and weight all describe the same path. The `reset_at_service` behaviour clears turn history at each stop, allowing a delivery optimiser to price independent departures. To draw the selected journeys, request a route for each pair.
 
-[Matrix example](/optimizer) · [Matrix request schema](https://github.com/frozenbug-dev/rustroute/blob/main/schemas/matrix-request-v1.json)
+[Matrix example](/optimizer) · [Matrix API](/http/routing/matrix)

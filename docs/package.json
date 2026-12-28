@@ -12,9 +12,9 @@
     "postbuild": "node check-site.mjs"
   },
   "dependencies": {
-    "@scalar/api-reference": "^1.89.0",
     "fumadocs-core": "^17.0.7",
     "fumadocs-mdx": "^16.1.7",
+    "fumadocs-openapi": "^13.0.3",
     "fumadocs-ui": "^17.0.7",
     "fumapress": "^2.2.1",
     "react": "^19.3.1",
