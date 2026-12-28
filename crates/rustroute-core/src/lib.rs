@@ -3,6 +3,7 @@ pub mod access;
 mod arrange;
 mod cells;
 mod condition;
+mod connectivity;
 pub mod export;
 pub mod guidance;
 pub mod lanes;
@@ -294,6 +295,7 @@ pub struct GraphBuilder {
     potentials: Vec<Speeds>,
     // Tags of nodes whose access depends on the trip, by node ID.
     nodes: std::collections::BTreeMap<i64, u32>,
+    connectivity: std::collections::BTreeMap<i64, Vec<connectivity::Movement>>,
     barriers: TagStore,
     vertices: Table<Vertex>,
     segments: Table<Segment>,

@@ -132,6 +132,104 @@ impl Streets<'_> {
         .then_some(extra / 2)
     }
 
+    /// A complete, ordered partition of the trunk lanes. The relations
+    /// count in travel order, while fork ranges face away from the node.
+    pub(super) fn connected_fork(&self, v: VertexId) -> Option<(i64, [(SegmentId, Share); 2])> {
+        let graph = self.graph();
+        let node = graph.vertices()[v.0 as usize].node;
+        let movements = graph.data.connectivity.get(&node)?;
+        let Fork {
+            single, branches, ..
+        } = fork(&self.junction(v)?)?;
+        let [(a, left), (b, right)] = branches.as_slice() else {
+            return None;
+        };
+        let way = |arm: &Arm| graph.segments()[arm.at.0.0 as usize].span.way;
+        let leaves =
+            |arm: &Arm| Some((arm.at.1 == 0) == (arm.section.oneway()? == Direction::Forward));
+        let splits = !leaves(&single)?;
+        let trunk = way(&single);
+        let total = travel_lanes(&single);
+        if travel_lanes(a) + travel_lanes(b) != total || way(a) == way(b) {
+            return None;
+        }
+        let branch = |arm: &Arm, range: &Range<usize>| {
+            if leaves(arm)? != splits || way(arm) == trunk {
+                return None;
+            }
+            let (from, to) = if splits {
+                (trunk, way(arm))
+            } else {
+                (way(arm), trunk)
+            };
+            let lanes = range.len();
+            let first = crate::connectivity::start(movements, from, to, total, lanes, splits)?;
+            let expected = if splits {
+                total - range.end
+            } else {
+                range.start
+            };
+            (first == expected).then_some((
+                arm.at.0,
+                Share {
+                    splits,
+                    first,
+                    lanes,
+                },
+            ))
+        };
+        Some((trunk, [branch(a, left)?, branch(b, right)?]))
+    }
+
+    /// When another approach shares the target lanes, its arrows may
+    /// fan out. The continuing branch can still have a direct mapping.
+    pub(super) fn mapped_share(
+        &self,
+        v: VertexId,
+        from: SegmentId,
+        to: SegmentId,
+    ) -> Option<Share> {
+        let graph = self.graph();
+        let node = graph.vertices()[v.0 as usize].node;
+        let movements = graph.data.connectivity.get(&node)?;
+        if let Some((trunk, branches)) = self.connected_fork(v) {
+            return branches.into_iter().find_map(|(id, share)| {
+                let (main, branch) = if share.splits { (from, to) } else { (to, from) };
+                (id == branch && graph.segments()[main.0 as usize].span.way == trunk)
+                    .then_some(share)
+            });
+        }
+        let Fork {
+            single, branches, ..
+        } = fork(&self.junction(v)?)?;
+        let total = travel_lanes(&single);
+        if single.at.0 != to || branches.len() != 2 {
+            return None;
+        }
+        let share = self.share(v, from, to)?;
+        let way = |id: SegmentId| graph.segments()[id.0 as usize].span.way;
+        let first =
+            crate::connectivity::start(movements, way(from), way(to), total, share.lanes, false)?;
+        // Only displace a shared merge when the through lanes continue
+        // inside a fan from the other arm. Two competing mappings onto
+        // the same outside lanes do not establish the painted boundary.
+        let (other, _) = branches.iter().find(|(arm, _)| arm.at.0 != from)?;
+        if first == 0
+            || first + share.lanes >= total
+            || share.lanes < 2
+            || !crate::connectivity::fan(
+                movements,
+                way(other.at.0),
+                way(to),
+                travel_lanes(other),
+                total,
+            )
+        {
+            return None;
+        }
+        Some(Share { first, ..share })
+    }
+
     /// Which lanes carry on between two segments where a one-way road splits, or where
     /// one-way roads merge.
     pub(super) fn share(&self, v: VertexId, from: SegmentId, to: SegmentId) -> Option<Share> {
@@ -520,6 +618,156 @@ mod tests {
             .share(VertexId(2), SegmentId(from), SegmentId(to))
             .unwrap();
         (s.splits, s.first, s.lanes)
+    }
+
+    #[test]
+    fn shallow_roundabout_entry_follows_the_outer_lane() {
+        // Mureșenilor joins the ring almost tangentially. The outside
+        // lane starts to move away before the last six metres.
+        let ring: Tags<'_> = &[
+            ("highway", "primary"),
+            ("junction", "roundabout"),
+            ("lanes", "3"),
+        ];
+        let g = network(
+            &[
+                [-19.3, -31.8],
+                [-13.2, -17.8],
+                [-7.6, -9.4],
+                [0., 0.],
+                [-27.3, -2.3],
+                [-22.1, -5.2],
+                [-16.2, -6.4],
+                [-10.3, -5.9],
+                [-4.7, -3.7],
+                [2.7, 3.6],
+                [4.5, 7.6],
+                [5.5, 13.8],
+                [4.7, 20.1],
+                [1.9, 25.8],
+                [-2.4, 30.4],
+            ],
+            &[
+                (&[0, 1, 2, 3], ONE),
+                (&[4, 5, 6, 7, 8, 3], ring),
+                (&[3, 9, 10], ring),
+                (&[10, 11, 12, 13, 14], ring),
+            ],
+        );
+        let line = drive(&g, 0, 14);
+        // The last divider passes about 6.4 m south of the node here.
+        assert!(y_at(&line, -5.) < -7.);
+    }
+
+    #[test]
+    fn two_lane_exit_leaves_the_ring_gradually() {
+        // At Domășnean the two outer lanes leave a four-lane ring.
+        let four: Tags<'_> = &[
+            ("highway", "primary"),
+            ("junction", "circular"),
+            ("oneway", "yes"),
+            ("lanes", "4"),
+            ("turn:lanes", "through|through|right|right"),
+        ];
+        let ring: Tags<'_> = &[
+            ("highway", "primary"),
+            ("junction", "circular"),
+            ("oneway", "yes"),
+            ("lanes", "2"),
+        ];
+        let mut g = network(
+            &[
+                [-42.9, -10.9],
+                [-35.4, -11.],
+                [-27.9, -10.3],
+                [-20.6, -8.9],
+                [-13.4, -6.6],
+                [-6.6, -3.7],
+                [0., 0.],
+                [6.4, 4.6],
+                [12.4, 9.8],
+                [17.7, 15.7],
+                [22.3, 22.1],
+                [26.2, 29.],
+                [12.8, 5.4],
+                [16.4, 6.1],
+                [19., 5.8],
+                [21.9, 4.6],
+                [25.5, 2.4],
+                [40.5, -9.5],
+                [43.9, -12.3],
+            ],
+            &[
+                (&[0, 1, 2, 3, 4, 5, 6], four),
+                (&[6, 7, 8, 9, 10, 11], ring),
+                (&[6, 12, 13, 14, 15, 16, 17, 18], TWO),
+            ],
+        );
+        let line = drive(&g, 0, 18);
+        // The exit bends less than 50 degrees from east through the fork.
+        assert!(
+            line.windows(2)
+                .all(|p| p[1][1] - p[0][1] < 1.2 * (p[1][0] - p[0][0]))
+        );
+
+        // The helper assigns node 7 to point 6 and way IDs in input order.
+        g.data.add_connectivity(7, 1, 2, "1:1|2:2");
+        assert!(Streets::new(&g).connected_fork(VertexId(6)).is_none());
+        g.data.add_connectivity(7, 1, 3, "3:1|4:2");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fork.rr");
+        g.save(&path).unwrap();
+        let loaded = Graph::open(&path).unwrap();
+        let (_, branches) = Streets::new(&loaded).connected_fork(VertexId(6)).unwrap();
+        for (id, first) in [(SegmentId(1), 0), (SegmentId(2), 2)] {
+            assert!(branches.contains(&(
+                id,
+                Share {
+                    splits: true,
+                    first,
+                    lanes: 2
+                }
+            )));
+        }
+        for destination in [11, 18] {
+            let (path, changes) = lanes(&loaded, 0, destination);
+            assert_eq!(path[0], path[1] + if destination == 18 { 2 } else { 0 });
+            assert_eq!(changes, 0);
+        }
+        g.data.add_connectivity(7, 1, 3, "2:1|3:2");
+        assert!(Streets::new(&g).connected_fork(VertexId(6)).is_none());
+    }
+
+    #[test]
+    fn ring_continues_into_the_middle_lanes_at_a_shared_merge() {
+        let mut g = network(
+            &[[-50., -10.], [-50., 10.], [0., 0.], [60., 0.]],
+            &[
+                (&[0, 2], THREE),
+                (&[1, 2], TWO),
+                (
+                    &[2, 3],
+                    &[
+                        ("highway", "primary"),
+                        ("junction", "roundabout"),
+                        ("lanes", "4"),
+                    ],
+                ),
+            ],
+        );
+        g.data.add_connectivity(3, 1, 3, "1:1|2:2,3|3:4");
+        g.data.add_connectivity(3, 2, 3, "1:(1),2|2:3,(4)");
+        let streets = Streets::new(&g);
+        let mapping = |id| streets.mapped_share(VertexId(2), SegmentId(id), SegmentId(2));
+        assert_eq!(mapping(0), None);
+        assert_eq!(
+            mapping(1),
+            Some(Share {
+                splits: false,
+                first: 1,
+                lanes: 2
+            })
+        );
     }
 
     /// Three lanes from the left and two from the right merge into five.

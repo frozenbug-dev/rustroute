@@ -73,6 +73,7 @@ pub(crate) enum Section {
     /// One part per mode.
     AreasByCell = 29,
     AreasByArea = 30,
+    Connectivity = 31,
 }
 
 /// The part of a table that exists per mode and level of cells.
@@ -357,6 +358,13 @@ impl Graph {
         old::write_restrictions(&mut rules, &self.rules, false)?;
         w.section(Section::Restrictions, 0, &rules)?;
         drop(rules);
+        if !self.data.connectivity.is_empty() {
+            w.section(
+                Section::Connectivity,
+                0,
+                &serde_json::to_vec(&self.data.connectivity)?,
+            )?;
+        }
         w.section(Section::BarrierUse, 0, &self.barrier_use)?;
         self.data.barriers.write(&mut w, BARRIERS)?;
         w.section(Section::RepeatedLights, 0, &self.repeated_lights)?;
@@ -440,6 +448,11 @@ impl Graph {
         let rules = old::read_restrictions(&mut rules, meta.restrictions, false)?;
         let data = GraphBuilder {
             source_sha256: meta.source_sha256,
+            connectivity: if s.entry(Section::Connectivity, 0).is_some() {
+                serde_json::from_slice(s.checked(Section::Connectivity)?)?
+            } else {
+                std::collections::BTreeMap::new()
+            },
             diagnostics: meta.diagnostics,
             classes: TagStore::read(s, CLASSES)?,
             barriers: TagStore::read(s, BARRIERS)?,

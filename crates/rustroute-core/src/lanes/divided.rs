@@ -2,8 +2,7 @@
 //!
 //! Mappers let two carriageways converge on one node, long before they are clear of each other.
 //! rustile keeps them side by side there, so the drawn route has to follow the moved line. This
-//! mirrors `divided.rs` of rustile's `rustile-streets`. Change both together. rustile also reads
-//! lane connections from OSM relations, which this graph does not have.
+//! mirrors `divided.rs` of rustile's `rustile-streets`. Change both together.
 //!
 //! Distances are in metres. Offsets from a line are positive to its left, as in rustile.
 
@@ -147,13 +146,28 @@ pub(super) struct Divided {
 
 impl Divided {
     /// The moved line of the road a segment is part of. `None` where rustile keeps the map's.
-    pub(super) fn fit(&mut self, streets: &mut Streets<'_>, id: SegmentId) -> Option<Rc<Fit>> {
+    pub(super) fn fit(
+        &mut self,
+        streets: &mut Streets<'_>,
+        id: SegmentId,
+        ring: bool,
+    ) -> Option<Rc<Fit>> {
         // Only the one-way roads of a fork move. This rules out most roads cheaply.
         let section = streets.section(id)?;
         if section.oneway().is_none() || section.class == RoadClass::Link {
             return None;
         }
         let road = self.road(streets, id)?;
+        // Ordinary ring bends keep their mapped axis. A connected
+        // branch can span multiple graph segments cut by crossings.
+        if ring
+            && !self.roads[road]
+                .nodes
+                .iter()
+                .any(|n| streets.graph().data.connectivity.contains_key(&n.0))
+        {
+            return None;
+        }
         if let Some(known) = self.fits.get(&road) {
             return known.clone();
         }
@@ -220,6 +234,31 @@ impl Divided {
         }
         let (mut splits, mut lines) = align(&self.roads, &network);
         pair_forks(&self.roads, &network, &mut splits, &mut lines);
+        for (&node, arms) in &network {
+            if arms.len() != 3 || splits.contains(&node) {
+                continue;
+            }
+            let Some((way, _)) = streets.connected_fork(node.1) else {
+                continue;
+            };
+            let Some(&(index, end)) = arms.iter().find(|&&(i, _)| self.roads[i].way == way) else {
+                continue;
+            };
+            let main = &self.roads[index];
+            if main.section.placed
+                || main.section.class != RoadClass::Other
+                || main.has_centre_turn()
+                || lines.contains_key(&index)
+            {
+                continue;
+            }
+            if let Some(moved) = fork_end(&self.roads, &network, index, end, Transition::Connected)
+                && moved.iter().all(|(i, _)| !lines.contains_key(i))
+            {
+                lines.extend(moved);
+                splits.insert(node);
+            }
+        }
         let joined = nodes.map(|n| splits.contains(&n));
         let moved = lines.remove(&road);
         if moved.is_none() && joined == [false; 2] {
@@ -373,6 +412,7 @@ fn bezier((p, u): (Point, Point), (q, v): (Point, Point), first: f64, last: f64)
 enum Transition<'a> {
     Median(&'a Lines),
     Paired,
+    Connected,
 }
 
 impl<'a> Transition<'a> {
@@ -381,7 +421,7 @@ impl<'a> Transition<'a> {
     fn axis(self, index: usize, mapped: &'a [Point]) -> &'a [Point] {
         match self {
             Self::Median(lines) => lines.get(&index).map_or(mapped, Vec::as_slice),
-            Self::Paired => mapped,
+            Self::Paired | Self::Connected => mapped,
         }
     }
 }
@@ -496,6 +536,7 @@ impl Branch {
         offset: f64,
         straight: f64,
         finish: f64,
+        connected: bool,
     ) -> Option<(Line, usize)> {
         if let Some((_, run)) = self.next
             && finish <= run
@@ -506,13 +547,16 @@ impl Branch {
         let start = beside(along.map(|v| straight * v), along, offset);
         let (target, tangent) = sample(&self.axis, finish);
         let run = (target[0] - start[0]) * along[0] + (target[1] - start[1]) * along[1];
-        if run < 1. || tangent[0] * along[0] + tangent[1] * along[1] < 0.5 {
+        let forward = tangent[0] * along[0] + tangent[1] * along[1];
+        if run < 1. || forward < if connected { 0.25 } else { 0.5 } {
             return None;
         }
         // Do not pull a branch back across the divider to match a steep tangent.
         let step = (lateral(along, target) - offset).abs();
         let slope = lateral(along, tangent).abs();
-        let handle = if slope > 1e-6 {
+        let handle = if connected {
+            0.35
+        } else if slope > 1e-6 {
             (step / (slope * distance(start, target))).clamp(0.18, 0.35)
         } else {
             0.35
@@ -722,12 +766,15 @@ fn fit(
     })?;
     // Keep a straight approach for the divider, then ease the lines apart over roughly the
     // distance it took the mapped ways to clear one another.
-    let finish = (clear * 1.25).min(reach);
-    let straight = clear * 0.4;
+    // A mapped exit may bend sharply just past the split. Join it
+    // beyond the bend to avoid a second turn back towards the ring.
+    let connected = matches!(transition, Transition::Connected);
+    let finish = (clear * if connected { 1.5 } else { 1.25 }).min(reach);
+    let straight = clear * if connected { 0.25 } else { 0.4 };
     let mut lines = Vec::new();
-    let (mut a, n) = left.aligned(along, divider + left.half, straight, finish)?;
-    let (mut b, m) = right.aligned(along, divider - right.half, straight, finish)?;
-    if matches!(transition, Transition::Paired) {
+    let (mut a, n) = left.aligned(along, divider + left.half, straight, finish, connected)?;
+    let (mut b, m) = right.aligned(along, divider - right.half, straight, finish, connected)?;
+    if matches!(transition, Transition::Paired | Transition::Connected) {
         separate(&mut a[..n], &mut b[..m], left.half + right.half)?;
     }
     left.store(fork.frame, a, &mut lines, roads);
@@ -737,11 +784,12 @@ fn fit(
 
 /// Where a short one-way road connects a merge to a split, the four branches share one lane
 /// grid. Fits the branches at one end of that road.
-fn paired_end(
+fn fork_end(
     roads: &[Road],
     network: &Ends,
     index: usize,
     end: usize,
+    transition: Transition<'_>,
 ) -> Option<Vec<(usize, Line)>> {
     let road = &roads[index];
     let arms: [End; 3] = network.get(&road.nodes[end])?.as_slice().try_into().ok()?;
@@ -774,7 +822,7 @@ fn paired_end(
         if side == 0 {
             right = count;
         }
-        branches[1 - side] = Some(Branch::new(arms[i], branch, Transition::Paired, fork.frame));
+        branches[1 - side] = Some(Branch::new(arms[i], branch, transition, fork.frame));
     }
     if count != main.lanes(traffic) {
         return None;
@@ -785,7 +833,7 @@ fn paired_end(
     let lanes = main.parts.iter().filter(|p| p.strip.travel()).take(before);
     let boundary = main.line_offset - edge.chain(lanes).map(|p| p.width).sum::<f64>();
     let offset = if end == 0 { -boundary } else { boundary };
-    fit(roads, network, &fork, branches, offset, Transition::Paired)
+    fit(roads, network, &fork, branches, offset, transition)
 }
 
 /// Fits both ends of a short road between a merge and a split, or neither.
@@ -813,7 +861,8 @@ fn pair_forks(roads: &[Road], network: &Ends, splits: &mut BTreeSet<Node>, lines
         {
             continue;
         }
-        let [Some(first), Some(last)] = [0, 1].map(|at| paired_end(roads, network, index, at))
+        let [Some(first), Some(last)] =
+            [0, 1].map(|at| fork_end(roads, network, index, at, Transition::Paired))
         else {
             continue;
         };

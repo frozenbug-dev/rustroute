@@ -71,6 +71,10 @@ Each traversal's geometry is offset by its strip offset, with mitred corners. A 
 
 Straight on, the strips often do not meet because the next road has them in another place: a carriageway that joins a two-way road, a lane that opens on one side. There the curve is the one rustile draws for the lanes (`tapers` in [`lanes/joins.rs`](../crates/rustroute-core/src/lanes/joins.rs)). It starts 4 m before the vertex for every metre the edges move over, up to 20 m (45 m on motorways), further out on a branch until it is clear of the one beside it, and takes at most 45% of either road. Where other roads cross, it takes at most 10 m. A side road of one lane that is clear of the road it leaves or joins within 25 m follows that road's lane until then, instead of starting from the centre of the road.
 
+New RR v4 builds store single-node OSM `type=connectivity` relations in an optional section. On a roundabout, complete ordered connections assign the lanes of a split or merge in travel order. A continuing branch can also map directly into the middle lanes of a shared merge. Parenthesised targets require a lane change. Older graphs keep the geometric fallback until rebuilt. Lane guidance leaves the road route and access rules unchanged.
+
+At a shallow one-way fork entering or leaving a roundabout, the driving line follows the taper used for the lane markings when it extends beyond the usual six metres. At a mapped fork with separate lane groups the branches follow the same aligned axes as the street tiles.
+
 On a nearly straight road a widening can span small bends where footways split the graph. At a one-way fork where a middle lane ends, a branch that straightens at its first bend can take the route there even if the other branch takes longer to separate.
 
 When a two-way road divides into wider carriageways, a turn pocket on the left shifts the through lanes to the right. If both directions gain the same even number of lanes and the outgoing carriageway has no turn arrows, the route assumes the through lanes stay centred. Explicit lane placement takes precedence.

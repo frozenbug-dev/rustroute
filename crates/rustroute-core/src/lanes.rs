@@ -680,11 +680,15 @@ impl Policy<'_> {
                     let section = options[i].section.as_ref();
                     !options[i].lanes.is_empty() && section.is_some_and(|s| s.oneway().is_some())
                 };
-                if self.mode != Mode::Car || ring[i] || ring[i + 1] || !oneway(i) || !oneway(i + 1)
-                {
+                if self.mode != Mode::Car || !oneway(i) || !oneway(i + 1) {
                     return None;
                 }
                 let vertex = graph.segment(a).ends(a.reverse()).1;
+                if ring[i] || ring[i + 1] {
+                    // A mapped split can take the outer lanes off the ring.
+                    // Counting from the outside would then change lanes.
+                    return streets.mapped_share(vertex, a.segment(), b.segment());
+                }
                 streets.share(vertex, a.segment(), b.segment())
             })
             .collect();
@@ -959,7 +963,7 @@ impl Policy<'_> {
         let fits: Vec<_> = (0..n)
             .map(|i| {
                 let id = route.trace[i].arc.segment();
-                (!ring[i]).then(|| divided.fit(&mut streets, id)).flatten()
+                divided.fit(&mut streets, id, ring[i])
             })
             .collect();
         let joined = |i: usize| {
@@ -986,8 +990,7 @@ impl Policy<'_> {
                 let (a, b) = (route.trace[i].arc, route.trace[i + 1].arc);
                 let angle = angle_at(i).abs();
                 let step = (next.offset - here).abs();
-                if ring[i]
-                    || ring[i + 1]
+                if (ring[i] && ring[i + 1])
                     || joined(i)
                     || draw[i].is_some()
                     || draw[i + 1].is_some()
@@ -999,6 +1002,16 @@ impl Policy<'_> {
                 }
                 let vertex = graph.segment(a).ends(a.reverse()).1;
                 let (a, b) = (a.segment(), b.segment());
+                // At a shallow roundabout entrance or exit the lane dividers
+                // follow the fork. Use its trims, but keep the usual turn
+                // curve if there is no fork or both trims are short.
+                if ring[i] || ring[i + 1] {
+                    if self.mode != Mode::Car || streets.share(vertex, a, b).is_none() {
+                        return None;
+                    }
+                    return joins::tapers(&mut streets, &mut divided, vertex, a, b)
+                        .filter(|cuts| cuts.iter().any(|&cut| cut > JOIN_M));
+                }
                 if self.mode == Mode::Car
                     && let Some((main, exit)) = streets.aside(vertex, a, b)
                 {
