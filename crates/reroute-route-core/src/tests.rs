@@ -982,3 +982,38 @@ fn mapped_edits_match_full_tables_over_deletion_recreation_and_mode_split() {
         graph = reopen(&changed);
     }
 }
+
+#[test]
+fn revision_reuses_displaced_tables_without_changing_their_bytes() {
+    fn chain(n: i32) -> Graph {
+        let mut b = GraphBuilder::default();
+        let mut a = vertex(&mut b, 1, 0, 0);
+        for i in 1..n {
+            let z = vertex(&mut b, i64::from(i) + 1, i * 1000, 0);
+            link(&mut b, a, z, i64::from(i), 40);
+            a = z;
+        }
+        b.build().unwrap()
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base.rr");
+    let next = dir.path().join("next.rr");
+    let plain = dir.path().join("plain.rr");
+    let small = chain(1503);
+    let large = chain(1842);
+    small.save(&base).unwrap();
+    large.save(&plain).unwrap();
+    large.save_checked_revision(&next, &base, u64::MAX).unwrap();
+    assert_eq!(
+        std::fs::read(&next).unwrap(),
+        std::fs::read(&plain).unwrap()
+    );
+    Graph::verify(&next).unwrap();
+    small
+        .save_checked_revision(&plain, &next, u64::MAX)
+        .unwrap();
+    assert_eq!(
+        std::fs::read(&plain).unwrap(),
+        std::fs::read(&base).unwrap()
+    );
+}

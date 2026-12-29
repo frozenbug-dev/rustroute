@@ -55,6 +55,11 @@ geo = { version = "0.34", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+linux-raw-sys = { version = "0.12", default-features = false, features = [
+  "general",
+  "ioctl",
+  "no_std",
+] }
 rustix = { version = "1", default-features = false, features = ["fs"] }
 self_cell = { version = "1.2", default-features = false }
 quick-xml = { version = "0.42", default-features = false }

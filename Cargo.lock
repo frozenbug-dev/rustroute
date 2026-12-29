@@ -1659,6 +1659,7 @@ dependencies = [
  "crc32fast",
  "geo",
  "jiff",
+ "linux-raw-sys 0.12.1",
  "memmap2 0.9.12",
  "rayon",
  "reroute-streets",

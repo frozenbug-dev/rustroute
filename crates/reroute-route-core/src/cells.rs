@@ -319,20 +319,67 @@ impl Graph {
         Ok(graph)
     }
 
-    /// Reuse the old partition after splicing. A detached new component, an empty cell
-    /// or an overfull leaf needs a fresh cut. Searches require nested, contiguous cell IDs.
-    pub fn optimize_update(mut self, mut old: Self, recut: &HashSet<i64>) -> Result<Self> {
-        let mut counts = vec![0_u32; finest_cells(&old)];
-        let fits = old.by_place
-            && self.active_vertices().all(|(_, v)| {
-                let Some(n) = counts.get_mut(v.cell as usize) else {
-                    return false;
-                };
+    /// Keep a detached addition or an overflow vertex near the edited roads. A cell
+    /// is a partition of vertices, so placing disconnected roads together creates
+    /// no new connections. Every previously numbered junction stays in its cell.
+    fn nearby_cell(&self, point: crate::Coord, counts: &[u32]) -> Option<u32> {
+        let [x, y] = point.position();
+        for radius in [0.001, 0.01, 0.1] {
+            let mut best = None;
+            self.index().visit(
+                self,
+                [x - radius, y - radius, x + radius, y + radius],
+                |id| {
+                    let s = &self.segments()[id.0 as usize];
+                    for end in [s.from, s.to] {
+                        let v = &self.vertices()[end.0 as usize];
+                        if counts[v.cell as usize] < SIZES[0] {
+                            let key = (point.distance_mm(v.coord), v.cell);
+                            if best.is_none_or(|old| key < old) {
+                                best = Some(key);
+                            }
+                        }
+                    }
+                },
+            );
+            if let Some((_, cell)) = best {
+                return Some(cell);
+            }
+        }
+        None
+    }
+
+    fn fit_update(&mut self, old: &Self) -> Result<bool> {
+        if !old.by_place || old.cells.is_none() {
+            return Ok(false);
+        }
+        let mut counts = vec![0_u32; finest_cells(old)];
+        let mut pending = Vec::new();
+        for (i, v) in self.active_vertices() {
+            if let Some(n) = counts.get_mut(v.cell as usize)
+                && *n < SIZES[0]
+            {
                 *n += 1;
-                *n <= SIZES[0]
-            })
-            && !counts.contains(&0);
-        if !fits {
+            } else if i >= old.vertices().len() && pending.len() < SIZES[0] as usize {
+                pending.push(i);
+            } else {
+                return Ok(false);
+            }
+        }
+        for i in pending {
+            let Some(cell) = old.nearby_cell(self.vertices()[i].coord, &counts) else {
+                return Ok(false);
+            };
+            self.data.vertices.edit()?[i].cell = cell;
+            counts[cell as usize] += 1;
+        }
+        Ok(!counts.contains(&0))
+    }
+
+    /// Reuse the old partition after splicing. Searches need nested, contiguous
+    /// cell IDs, so empty cells or additions with no room nearby need a fresh cut.
+    pub fn optimize_update(mut self, mut old: Self, recut: &HashSet<i64>) -> Result<Self> {
+        if !self.fit_update(&old)? {
             tracing::info!("changed roads no longer fit, rebuilding the partition");
             return self.optimize();
         }
@@ -1557,6 +1604,59 @@ mod tests {
             Graph::verify(&base).unwrap().restrictions(),
             old.restrictions()
         );
+    }
+
+    #[test]
+    fn detached_road_keeps_existing_cells_without_connecting_to_them() {
+        let old = town(11);
+        let mut patch = GraphBuilder::default();
+        let a = patch
+            .vertex(5000, Coord::from_degrees(45.004, 26.004), crate::ALL)
+            .unwrap();
+        let b = patch
+            .vertex(5001, Coord::from_degrees(45.0041, 26.0041), crate::ALL)
+            .unwrap();
+        let class = patch
+            .add_class(&Facts::from([("highway".into(), "primary".into())]))
+            .unwrap();
+        patch
+            .classified_segment(
+                a,
+                b,
+                Span {
+                    way: 5000,
+                    first: 0,
+                    last: 1,
+                },
+                &[],
+                class,
+            )
+            .unwrap();
+        let recut = HashSet::from([5000]);
+        let mut next = patch.splice(&old, &recut, &HashSet::new()).unwrap();
+        next.set_restrictions(old.rules.clone()).unwrap();
+        let before: Vec<_> = old.vertices().iter().map(|v| (v.node, v.cell)).collect();
+        let updated = next.optimize_update(old, &recut).unwrap();
+        assert!(
+            updated
+                .vertices()
+                .iter()
+                .take(before.len())
+                .map(|v| (v.node, v.cell))
+                .eq(before)
+        );
+        let policy = updated.default_policy(Mode::Car);
+        let start = updated.junction(5000).unwrap();
+        assert!(
+            policy
+                .route_vertices(start, updated.junction(5001).unwrap(), false)
+                .is_ok()
+        );
+        assert!(policy.route_vertices(start, VertexId(0), false).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("detached.rr");
+        updated.save(&path).unwrap();
+        Graph::verify(&path).unwrap();
     }
 
     #[test]

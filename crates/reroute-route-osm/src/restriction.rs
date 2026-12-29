@@ -253,42 +253,121 @@ impl Raw {
     }
 }
 
+fn resolve_one(
+    graph: &Graph,
+    r: &Raw,
+    starts: impl Iterator<Item = ArcId>,
+    out: &mut Vec<Restriction>,
+) -> bool {
+    let initial = out.len();
+    for start in starts {
+        if let Some(node) = r.via_node {
+            r.via_node_rules(graph, start, node, out);
+        } else if !r.via_way_rules(graph, start, out) {
+            out.truncate(initial);
+            break;
+        }
+    }
+    let way_of = |arc: ArcId| graph.segments()[arc.segment().0 as usize].span.way;
+    initial == out.len()
+        || r.from.iter().any(|id| {
+            !out[initial..]
+                .iter()
+                .any(|rule| way_of(rule.arcs[0]) == *id)
+        })
+        || r.to.iter().any(|id| {
+            !out[initial..]
+                .iter()
+                .any(|rule| way_of(*rule.arcs.last().unwrap()) == *id)
+        })
+}
+
+fn report_unresolved(
+    r: &Raw,
+    d: &mut Diagnostics,
+    unresolved: &mut std::collections::HashSet<i64>,
+) {
+    if unresolved.insert(r.id) {
+        if d.unresolved_restrictions < 5 {
+            tracing::warn!(
+                relation = r.id,
+                mode_mask = r.modes,
+                "unresolved turn restriction"
+            );
+        }
+        d.unresolved_restrictions += 1;
+    }
+}
+
 pub(super) fn resolve(graph: &Graph, raw: &[Raw]) -> (Vec<Restriction>, Diagnostics) {
     let mut out = vec![];
     let mut d = graph.diagnostics().clone();
     let mut unresolved = std::collections::HashSet::new();
     for r in raw {
-        let initial = out.len();
-        for start in r.from.iter().flat_map(|&way| candidate_starts(graph, way)) {
-            if let Some(node) = r.via_node {
-                r.via_node_rules(graph, start, node, &mut out);
-            } else if !r.via_way_rules(graph, start, &mut out) {
-                out.truncate(initial);
-                break;
+        let starts = r.from.iter().flat_map(|&way| candidate_starts(graph, way));
+        if resolve_one(graph, r, starts, &mut out) {
+            report_unresolved(r, &mut d, &mut unresolved);
+        }
+    }
+    (out, d)
+}
+
+/// Published graphs are in geographic order. Binary searches for millions of
+/// unrelated way IDs can evict the segment table repeatedly. Gather incoming
+/// arcs in one sequential pass, then resolve neighbouring junctions together.
+pub(super) fn resolve_spatial(graph: &Graph, raw: &[Raw]) -> (Vec<Restriction>, Diagnostics) {
+    if raw.is_empty() {
+        return resolve(graph, raw);
+    }
+    let mut starts = std::collections::HashMap::<i64, Vec<ArcId>>::new();
+    // Reject most unrelated ways before touching the larger hash table.
+    let mut filter = vec![0u64; raw.len().next_power_of_two().clamp(64, 1 << 19)];
+    let bit = |way: i64| 1u64 << (way as u32 & 63);
+    let mask = filter.len() - 1;
+    let slot = |way: i64| (way as usize >> 6) & mask;
+    for &way in raw.iter().flat_map(|r| &r.from) {
+        filter[slot(way)] |= bit(way);
+        starts.entry(way).or_default();
+    }
+    for (i, s) in graph.segments().iter().enumerate() {
+        let way = s.span.way;
+        if filter[slot(way)] & bit(way) == 0 || s.retired() {
+            continue;
+        }
+        if let Some(arcs) = starts.get_mut(&way) {
+            for rev in [false, true] {
+                if s.speeds[usize::from(rev)] != [0; 3] {
+                    arcs.push(SegmentId(i as u32).arc(rev));
+                }
             }
         }
-        let way_of = |arc: ArcId| graph.segments()[arc.segment().0 as usize].span.way;
-        let incomplete = initial == out.len()
-            || r.from.iter().any(|id| {
-                !out[initial..]
-                    .iter()
-                    .any(|rule| way_of(rule.arcs[0]) == *id)
-            })
-            || r.to.iter().any(|id| {
-                !out[initial..]
-                    .iter()
-                    .any(|rule| way_of(*rule.arcs.last().unwrap()) == *id)
-            });
-        if incomplete && unresolved.insert(r.id) {
-            if d.unresolved_restrictions < 5 {
-                tracing::warn!(
-                    relation = r.id,
-                    mode_mask = r.modes,
-                    "unresolved turn restriction"
-                );
-            }
-            d.unresolved_restrictions += 1;
+    }
+    let mut order: Vec<_> = (0..raw.len()).collect();
+    order.sort_by_cached_key(|&i| {
+        raw[i]
+            .from
+            .iter()
+            .filter_map(|way| starts[way].first())
+            .map(|arc| arc.0)
+            .min()
+    });
+    let mut resolved = vec![Vec::new(); raw.len()];
+    let mut incomplete = vec![false; raw.len()];
+    for i in order {
+        let r = &raw[i];
+        let arcs = r.from.iter().flat_map(|way| starts[way].iter().copied());
+        incomplete[i] = resolve_one(graph, r, arcs, &mut resolved[i]);
+    }
+    drop(starts);
+    // Restore relation, member and direction order for reproducible graph files.
+    let mut d = graph.diagnostics().clone();
+    let mut unresolved = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(resolved.iter().map(Vec::len).sum());
+    for ((r, missing), rules) in raw.iter().zip(incomplete).zip(resolved) {
+        if missing {
+            report_unresolved(r, &mut d, &mut unresolved);
         }
+        out.extend(rules);
     }
     (out, d)
 }

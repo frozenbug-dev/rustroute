@@ -117,7 +117,7 @@ pub(crate) struct Writer<'a> {
     out: BufWriter<&'a mut File>,
     at: u64,
     entries: Vec<Entry>,
-    previous: Option<Arc<Mapping>>,
+    previous: Option<Previous>,
     limit: u64,
     shared: u64,
     checks: Vec<(u64, usize, u32)>,
@@ -127,18 +127,17 @@ pub(crate) struct Writer<'a> {
 impl Writer<'_> {
     // When the temporary file is a private reflink, skip runs of identical pages.
     // Always write padding too, as the previous section may have been longer.
-    fn append(&mut self, bytes: &[u8]) -> Result<()> {
-        let start = self.at as usize;
+    fn append(&mut self, bytes: &[u8], reference: Option<u64>) -> Result<()> {
         self.at += bytes.len() as u64;
         ensure!(self.at <= self.limit, "graph store size limit exceeded");
-        let Some(old) = &self.previous else {
+        let (Some(old), Some(reference)) = (&self.previous, reference) else {
             self.out.write_all(bytes)?;
             return Ok(());
         };
         let mut skip = 0;
         for (i, page) in bytes.chunks(PAGE).enumerate() {
-            let at = start + i * PAGE;
-            if old.get(at..at + page.len()) == Some(page) {
+            let at = reference as usize + i * PAGE;
+            if old.sections.map.get(at..at + page.len()) == Some(page) {
                 skip += page.len() as i64;
             } else {
                 if skip > 0 {
@@ -168,7 +167,19 @@ impl Writer<'_> {
         chunks: impl IntoIterator<Item = &'r [T]>,
     ) -> Result<()> {
         let start = self.at.next_multiple_of(PAGE as u64);
-        self.append(&[0; PAGE][..(start - self.at) as usize])?;
+        self.append(&[0; PAGE][..(start - self.at) as usize], Some(self.at))?;
+        let chunks: Vec<_> = chunks.into_iter().collect();
+        let size = chunks
+            .iter()
+            .map(|rows| size_of_val(*rows) as u64)
+            .sum::<u64>();
+        ensure!(
+            start.saturating_add(size) <= self.limit,
+            "graph store size limit exceeded"
+        );
+        let (prefix, reference) = self.previous.as_ref().map_or((0, None), |old| {
+            old.align(self.out.get_ref(), kind, part, start, size)
+        });
         let mut hash = crc32fast::Hasher::new();
         let mut len = 0;
         for rows in chunks {
@@ -177,7 +188,15 @@ impl Writer<'_> {
                 hash.update(bytes);
                 let shared = self.shared;
                 let offset = self.at;
-                self.append(bytes)?;
+                // Only complete pages were relocated. The final partial page and
+                // any new tail still belong to the initial whole-file clone.
+                let split = prefix.saturating_sub(len).min(bytes.len() as u64) as usize;
+                if split > 0 {
+                    self.append(&bytes[..split], reference.map(|at| at + len))?;
+                }
+                if split < bytes.len() {
+                    self.append(&bytes[split..], Some(self.at))?;
+                }
                 // Unwritten bytes matched the immutable source before the reflink
                 // was published. Read back only chunks containing actual writes.
                 if self.previous.is_some() && self.shared - shared != bytes.len() as u64 {
@@ -390,12 +409,66 @@ const BARRIERS: [Section; 4] = [
     Section::BarrierBytes,
 ];
 
-fn clone_pages(target: &File, previous: Option<&Path>, limit: u64) -> Result<Option<Arc<Mapping>>> {
+struct Previous {
+    #[cfg(target_os = "linux")]
+    source: File,
+    sections: Sections,
+}
+
+impl Previous {
+    /// A growing table can displace all later sections by a few pages. Clone the
+    /// common prefix at the new offset before comparing against the old mapping.
+    /// On a failed range clone, rewrite the entire attempted interval.
+    fn align(
+        &self,
+        target: &File,
+        kind: Section,
+        part: u32,
+        start: u64,
+        size: u64,
+    ) -> (u64, Option<u64>) {
+        #[cfg(target_os = "linux")]
+        if let Some(old) = self
+            .sections
+            .entries
+            .iter()
+            .find(|e| e.kind == kind as u32 && e.part == part)
+            && old.start != start
+        {
+            use rustix::ioctl::{self, Opcode, Setter};
+            const CLONE: Opcode = linux_raw_sys::ioctl::FICLONERANGE as Opcode;
+            use std::os::fd::AsRawFd;
+            let len = old.len.min(size) / PAGE as u64 * PAGE as u64;
+            // A zero length means through EOF to FICLONERANGE.
+            if len > 0 {
+                let range = linux_raw_sys::general::file_clone_range {
+                    src_fd: i64::from(self.source.as_raw_fd()),
+                    src_offset: old.start,
+                    src_length: len,
+                    dest_offset: start,
+                };
+
+                // SAFETY: Linux FICLONERANGE reads a file_clone_range through a
+                // pointer. Both descriptors and the request live through the call.
+                let cloned = unsafe { ioctl::ioctl(target, Setter::<CLONE, _>::new(range)) };
+                return (len, cloned.is_ok().then_some(old.start));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (target, kind, part, start, size);
+        (0, None)
+    }
+}
+
+fn clone_pages(target: &File, previous: Option<&Path>, limit: u64) -> Result<Option<Previous>> {
     #[cfg(target_os = "linux")]
     if let Some(path) = previous {
         let source = File::open(path)?;
-        if source.metadata()?.len() <= limit && rustix::fs::ioctl_ficlone(target, &source).is_ok() {
-            return Ok(Some(map_file(&source)?));
+        if source.metadata()?.len() <= limit
+            && rustix::fs::ioctl_ficlone(target, &source).is_ok()
+            && let Ok(sections) = Sections::read(&source)
+        {
+            return Ok(Some(Previous { source, sections }));
         }
     }
     #[cfg(not(target_os = "linux"))]

@@ -30,4 +30,5 @@ openapi = ["dep:utoipa"]
 workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+linux-raw-sys.workspace = true
 rustix.workspace = true

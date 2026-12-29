@@ -440,7 +440,7 @@ fn update_history(
         "recut affected roads"
     );
     let graph = builder.splice_resolved(&previous, &patch.recut, &patch.dirty, |graph| {
-        restriction::resolve(graph, &restrictions)
+        restriction::resolve_spatial(graph, &restrictions)
     })?;
     if options.strict {
         ensure!(

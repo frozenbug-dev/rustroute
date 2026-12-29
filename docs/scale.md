@@ -2,6 +2,8 @@
 
 rustroute keeps a graph in fixed-width tables that are mapped from the graph file, so a graph can be larger than the memory of the machine that serves it. This page records what was measured and where the tables stand. Europe and the whole planet have been built and served on a 61 GiB machine, and served within 6 and 8 GiB.
 
+For the combined routing and tile build, see [planet measurements with streets, indoor layers and replication replay](build-parity.md#planet-with-streets-and-indoor-layers).
+
 ## Europe
 
 Geofabrik's Europe extract (35.7 GB PBF), measured in December 2026 on one Linux host with 32 threads and 61 GiB of memory, with swap disabled. "Before" is the version that read the whole graph into memory and searched along every road.
@@ -209,7 +211,7 @@ In a second run on the same Romania extract (336,010,569 bytes), the speed edit 
 
 The grouped index saved 40% of the exact index size for 90 ms more on this edit. Exact lookup read 25 of 5,822 PBF data blocks. Grouped lookup read 40. These figures count source reads by the process, including any repeated blocks, independently of the OS page cache. Broad edits can touch many more blocks. The replay benchmark includes compact index construction in the first update by default and reports managed index bytes separately. Use `--scan` for the sequential baseline or [prebuild an index](reroute-engine.md) and pass `--index PATH` to measure steady-state updates.
 
-A separate `impact` export for the same edit reached 14 affected IDs and required 46,047 objects per side after expanding all relation members. Limiting member expansion to multipolygon and boundary relations kept all 14 affected IDs and reduced the result to 18 objects per side. Tile consumers should select relation types according to their style. Europe and planet throughput and long-term replication storage remain unmeasured.
+A separate `impact` export for the same edit reached 14 affected IDs and required 46,047 objects per side after expanding all relation members. Limiting member expansion to multipolygon and boundary relations kept all 14 affected IDs and reduced the result to 18 objects per side. Tile consumers should select relation types according to their style. Long-term replication storage remains unmeasured.
 
 With automatic indexing, two consecutive synthetic speed changes on Romania way 1760 took 11.41 s and 1.86 s in one replay. The first update spent 9.57 s building the 35,507,481-byte managed index. The second reused it and read 40 PBF blocks (7,813,111 bytes). These times include graph publication.
 

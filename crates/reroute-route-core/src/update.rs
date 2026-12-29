@@ -131,7 +131,7 @@ impl GraphBuilder {
     }
 
     // Grow the old cells along new roads from their existing junctions. Ties follow
-    // node order, then source way order. An isolated new component needs repartitioning.
+    // node order, then source way order. Detached components are placed after counting free slots.
     fn merge_vertices(&mut self, old: &Graph, changed: &HashSet<i64>) -> Result<Vec<VertexId>> {
         let fresh = std::mem::take(&mut self.vertices);
         let pending: HashMap<_, _> = fresh.iter().enumerate().map(|(i, v)| (v.node, i)).collect();
