@@ -107,7 +107,7 @@ fn write_json(out: impl Write, data: &impl Serialize) -> Result<()> {
 fn summary(g: &Graph) -> serde_json::Value {
     json!({
         "format": g.format_version(),
-        "vertices": g.vertices().len(),
+        "vertices": g.active_vertices().count(),
         "segments": g.active_segments().count(),
         "arcs": g.arc_count(),
         "restriction_sequences": g.restrictions().len(),

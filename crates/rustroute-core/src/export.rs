@@ -150,7 +150,7 @@ impl Graph {
                 "vertices.csv",
                 &["vertex", "node", "lat_e7", "lon_e7", "pass_modes"],
             )?;
-            for (i, v) in self.vertices().iter().enumerate() {
+            for (i, v) in self.active_vertices() {
                 t.line(&format!(
                     "{i},{},{},{},{}",
                     v.node,
@@ -374,7 +374,7 @@ impl Policy<'_> {
             let mut ids: HashMap<State, u32> = HashMap::new();
             let mut queue = VecDeque::new();
             let mut error = None;
-            for v in 0..graph.vertices().len() {
+            for (v, _) in graph.active_vertices() {
                 self.departures(VertexId(v as u32), |t| {
                     let r = intern(graph, &mut ids, t.to, &mut states, &mut queue).and_then(|to| {
                         moves.line(&format!(

@@ -3,7 +3,7 @@ use super::{ALL, ArcId, Graph, Mode, SegmentId};
 use anyhow::{Context, Result, ensure};
 use std::collections::{HashMap, HashSet, VecDeque};
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct TurnCondition {
@@ -20,7 +20,7 @@ impl TurnCondition {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Restriction {
     pub relation: i64,
     pub modes: u8,
@@ -73,6 +73,25 @@ pub(super) fn check(graph: &Graph, rules: &[Restriction]) -> Result<()> {
 }
 
 impl Turns {
+    /// Translate prefix numbers by their arc sequences. Inserting a rule early
+    /// in the trie can renumber every unrelated prefix that follows it.
+    pub(super) fn translate(&self, new: &Self) -> Vec<u32> {
+        let mut edges = vec![(0, ArcId(0)); self.nodes.len()];
+        for (&edge, &child) in &self.next {
+            edges[child as usize] = edge;
+        }
+        let mut ids = vec![0; edges.len().max(1)];
+        // Parents always precede their children in compilation order.
+        for (i, (parent, arc)) in edges.into_iter().enumerate().skip(1) {
+            ids[i] = new
+                .next
+                .get(&(ids[parent as usize], arc))
+                .copied()
+                .unwrap_or(u32::MAX);
+        }
+        ids
+    }
+
     pub(super) fn starts(&self, arc: ArcId) -> bool {
         self.next.contains_key(&(0, arc))
     }

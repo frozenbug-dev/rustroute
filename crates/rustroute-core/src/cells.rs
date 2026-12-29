@@ -123,6 +123,37 @@ pub(crate) struct Cells {
     pub modes: [Overlay; 3],
 }
 
+impl Overlay {
+    /// Translate both axes in place only if no crossing disappears or changes
+    /// order. Otherwise the general pass rebuilds axes and matches clean cells.
+    fn translate(&mut self, ids: Option<&[u32]>) -> Result<bool> {
+        let Some(ids) = ids else { return Ok(true) };
+        let translated = |c: &Crossing| ids.get(c.history as usize).copied().unwrap_or(u32::MAX);
+        for level in &self.levels {
+            for axis in [&level.entries, &level.exits] {
+                if axis.iter().any(|c| translated(c) == u32::MAX)
+                    || axis
+                        .windows(2)
+                        .any(|p| p[0].arc == p[1].arc && translated(&p[0]) >= translated(&p[1]))
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        for level in &mut self.levels {
+            for axis in [&mut level.entries, &mut level.exits] {
+                for c in axis.edit()? {
+                    let id = translated(c);
+                    if c.history != id {
+                        c.history = id;
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
 /// Cells to search road by road, because something in them differs from the stored prices or
 /// is a place the search looks for. One set per level.
 #[derive(Debug, Clone, Default)]
@@ -208,26 +239,50 @@ impl Graph {
             (self.offsets, self.arcs) = Default::default();
             (self.node_order, self.way_order) = (None, None);
         }
+        // Partition only live junctions. Keep the extra dense numbering local
+        // to repartitioning, never in the published graph.
+        let mut dense = Vec::new();
+        let coords: Vec<_> = if self.format_version() >= crate::storage::STABLE_VERTICES {
+            dense.resize(self.vertices().len(), 0);
+            self.active_vertices()
+                .enumerate()
+                .map(|(i, (slot, v))| {
+                    dense[slot] = i as u32;
+                    v.coord
+                })
+                .collect()
+        } else {
+            self.vertices().par_iter().map(|v| v.coord).collect()
+        };
+        let number = |id: VertexId| dense.get(id.0 as usize).copied().unwrap_or(id.0);
         let link = |i: usize| {
             let s = &self.segments()[i];
             // Most long trips are by car, so cut few roads for cars and rather more paths.
             let car = s.speeds.iter().any(|row| row[Mode::Car as usize] != 0);
-            (s.from.0, s.to.0, if car { 2 } else { 1 })
+            (number(s.from), number(s.to), if car { 2 } else { 1 })
         };
-        let coords: Vec<_> = self.vertices().par_iter().map(|v| v.coord).collect();
         let mut nest = crate::partition::partition(&coords, self.segments().len(), link, sizes);
-        nest.leaves.par_iter_mut().for_each(|leaf| {
-            leaf.sort_by_cached_key(|&v| (crate::spatial_index::morton(coords[v as usize]), v));
-        });
+        if !preserve {
+            nest.leaves.par_iter_mut().for_each(|leaf| {
+                leaf.sort_by_cached_key(|&v| (crate::spatial_index::morton(coords[v as usize]), v));
+            });
+        }
+        drop(dense);
         drop(coords);
         tracing::debug!(cells = nest.leaves.len(), "cut the network into cells");
         let mut graph = if preserve {
             // A new partition only needs new cell membership. Rearranging
             // the segment rows here would invalidate every retained arc ID.
+            let slots: Vec<_> = if self.format_version() >= crate::storage::STABLE_VERTICES {
+                self.active_vertices().map(|(i, _)| i as u32).collect()
+            } else {
+                Vec::new()
+            };
             let vertices = self.data.vertices.edit()?;
             for (i, leaf) in nest.leaves.iter().enumerate() {
                 for &v in leaf {
-                    vertices[v as usize].cell = i as u32;
+                    let slot = slots.get(v as usize).copied().unwrap_or(v);
+                    vertices[slot as usize].cell = i as u32;
                 }
             }
             self.by_place = true;
@@ -269,7 +324,7 @@ impl Graph {
     pub fn optimize_update(mut self, mut old: Self, recut: &HashSet<i64>) -> Result<Self> {
         let mut counts = vec![0_u32; finest_cells(&old)];
         let fits = old.by_place
-            && self.vertices().iter().all(|v| {
+            && self.active_vertices().all(|(_, v)| {
                 let Some(n) = counts.get_mut(v.cell as usize) else {
                     return false;
                 };
@@ -287,19 +342,17 @@ impl Graph {
         self.by_place = true;
         let mut dirty = Open::default();
         let fixed = self.internal_edits(&old, &cells, recut, &mut dirty);
-        // A restriction prefix or a repeated signal can change the price of an arc
-        // beyond the edited roads. Reprice everything if either set changed.
-        let reuse = self.rules == old.rules
-            && self.repeated_lights[..] == old.repeated_lights[..]
-            && self
-                .repeated_lights
-                .iter()
-                .chain(self.rules.iter().flat_map(|r| r.arcs.iter()))
-                .all(|&a| self.segment(a).span == old.segment(a).span);
-        tracing::info!(reuse, fixed, dirty_cells=?dirty.0.iter().map(HashSet::len).collect::<Vec<_>>(), "retained graph partition");
+        let changed_rules = self.rules != old.rules;
+        let fixed = self.control_edits(&old, &cells, &mut dirty, changed_rules) && fixed;
+        tracing::info!(fixed, changed_rules, dirty_cells=?dirty.0.iter().map(HashSet::len).collect::<Vec<_>>(), "retained graph partition");
         for mode in MODES {
-            let previous = std::mem::take(&mut cells.modes[mode as usize]);
-            if reuse && fixed {
+            let mut previous = std::mem::take(&mut cells.modes[mode as usize]);
+            let ids = changed_rules.then(|| {
+                old.default_policy(mode)
+                    .turns()
+                    .translate(self.default_policy(mode).turns())
+            });
+            if fixed && previous.translate(ids.as_deref())? {
                 let mut overlay = self.reprice_cells(&cells, previous, mode, &dirty)?;
                 // A new destination-only link can join areas across other cells.
                 (overlay.areas_by_cell, overlay.areas_by_area) =
@@ -312,7 +365,8 @@ impl Graph {
                 &cells,
                 mode,
                 u32::MAX,
-                reuse.then_some(Reuse {
+                Some(Reuse {
+                    ids: ids.as_deref(),
                     previous: &previous,
                     dirty: &dirty,
                     old: &old,
@@ -321,6 +375,40 @@ impl Graph {
         }
         self.cells = Some(cells);
         Ok(self)
+    }
+
+    /// Signal suppression can change downstream of a recut. Turn rules may
+    /// span several cells, including a via way outside the edited source roads.
+    fn control_edits(
+        &self,
+        old: &Self,
+        cells: &Cells,
+        dirty: &mut Open,
+        changed_rules: bool,
+    ) -> bool {
+        let mut fixed = true;
+        for (graph, other) in [(old, self), (self, old)] {
+            let mut mark = |arc| {
+                let (from, to) = graph.crossed(arc);
+                cells.open(dirty, from);
+                cells.open(dirty, to);
+                from == to
+            };
+            for &arc in graph.repeated_lights.iter() {
+                if other.repeated_lights.binary_search(&arc).is_err() {
+                    mark(arc);
+                }
+            }
+            if changed_rules {
+                let known: HashSet<_> = other.rules.iter().collect();
+                for rule in graph.rules.iter().filter(|r| !known.contains(r)) {
+                    for &arc in &rule.arcs {
+                        fixed &= mark(arc);
+                    }
+                }
+            }
+        }
+        fixed
     }
 
     /// Splicing emits untouched segments in their original order. If the recut
@@ -469,12 +557,7 @@ fn price_mode(
             cells.cell(level, from) != cells.cell(level, to)
         });
         let count = cells.count(level, finest);
-        let plan = Pricing {
-            limit,
-            reuse: reuse
-                .as_ref()
-                .map(|r| (&r.previous.levels[level], r.dirty, r.old)),
-        };
+        let plan = Pricing { limit, reuse };
         let next = price_level(&policy, cells, &overlay, level, count, &crossings, &plan)?;
         tracing::debug!(
             ?mode,
@@ -494,6 +577,7 @@ type Ways = (Vec<Crossing>, Vec<Crossing>, Vec<Price>);
 
 #[derive(Clone, Copy)]
 struct Reuse<'a> {
+    ids: Option<&'a [u32]>,
     previous: &'a Overlay,
     dirty: &'a Open,
     old: &'a Graph,
@@ -501,7 +585,7 @@ struct Reuse<'a> {
 
 struct Pricing<'a> {
     limit: u32,
-    reuse: Option<(&'a Level, &'a Open, &'a Graph)>,
+    reuse: Option<Reuse<'a>>,
 }
 
 impl Pricing<'_> {
@@ -513,7 +597,13 @@ impl Pricing<'_> {
         entries: &[Crossing],
         exits: &[Crossing],
     ) -> Option<Vec<Price>> {
-        let (old, dirty, prior) = self.reuse?;
+        let Reuse {
+            previous,
+            dirty,
+            old: prior,
+            ids,
+        } = self.reuse?;
+        let old = &previous.levels[level];
         if dirty.contains(level, cell) {
             return None;
         }
@@ -524,7 +614,8 @@ impl Pricing<'_> {
         let same = |was: &[Crossing], now: &[Crossing]| {
             was.len() == now.len()
                 && was.iter().zip(now).all(|(x, y)| {
-                    x.history == y.history
+                    ids.map_or(Some(x.history), |map| map.get(x.history as usize).copied())
+                        == Some(y.history)
                         && x.arc.reverse() == y.arc.reverse()
                         && prior.segment(x.arc).span == graph.segment(y.arc).span
                 })
@@ -1207,6 +1298,132 @@ mod tests {
         found
     }
 
+    fn check_prices(graph: &Graph) {
+        let cells = graph.cells.as_ref().unwrap();
+        for mode in MODES {
+            let rebuilt = price_mode(graph, cells, mode, u32::MAX, None).unwrap();
+            let actual = &cells.modes[mode as usize];
+            assert_eq!(&*actual.areas_by_cell, &*rebuilt.areas_by_cell);
+            assert_eq!(&*actual.areas_by_area, &*rebuilt.areas_by_area);
+            for (a, b) in actual.levels.iter().zip(rebuilt.levels) {
+                assert_eq!(&*a.entries, &*b.entries);
+                assert_eq!(&*a.exits, &*b.exits);
+                assert_eq!(&*a.prices, &*b.prices);
+            }
+        }
+    }
+
+    #[test]
+    fn changed_control_prices_match_full_rebuilds() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("town.rr");
+        town(81).save(&base).unwrap();
+        for internal in [true, false] {
+            let old = Graph::verify(&base).unwrap();
+            let mut next = Graph::verify(&base).unwrap();
+            let mut rules = old.rules.clone();
+            let changed = rules
+                .iter()
+                .position(|r| {
+                    r.arcs.iter().all(|&a| {
+                        let (from, to) = old.crossed(a);
+                        from == to
+                    }) == internal
+                })
+                .unwrap();
+            rules.remove(changed);
+            next.set_restrictions(rules).unwrap();
+            let mut dirty = Open::default();
+            assert_eq!(
+                next.control_edits(&old, old.cells.as_ref().unwrap(), &mut dirty, true),
+                internal
+            );
+            assert!(!dirty.0[0].is_empty() && dirty.0[0].len() < finest_cells(&old));
+            let next = next.optimize_update(old, &HashSet::new()).unwrap();
+            check_prices(&next);
+            let restored = Graph::verify(&base)
+                .unwrap()
+                .optimize_update(next, &HashSet::new())
+                .unwrap();
+            check_prices(&restored);
+        }
+
+        let old = Graph::verify(&base).unwrap();
+        let mut next = Graph::verify(&base).unwrap();
+        let arc = *old
+            .arcs
+            .iter()
+            .find(|&&a| {
+                let head = old.segment(a).ends(a.reverse()).1;
+                old.vertices()[head.0 as usize].pass & (LIGHT[0] | LIGHT[1]) != 0
+                    && old.repeated_lights.binary_search(&a).is_err()
+            })
+            .unwrap();
+        let mut lights = old.repeated_lights.to_vec();
+        lights.push(arc);
+        lights.sort_unstable();
+        next.repeated_lights = lights.into();
+        let mut dirty = Open::default();
+        assert!(next.control_edits(&old, old.cells.as_ref().unwrap(), &mut dirty, false));
+        assert!(dirty.contains(0, old.crossed(arc).1));
+        let next = next.optimize_update(old, &HashSet::new()).unwrap();
+        check_prices(&next);
+        check_prices(
+            &Graph::verify(&base)
+                .unwrap()
+                .optimize_update(next, &HashSet::new())
+                .unwrap(),
+        );
+    }
+
+    #[test]
+    fn removing_an_interior_vertex_keeps_the_other_ids() {
+        let old = town(11);
+        let id = VertexId(42);
+        let node = old.vertices()[42].node;
+        let recut = old
+            .segments()
+            .iter()
+            .filter(|s| s.from == id || s.to == id)
+            .map(|s| s.span.way)
+            .collect();
+        let deleted = GraphBuilder::default()
+            .splice(&old, &recut, &HashSet::from([node]))
+            .unwrap()
+            .with_cells(&[8, 24, 70], u32::MAX)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deleted.rr");
+        deleted.save(&path).unwrap();
+        let deleted = Graph::verify(&path).unwrap();
+        assert_eq!(deleted.format_version(), 7);
+        assert!(deleted.vertices()[42].retired());
+        assert_eq!(deleted.junction(node), None);
+        assert!(
+            deleted
+                .default_policy(Mode::Car)
+                .route_vertices(id, id, false)
+                .is_err()
+        );
+        assert_eq!(deleted.active_vertices().count(), old.vertices().len() - 1);
+        for (i, v) in deleted.active_vertices() {
+            assert_eq!(deleted.junction(v.node), Some(VertexId(i as u32)));
+            assert_eq!(v.node, old.vertices()[i].node);
+        }
+        let mut patch = GraphBuilder::default();
+        patch
+            .vertex(node, old.vertices()[42].coord, crate::ALL)
+            .unwrap();
+        let restored = patch
+            .splice(&deleted, &HashSet::new(), &HashSet::from([node]))
+            .unwrap();
+        assert_eq!(
+            restored.junction(node),
+            Some(VertexId(old.vertices().len() as u32))
+        );
+        assert!(restored.vertices()[42].retired());
+    }
+
     #[test]
     fn deleted_arc_slots_survive_reopening_repartition_and_another_update() {
         let dir = tempfile::tempdir().unwrap();
@@ -1325,18 +1542,7 @@ mod tests {
             updated.save(&path).unwrap();
             old = Graph::verify(&path).unwrap();
             assert_eq!(old.junction(5000).is_some(), add);
-            let cells = old.cells.as_ref().unwrap();
-            for mode in MODES {
-                let rebuilt = price_mode(&old, cells, mode, u32::MAX, None).unwrap();
-                let actual = &cells.modes[mode as usize];
-                assert_eq!(&*actual.areas_by_cell, &*rebuilt.areas_by_cell);
-                assert_eq!(&*actual.areas_by_area, &*rebuilt.areas_by_area);
-                for (a, b) in actual.levels.iter().zip(rebuilt.levels) {
-                    assert_eq!(&*a.entries, &*b.entries);
-                    assert_eq!(&*a.exits, &*b.exits);
-                    assert_eq!(&*a.prices, &*b.prices);
-                }
-            }
+            check_prices(&old);
         }
         let no_rules = GraphBuilder::default()
             .splice(&old, &HashSet::new(), &HashSet::new())

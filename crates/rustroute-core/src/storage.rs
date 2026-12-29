@@ -33,6 +33,8 @@ pub(super) const VERSION: u32 = 4;
 pub(super) const PATCHED: u32 = 5;
 /// Retired segment IDs are represented by all-zero slots and never reassigned.
 pub(super) const STABLE: u32 = 6;
+/// Retired vertex slots keep subsequent junction IDs stable.
+pub(super) const STABLE_VERTICES: u32 = 7;
 /// Sections start on a page, so that reading one table does not touch another.
 const PAGE: usize = 4096;
 const ENTRY: usize = 32;
@@ -489,7 +491,7 @@ impl Graph {
         file.read_exact(&mut start).context("truncated graph")?;
         ensure!(&start[..8] == MAGIC, "expected rustroute graph");
         let version = u32::from_le_bytes(start[8..].try_into()?);
-        if matches!(version, VERSION | PATCHED | STABLE) {
+        if matches!(version, VERSION | PATCHED | STABLE | STABLE_VERTICES) {
             Self::from_sections(&Sections::read(&file)?, version)
         } else {
             Self::open_old(path)
@@ -499,7 +501,10 @@ impl Graph {
     /// Open a graph after checking every byte and every reference between its tables.
     pub fn verify(path: &Path) -> Result<Self> {
         let graph = Self::open(path)?;
-        if matches!(graph.format_version(), VERSION | PATCHED | STABLE) {
+        if matches!(
+            graph.format_version(),
+            VERSION | PATCHED | STABLE | STABLE_VERTICES
+        ) {
             let sections = Sections::read(&File::open(path)?)?;
             sections.entries.par_iter().try_for_each(|e| {
                 ensure!(
@@ -617,19 +622,29 @@ impl Graph {
         });
         let rows = self.segments().par_iter().all(|s| {
             if s.retired() {
-                return self.format_version() == STABLE
+                return self.format_version() >= STABLE
                     && bytemuck::bytes_of(s).iter().all(|&b| b == 0);
             }
             s.from.0.max(s.to.0) < vertices as u32
+                && (self.format_version() < STABLE_VERTICES
+                    || (!self.vertices()[s.from.0 as usize].retired()
+                        && !self.vertices()[s.to.0 as usize].retired()))
                 && s.span.last > s.span.first
                 && s.offset as usize + ((s.span.last - s.span.first) as usize) < points
                 && s.class as usize <= self.data.classes.len()
                 && s.group as usize <= self.groups.len()
         });
-        let barriers = self
-            .vertices()
-            .par_iter()
-            .all(|v| v.coord.valid() && v.barrier() as usize <= self.data.barriers.len());
+        let barriers = self.vertices().par_iter().enumerate().all(|(i, v)| {
+            if v.retired() {
+                return self.format_version() == STABLE_VERTICES
+                    && v.pass == 128
+                    && v.node == 0
+                    && v.barrier() == 0
+                    && v.cell == 0
+                    && self.offsets[i] == self.offsets[i + 1];
+            }
+            v.coord.valid() && v.barrier() as usize <= self.data.barriers.len()
+        });
         let arcs = self.arcs.par_iter().all(|a| {
             self.segments()
                 .get(a.segment().0 as usize)

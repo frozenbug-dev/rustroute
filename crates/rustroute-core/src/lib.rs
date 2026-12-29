@@ -161,6 +161,11 @@ pub struct Vertex {
 }
 
 impl Vertex {
+    /// The high bit of the pass mask is reserved for retired RR v7 slots.
+    pub fn retired(&self) -> bool {
+        self.pass & 128 != 0
+    }
+
     fn barrier(&self) -> u32 {
         let [a, b, c] = self.barrier;
         u32::from_le_bytes([a, b, c, 0])
@@ -480,6 +485,9 @@ impl GraphBuilder {
         self.barriers.finish();
         self.potentials = Vec::new();
         for v in self.vertices.make_mut() {
+            if v.retired() {
+                continue;
+            }
             let set = self.nodes.get(&v.node).copied().unwrap_or_default();
             if v.barrier() != set {
                 v.barrier.copy_from_slice(&set.to_le_bytes()[..3]);
@@ -714,8 +722,16 @@ impl Graph {
     pub fn diagnostics(&self) -> &Diagnostics {
         &self.data.diagnostics
     }
+    /// Slots indexed by `VertexId`, including retired junctions.
     pub fn vertices(&self) -> &[Vertex] {
         &self.data.vertices
+    }
+    /// Current junctions paired with their stable slot numbers.
+    pub fn active_vertices(&self) -> impl Iterator<Item = (usize, &Vertex)> {
+        self.vertices()
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| !v.retired())
     }
     /// Slots indexed by `SegmentId`, including retired slots in updated graphs.
     /// Use `active_segments` to iterate over roads without losing their IDs.

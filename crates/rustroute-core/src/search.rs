@@ -451,6 +451,7 @@ impl Policy<'_> {
             self.graph
                 .vertices()
                 .get(v.0 as usize)
+                .filter(|p| !p.retired())
                 .map(|p| p.coord.position())
                 .context("invalid vertex")
         };

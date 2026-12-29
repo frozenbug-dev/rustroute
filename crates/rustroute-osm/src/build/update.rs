@@ -256,8 +256,8 @@ pub fn update_with_index(
     options: &BuildOptions<'_>,
 ) -> Result<Graph> {
     ensure!(
-        matches!(previous.format_version(), 4..=6) && options.sort_bytes >= 128,
-        "updates require RR v4 through v6 and a valid sort budget"
+        matches!(previous.format_version(), 4..=7) && options.sort_bytes >= 128,
+        "updates require RR v4 through v7 and a valid sort budget"
     );
     changes.verify(base, &previous.source_sha256())?;
     let mut patch = Patch {

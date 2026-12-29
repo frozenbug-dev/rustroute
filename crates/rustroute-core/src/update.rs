@@ -29,7 +29,7 @@ impl GraphBuilder {
         resolve: impl FnOnce(&Graph) -> (Vec<crate::Restriction>, crate::Diagnostics),
     ) -> Result<Graph> {
         self.format = Some(old.format_version().max(crate::storage::PATCHED));
-        let (before, after) = self.merge_vertices(old, changed)?;
+        let after = self.merge_vertices(old, changed)?;
         let parts = std::mem::take(&mut self.segments);
         let shapes = std::mem::take(&mut self.points);
         self.segments = Table::new_in(self.dir.as_deref())?;
@@ -62,9 +62,9 @@ impl GraphBuilder {
             if recut.contains(&s.span.way) {
                 if let Some(j) = replacements.remove(&(s.span.way, s.span.first)) {
                     let slot = (keep && parts[j].span.last <= s.span.last).then_some(s.offset);
-                    self.append_part(parts[j], Some(&shapes), &after, &fresh_classes, slot)?;
+                    self.append_part(parts[j], Some(&shapes), Some(&after), &fresh_classes, slot)?;
                 } else {
-                    self.format = Some(crate::storage::STABLE);
+                    self.format = Some(self.format.unwrap().max(crate::storage::STABLE));
                     self.segments.push_checked(Segment::zeroed())?;
                 }
                 continue;
@@ -72,14 +72,14 @@ impl GraphBuilder {
             self.append_part(
                 *s,
                 (!keep).then_some(&old.data.points[..]),
-                &before,
+                None,
                 &classes,
                 keep.then_some(s.offset),
             )?;
         }
         for s in parts.iter() {
             if replacements.contains_key(&(s.span.way, s.span.first)) {
-                self.append_part(*s, Some(&shapes), &after, &fresh_classes, None)?;
+                self.append_part(*s, Some(&shapes), Some(&after), &fresh_classes, None)?;
             }
         }
         ensure!(
@@ -105,11 +105,7 @@ impl GraphBuilder {
 
     // Grow the old cells along new roads from their existing junctions. Ties follow
     // node order, then source way order. An isolated new component needs repartitioning.
-    fn merge_vertices(
-        &mut self,
-        old: &Graph,
-        changed: &HashSet<i64>,
-    ) -> Result<(Vec<VertexId>, Vec<VertexId>)> {
+    fn merge_vertices(&mut self, old: &Graph, changed: &HashSet<i64>) -> Result<Vec<VertexId>> {
         let fresh = std::mem::take(&mut self.vertices);
         let mut pending: HashMap<_, _> =
             fresh.iter().enumerate().map(|(i, v)| (v.node, i)).collect();
@@ -148,26 +144,26 @@ impl GraphBuilder {
         }
         self.vertices = Table::new_in(self.dir.as_deref())?;
         self.vertices.seed(&old.data.vertices)?;
-        let mut before = Vec::with_capacity(old.vertices().len());
         let mut after = vec![VertexId(0); fresh.len()];
-        let mut extra = extra.into_iter();
         for v in old.vertices() {
-            before.push(if let Some(i) = pending.remove(&v.node) {
+            if v.retired() {
+                self.vertices.push_checked(*v)?;
+            } else if let Some(i) = pending.remove(&v.node) {
                 after[i] = self.placed(fresh[i], v.cell)?;
-                after[i]
             } else if changed.contains(&v.node) {
-                if let Some(i) = extra.next() {
-                    after[i] = self.placed(fresh[i], cells[i])?;
-                }
-                VertexId(u32::MAX)
+                self.format = Some(crate::storage::STABLE_VERTICES);
+                self.vertices.push_checked(crate::Vertex {
+                    pass: 128,
+                    ..crate::Vertex::zeroed()
+                })?;
             } else {
-                self.placed(*v, v.cell)?
-            });
+                self.vertices.push_checked(*v)?;
+            }
         }
         for i in extra {
             after[i] = self.placed(fresh[i], cells[i])?;
         }
-        Ok((before, after))
+        Ok(after)
     }
 
     fn placed(&mut self, mut v: crate::Vertex, cell: u32) -> Result<VertexId> {
@@ -292,15 +288,18 @@ impl GraphBuilder {
         &mut self,
         mut s: Segment,
         shapes: Option<&[crate::Coord]>,
-        ids: &[VertexId],
+        ids: Option<&[VertexId]>,
         classes: &[u32],
         slot: Option<u32>,
     ) -> Result<()> {
         s.class = classes[s.class as usize];
-        s.from = ids[s.from.0 as usize];
-        s.to = ids[s.to.0 as usize];
+        if let Some(ids) = ids {
+            s.from = ids[s.from.0 as usize];
+            s.to = ids[s.to.0 as usize];
+        }
         ensure!(
-            s.from.0 != u32::MAX && s.to.0 != u32::MAX,
+            !self.vertices[s.from.0 as usize].retired()
+                && !self.vertices[s.to.0 as usize].retired(),
             "incomplete junction update"
         );
         let start = s.offset as usize;

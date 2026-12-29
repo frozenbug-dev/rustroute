@@ -966,7 +966,7 @@ impl Policy<'_> {
         v.pass & self.mode.bit() != 0 || self.barriers[v.barrier() as usize]
     }
 
-    fn turns(&self) -> &Turns {
+    pub(super) fn turns(&self) -> &Turns {
         self.turns.as_ref().unwrap_or(&self.graph.turns)
     }
 

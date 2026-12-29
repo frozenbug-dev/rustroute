@@ -267,3 +267,18 @@ The London test deleted Ballards Lane (way 74) from the 32.30 GB Europe graph. T
 All 185,940,898 surviving segment slots kept their way ID and starting reference index. Three slots on way 74 and one on neighbouring way 1355414952 retired. One surviving span changed its end. Both updaters produced the same ordered active spans, endpoint IDs, lengths and potential speeds. The Europe benchmark with load testing disabled and one repeat returned identical results for 318 route requests (284 successful) and 12 matrices. Both versions routed the original London test points around the deletion in 75.116 m and 11.488 s.
 
 Preserving arc IDs alone gave little storage benefit on this edit. Removing two vertices changed endpoint IDs on 133,090,288 surviving segments, even though no surviving class or policy group number changed. The repeated traffic signal table lost one entry, triggering full cell repricing despite unchanged turn restrictions and only one affected cell per level. Times are single runs. Writes use GNU time filesystem output counters, including temporary writes. Exclusive revision space comes from Btrfs.
+
+### Stable vertices and local cell pricing
+
+The Ballards Lane deletion above was repeated with [stable vertex IDs](serve.md#stable-arc-ids) and [local signal and turn updates](reroute-engine.md#mixed-edits-and-changes-to-the-road-network). This run used the same source, preparatory edit, index, Btrfs settings and 39 GiB memory limit. The earlier stable-arc run provides the baseline. Each measurement covers one update and publication, excluding preparation.
+
+| Europe deletion | Stable arcs only | Stable vertices and local pricing |
+|---|---:|---:|
+| Elapsed | 220.84 s | 157.21 s |
+| Cumulative writes | 25.94 GiB | 3.12 GiB |
+| Exclusive revision space | 11.62 GiB | 2.55 GiB |
+| Surviving segments with changed endpoint IDs | 133,090,288 | 1 |
+
+All 145,671,255 surviving vertex IDs and 185,940,898 surviving segment IDs stayed in place. Two vertices and four segments retired. One remaining span extended to a different endpoint. Removing one repeated signal required pricing just one cell at each of four levels. The turn rules stayed unchanged. All 318 route results and 12 matrices matched the previous run. The London detour matched down to the trace and snap IDs. Adjacency, lookup and connectivity tables still involve graph-wide work.
+
+Two successive synthetic deletions of real Romanian turn relations compared the previous full pricing pass with local pricing. Both resulting RR files matched byte for byte. Removing relation 28772 inside one cell took 1.48 s and wrote 10.61 MiB, down from 1.97 s and 47.84 MiB. Removing relation 29650 across two finest cells took 1.65 s and wrote 68.60 MiB, previously 1.97 s and 68.64 MiB. In the latter case the updater reconstructed crossing tables and reused unaffected prices. The write figures include temporary tables. The Romania build was also byte-identical to the existing graph and the routing comparison found no differences.

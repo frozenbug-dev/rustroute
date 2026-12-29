@@ -511,7 +511,7 @@ impl Graph {
     /// Find a junction by its original OSM node ID.
     pub fn junction(&self, node: i64) -> Option<VertexId> {
         crate::rows_with(self.vertices(), self.node_order.as_ref(), node, |v| v.node)
-            .next()
+            .find(|&i| !self.vertices()[i].retired())
             .map(|i| VertexId(i as u32))
     }
 
