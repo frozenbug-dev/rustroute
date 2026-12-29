@@ -14,7 +14,15 @@ Indexed updates automatically take a shorter path when every edit changes only t
 
 The updater changes mapped pages privately. Publication still verifies the revision and benefits from a filesystem with reflink support. It still reads graph-wide tables to maintain road classes and policy groups. Unused tag pairs can persist until a rebuild. The revision retains the original import diagnostics.
 
-Mixed edits, ferries, conditional roads, graphs without usable cells and `--scan` use the general reconstruction path. This path can also share the old shape table when every replacement fits its original slot and compaction is unnecessary. See [Europe measurements](scale.md#updating-speed-limits-in-europe).
+See [Europe measurements](scale.md#updating-speed-limits-in-europe).
+
+## Mixed edits and changes to the road network
+
+Mixed edits, ferries, conditional roads, graphs without usable cells and `--scan` use the general updater. It recuts the affected roads and resolves turn restrictions against the new network. It keeps existing road headings and assigns final policy group numbers before writing changed rows. On Linux, placing scratch files on the same reflink-capable filesystem as the graph lets the kernel share unchanged blocks of vertices, segments and growing shape tables. Other filesystems can require full copies.
+
+If all recut segments stay inside their respective finest cells, unchanged segments keep their arc IDs and turn histories and repeated signals remain valid, Rustroute reuses the cell boundaries. It recalculates costs in affected cells and their parents for all three modes. It also recomputes destination-only areas, since a new road can connect previously separate areas. Edits that change crossings or shift arc IDs use the general cell pricing pass. A detached new component or an empty or overfull cell can require a new partition.
+
+Allow space for graph-wide work. This path still rebuilds adjacency, connectivity and lookup tables. See [Romania measurements](scale.md#mixed-and-topology-changing-updates-in-romania).
 
 ## Prebuild an index
 

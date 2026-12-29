@@ -73,6 +73,10 @@ pub(super) fn check(graph: &Graph, rules: &[Restriction]) -> Result<()> {
 }
 
 impl Turns {
+    pub(super) fn starts(&self, arc: ArcId) -> bool {
+        self.next.contains_key(&(0, arc))
+    }
+
     /// The rules must have passed [`check`]. That is not repeated here, because it looks up
     /// roads all over the graph, which takes long when they have to come from a disk.
     pub(super) fn compile<'a>(rules: impl IntoIterator<Item = &'a Restriction>) -> Result<Self> {

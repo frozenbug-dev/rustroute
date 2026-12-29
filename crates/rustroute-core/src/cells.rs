@@ -271,14 +271,7 @@ impl Graph {
         };
         self.by_place = true;
         let mut dirty = Open::default();
-        for graph in [&old, &self] {
-            for s in graph.segments() {
-                if recut.contains(&s.span.way) {
-                    cells.open(&mut dirty, graph.finest_cell(s.from));
-                    cells.open(&mut dirty, graph.finest_cell(s.to));
-                }
-            }
-        }
+        let fixed = self.internal_edits(&old, &cells, recut, &mut dirty);
         // A restriction prefix or a repeated signal can change the price of an arc
         // beyond the edited roads. Reprice everything if either set changed.
         let reuse = self.rules == old.rules
@@ -288,9 +281,17 @@ impl Graph {
                 .iter()
                 .chain(self.rules.iter().flat_map(|r| r.arcs.iter()))
                 .all(|&a| self.segment(a).span == old.segment(a).span);
-        tracing::info!(reuse, dirty_cells=?dirty.0.iter().map(HashSet::len).collect::<Vec<_>>(), "retained graph partition");
+        tracing::info!(reuse, fixed, dirty_cells=?dirty.0.iter().map(HashSet::len).collect::<Vec<_>>(), "retained graph partition");
         for mode in MODES {
             let previous = std::mem::take(&mut cells.modes[mode as usize]);
+            if reuse && fixed {
+                let mut overlay = self.reprice_cells(&cells, previous, mode, &dirty)?;
+                // A new destination-only link can join areas across other cells.
+                (overlay.areas_by_cell, overlay.areas_by_area) =
+                    areas(&self, &self.default_policy(mode));
+                cells.modes[mode as usize] = overlay;
+                continue;
+            }
             cells.modes[mode as usize] = price_mode(
                 &self,
                 &cells,
@@ -305,6 +306,39 @@ impl Graph {
         }
         self.cells = Some(cells);
         Ok(self)
+    }
+
+    /// Splicing emits untouched segments in their original order. If the recut
+    /// slots match throughout the common prefix and any tail consists entirely
+    /// of edited roads, every untouched crossing still has its original arc ID.
+    fn internal_edits(
+        &self,
+        old: &Self,
+        cells: &Cells,
+        recut: &HashSet<i64>,
+        dirty: &mut Open,
+    ) -> bool {
+        let prefix = self.segments().len().min(old.segments().len());
+        let mut fixed = true;
+        for (graph, other) in [(old, self), (self, old)] {
+            let mut tail = 0;
+            for &way in recut {
+                for (i, s) in graph.way_segments(way) {
+                    let from = graph.finest_cell(s.from);
+                    let to = graph.finest_cell(s.to);
+                    cells.open(dirty, from);
+                    cells.open(dirty, to);
+                    fixed &= from == to;
+                    if i < prefix {
+                        fixed &= recut.contains(&other.segments()[i].span.way);
+                    } else {
+                        tail += 1;
+                    }
+                }
+            }
+            fixed &= prefix + tail == graph.segments().len();
+        }
+        fixed
     }
 
     /// The cells of a graph big enough to have any use for them.
@@ -338,14 +372,29 @@ impl Graph {
         }
         // Only car costing reads maxspeed. Turn restrictions and controls are unchanged.
         let mode = Mode::Car;
-        let mut overlay = std::mem::take(&mut cells.modes[mode as usize]);
+        let overlay = std::mem::take(&mut cells.modes[mode as usize]);
+        cells.modes[mode as usize] = self.reprice_cells(&cells, overlay, mode, &dirty)?;
+        self.cells = Some(cells);
+        Ok(())
+    }
+
+    fn reprice_cells(
+        &self,
+        cells: &Cells,
+        mut overlay: Overlay,
+        mode: Mode,
+        dirty: &Open,
+    ) -> Result<Overlay> {
         let policy = self.default_policy(mode);
         let levels = std::mem::take(&mut overlay.levels);
         'levels: for (level, mut current) in levels.into_iter().enumerate() {
-            let ids = &dirty.0[level];
+            let Some(ids) = dirty.0.get(level) else {
+                overlay.levels.push(current);
+                continue;
+            };
             let mut ids: Vec<_> = ids.iter().copied().collect();
             ids.sort_unstable();
-            let mut local = Local::new(&policy, &cells, &overlay);
+            let mut local = Local::new(&policy, cells, &overlay);
             for cell in ids {
                 let [a, b] = [current.rows[cell as usize], current.rows[cell as usize + 1]];
                 let entries = &current.entries[a.entries as usize..b.entries as usize];
@@ -357,7 +406,7 @@ impl Graph {
                 let Some(values) = local.matrix(entries, exits, u32::MAX) else {
                     // This cell now needs wider costs. Rebuild the overlay so its
                     // parent descends through the cell instead of using stale prices.
-                    overlay = price_mode(self, &cells, mode, u32::MAX, None)?;
+                    overlay = price_mode(self, cells, mode, u32::MAX, None)?;
                     break 'levels;
                 };
                 let range = a.prices as usize..b.prices as usize;
@@ -367,9 +416,7 @@ impl Graph {
             }
             overlay.levels.push(current);
         }
-        cells.modes[mode as usize] = overlay;
-        self.cells = Some(cells);
-        Ok(())
+        Ok(overlay)
     }
 }
 
@@ -1142,6 +1189,84 @@ mod tests {
             }
         }
         found
+    }
+
+    #[test]
+    fn internal_road_addition_and_removal_match_full_pricing() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base.rr");
+        town(11).save(&base).unwrap();
+        let mut old = Graph::verify(&base).unwrap();
+        let recut = HashSet::from([5000]);
+        for add in [true, false] {
+            let mut patch = GraphBuilder::new_in(dir.path()).unwrap();
+            let mut changed = HashSet::from([5000]);
+            if add {
+                let v = old.vertices()[0];
+                changed.insert(v.node);
+                let from = patch.vertex(v.node, v.coord, v.pass).unwrap();
+                let to = patch
+                    .vertex(5000, Coord::from_degrees(26.004, 45.004), crate::ALL)
+                    .unwrap();
+                let class = patch
+                    .add_class(&Facts::from([("highway".into(), "residential".into())]))
+                    .unwrap();
+                patch
+                    .classified_segment(
+                        from,
+                        to,
+                        Span {
+                            way: 5000,
+                            first: 0,
+                            last: 1,
+                        },
+                        &[],
+                        class,
+                    )
+                    .unwrap();
+            }
+            let graph = patch
+                .splice_resolved(&old, &recut, &changed, |g| {
+                    (old.rules.clone(), g.diagnostics().clone())
+                })
+                .unwrap();
+            assert!(graph.internal_edits(
+                &old,
+                old.cells.as_ref().unwrap(),
+                &recut,
+                &mut Open::default()
+            ));
+            let updated = graph.optimize_update(old, &recut).unwrap();
+            let path = dir.path().join(if add { "added.rr" } else { "removed.rr" });
+            updated.save(&path).unwrap();
+            old = Graph::verify(&path).unwrap();
+            assert_eq!(old.junction(5000).is_some(), add);
+            let cells = old.cells.as_ref().unwrap();
+            for mode in MODES {
+                let rebuilt = price_mode(&old, cells, mode, u32::MAX, None).unwrap();
+                let actual = &cells.modes[mode as usize];
+                assert_eq!(&*actual.areas_by_cell, &*rebuilt.areas_by_cell);
+                assert_eq!(&*actual.areas_by_area, &*rebuilt.areas_by_area);
+                for (a, b) in actual.levels.iter().zip(rebuilt.levels) {
+                    assert_eq!(&*a.entries, &*b.entries);
+                    assert_eq!(&*a.exits, &*b.exits);
+                    assert_eq!(&*a.prices, &*b.prices);
+                }
+            }
+        }
+        let no_rules = GraphBuilder::default()
+            .splice(&old, &HashSet::new(), &HashSet::new())
+            .unwrap();
+        assert!(
+            no_rules
+                .segments()
+                .iter()
+                .all(|s| !s.starts_restriction(false) && !s.starts_restriction(true))
+        );
+        assert_eq!(
+            Graph::verify(&base).unwrap().restrictions(),
+            old.restrictions()
+        );
     }
 
     #[test]

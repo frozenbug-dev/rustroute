@@ -437,7 +437,9 @@ pub fn build(path: &Path, options: &BuildOptions<'_>) -> Result<Graph> {
         !graph.segments().is_empty(),
         "no routable segments in input"
     );
-    restriction::resolve(&mut graph, &restrictions)?;
+    let (rules, diagnostics) = restriction::resolve(&graph, &restrictions);
+    graph.set_diagnostics(diagnostics);
+    graph.set_restrictions(rules)?;
     tracing::info!(elapsed = ?start.elapsed(), "connected segments");
     let graph = graph.optimize()?;
     let d = graph.diagnostics();

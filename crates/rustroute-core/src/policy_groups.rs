@@ -42,11 +42,44 @@ fn guidance_only(key: &str) -> bool {
     )
 }
 
-pub(crate) fn group(classes: &TagStore, segments: &mut [Segment]) -> Vec<Group> {
-    let (mut groups, ids) = classify(classes);
+pub(crate) fn group(
+    classes: &TagStore,
+    segments: &mut [Segment],
+    previous: Option<&crate::Graph>,
+) -> Vec<Group> {
+    let (mut groups, mut ids) = classify(classes);
+    if let Some(old) = previous {
+        // Freshly cut segments have group zero. Assign surviving groups their
+        // final numbers before touching any rows in the shared segment table.
+        let mut mapping = vec![0; groups.len() + 1];
+        let mut taken = vec![false; mapping.len()];
+        for (s, prior) in segments.iter().zip(old.segments()) {
+            let group = s.group as usize;
+            if group != 0 && group < taken.len() && !taken[group] && s.span == prior.span {
+                let slot = &mut mapping[ids[s.class as usize - 1] as usize];
+                if *slot == 0 {
+                    *slot = s.group;
+                    taken[group] = true;
+                }
+            }
+        }
+        let mut free = (1..mapping.len()).filter(|&i| !taken[i]);
+        for (g, id) in groups.clone().into_iter().zip(&mut mapping[1..]) {
+            if *id == 0 {
+                *id = free.next().expect("one slot per group") as u32;
+            }
+            groups[*id as usize - 1] = g;
+        }
+        for id in &mut ids {
+            *id = mapping[*id as usize];
+        }
+    }
     for segment in segments {
         if segment.class != 0 {
-            segment.group = ids[segment.class as usize - 1];
+            let id = ids[segment.class as usize - 1];
+            if segment.group != id {
+                segment.group = id;
+            }
             let first = &mut groups[segment.group as usize - 1].first_way;
             *first = segment.span.way.min(*first);
         }

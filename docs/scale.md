@@ -235,3 +235,16 @@ With [mapped speed-limit updates](reroute-engine.md#updating-speed-limits), repl
 The second edit is the comparable one. Both runs reused the index. It previously took 205.32 s and wrote 66.25 GiB. Route geometry, durations, posted limits and guidance matched the earlier run for both edits. The mapped revisions retained the older base graph’s import diagnostics, including 318,069 conditional objects. The general updater had counted 318,191 under the newer importer. These are single runs on one way. Cache state affects timing and general edits can still need substantial scratch.
 
 On Romania, the second speed edit to way 1760 took 0.407 s with the managed index. The 20 ms sampler in `bench/updates.py` recorded 476 KiB of writes and no allocated unlinked scratch. A fresh Romania build matched the existing graph byte for byte. For the first edit, `bench/routing.py --compare` found no differences in route or matrix answers between the indexed update and the general `--scan` update.
+
+### Mixed and topology-changing updates in Romania
+
+Two disposable Btrfs stores started with the same 356,430,156-byte graph and used the same prebuilt group-16 index. Each applied four consecutive synthetic changes to the Romania extract. The comparison used the release binary from `218f007` and the [updated reconstruction path](reroute-engine.md#mixed-edits-and-changes-to-the-road-network). Elapsed time includes publication. Writes include temporary tables and publication, measured using GNU time filesystem output counters in 512-byte units. They do not measure exclusive space retained by a revision.
+
+| Edit | Previous time | Updated time | Previous writes | Updated writes |
+|---|---:|---:|---:|---:|
+| Change name and speed on way 1760 | 1.86 s | 1.61 s | 181.06 MiB | 14.58 MiB |
+| Add a residential spur at interior node 10699211811 | 1.82 s | 1.56 s | 292.50 MiB | 16.63 MiB |
+| Remove the spur and its new endpoint | 1.78 s | 1.52 s | 292.43 MiB | 16.64 MiB |
+| Delete existing way 1760 | 2.20 s | 2.14 s | 302.68 MiB | 266.21 MiB |
+
+All four graph files matched the previous updater byte for byte. A fresh Romania build also matched the original graph. The route and matrix comparison after adding the spur found zero differing answers. The first three changes retained crossing IDs and affected one cell per level. Deleting the original way shifted arc IDs and required broader repricing. These are single runs on one neighbourhood. Results depend on edit location, cache state and filesystem support for sharing extents.

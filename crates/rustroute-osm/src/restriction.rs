@@ -253,7 +253,7 @@ impl Raw {
     }
 }
 
-pub(super) fn resolve(graph: &mut Graph, raw: &[Raw]) -> anyhow::Result<()> {
+pub(super) fn resolve(graph: &Graph, raw: &[Raw]) -> (Vec<Restriction>, Diagnostics) {
     let mut out = vec![];
     let mut d = graph.diagnostics().clone();
     let mut unresolved = std::collections::HashSet::new();
@@ -290,8 +290,7 @@ pub(super) fn resolve(graph: &mut Graph, raw: &[Raw]) -> anyhow::Result<()> {
             d.unresolved_restrictions += 1;
         }
     }
-    graph.set_diagnostics(d);
-    graph.set_restrictions(out)
+    (out, d)
 }
 
 fn supported(value: &str) -> bool {

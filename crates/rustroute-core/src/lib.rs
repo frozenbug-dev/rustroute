@@ -462,19 +462,25 @@ impl GraphBuilder {
     }
 
     pub fn build(mut self) -> Result<Graph> {
-        self.classes.finish();
-        self.barriers.finish();
-        self.potentials = Vec::new();
-        for v in self.vertices.make_mut() {
-            let set = self.nodes.get(&v.node).copied().unwrap_or_default();
-            v.barrier.copy_from_slice(&set.to_le_bytes()[..3]);
-        }
         let points = &self.points;
         self.segments.make_mut().par_iter_mut().for_each(|s| {
             let start = s.offset as usize;
             s.set_headings(&points[start..=start + (s.span.last - s.span.first) as usize]);
         });
-        let groups = policy_groups::group(&self.classes, self.segments.make_mut());
+        self.finish_build(None)
+    }
+
+    fn finish_build(mut self, previous: Option<&Graph>) -> Result<Graph> {
+        self.classes.finish();
+        self.barriers.finish();
+        self.potentials = Vec::new();
+        for v in self.vertices.make_mut() {
+            let set = self.nodes.get(&v.node).copied().unwrap_or_default();
+            if v.barrier() != set {
+                v.barrier.copy_from_slice(&set.to_le_bytes()[..3]);
+            }
+        }
+        let groups = policy_groups::group(&self.classes, self.segments.make_mut(), previous);
         let (offsets, arcs) = self.adjacency()?;
         let bounds = search::Bounds::build(&self.segments, &self.classes);
         let mut barrier_use = vec![BarrierUse::default(); self.barriers.len()];
@@ -737,7 +743,10 @@ impl Graph {
         for (list, active) in [(&self.rules, false), (&rules, true)] {
             for rule in list {
                 let arc = rule.arcs[0];
-                segments[arc.segment().0 as usize].set_restriction_start(arc.reverse(), active);
+                let segment = &mut segments[arc.segment().0 as usize];
+                if segment.starts_restriction(arc.reverse()) != active {
+                    segment.set_restriction_start(arc.reverse(), active);
+                }
             }
         }
         self.rules = rules;

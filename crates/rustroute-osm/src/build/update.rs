@@ -310,11 +310,11 @@ pub fn update_with_index(
     // The local join cannot see roads outside the patch. Their shared endpoints must
     // remain vertices even when just one affected way passes through them.
     anchors.extend(
-        previous
-            .vertices()
+        patch
+            .needed
             .iter()
-            .map(|v| v.node)
-            .filter(|n| patch.needed.contains(n) && !patch.dirty.contains(n)),
+            .copied()
+            .filter(|n| !patch.dirty.contains(n) && previous.junction(*n).is_some()),
     );
     let mut ways = Sort::new(dir.path(), sort);
     join(nodes, &mut ways, &mut builder, &anchors, &mut stats)?;
@@ -330,8 +330,9 @@ pub fn update_with_index(
         spill_bytes = stats.bytes,
         "recut affected roads"
     );
-    let mut graph = builder.splice(&previous, &patch.recut, &patch.dirty)?;
-    restriction::resolve(&mut graph, &restrictions)?;
+    let graph = builder.splice_resolved(&previous, &patch.recut, &patch.dirty, |graph| {
+        restriction::resolve(graph, &restrictions)
+    })?;
     if options.strict {
         ensure!(
             *graph.diagnostics() == rustroute_core::Diagnostics::default(),

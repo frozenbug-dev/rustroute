@@ -173,6 +173,57 @@ impl<T: Pod> Table<T> {
         Ok(())
     }
 
+    /// Reconstruct rows over a private copy of the old section, keeping the
+    /// logical length at zero until each row has been checked. Linux can share
+    /// aligned extents. Return the number of complete rows copied by the kernel.
+    pub(super) fn seed(&mut self, source: &Self) -> Result<usize> {
+        #[cfg(target_os = "linux")]
+        if let (Self::Scratch(out), Self::Mapped(input)) = (self, source) {
+            out.reserve(input.rows.len())?;
+            let mut start = (input.rows.as_ptr() as usize - input.map.as_ptr() as usize) as u64;
+            let mut end = 0;
+            let bytes = size_of_val(input.rows);
+            while (end as usize) < bytes {
+                let left = bytes - end as usize;
+                match rustix::fs::copy_file_range(
+                    &input.map.file,
+                    Some(&mut start),
+                    &out.file,
+                    Some(&mut end),
+                    left,
+                ) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => (),
+                }
+            }
+            return Ok(end as usize / size_of::<T>());
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = source;
+        Ok(0)
+    }
+
+    /// Fill any suffix left by a partial kernel copy or a different filesystem.
+    pub(super) fn copy_prefix(&mut self, source: &Self) -> Result<()> {
+        let copied = self.seed(source)?;
+        if let Self::Scratch(out) = self {
+            out.len = copied;
+        }
+        self.extend(&source[copied..])
+    }
+
+    /// Avoid dirtying a shared extent when the reconstructed row is identical.
+    pub(super) fn push_checked(&mut self, row: T) -> Result<()> {
+        if let Self::Scratch(out) = self {
+            let at = out.len * size_of::<T>();
+            if out.map.get(at..at + size_of::<T>()) == Some(bytemuck::bytes_of(&row)) {
+                out.len += 1;
+                return Ok(());
+            }
+        }
+        self.push(row)
+    }
+
     /// Share the checked read-only section until either graph needs to edit it.
     pub(super) fn share_mapping(&self) -> Option<Self> {
         let Self::Mapped(table) = self else {
@@ -297,6 +348,30 @@ mod tests {
             (scratch[1], scratch[39_999], scratch.len()),
             (9, 39_999, 40_003)
         );
+    }
+
+    #[test]
+    fn seeded_rows_can_change_shrink_and_grow_without_writing_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("original");
+        let input: Vec<u32> = (0..20_000).collect();
+        std::fs::write(&path, bytemuck::cast_slice(&input)).unwrap();
+        let map = map_file(&File::open(&path).unwrap()).unwrap();
+        let source = Table::<u32>::mapped(&map, 4096, 70_004).unwrap();
+        for n in [500, 35_000] {
+            let mut output = Table::new_in(Some(dir.path())).unwrap();
+            output.seed(&source).unwrap();
+            assert!(output.is_empty());
+            for i in 0..n {
+                output
+                    .push_checked(if i == 42 { 0 } else { i + 1024 })
+                    .unwrap();
+            }
+            assert_eq!(output.len(), n as usize);
+            assert_eq!(output[42], 0);
+            assert_eq!(output[n as usize - 1], n + 1023);
+        }
+        assert_eq!(&*source, &input[1024..18_525]);
     }
 
     #[test]

@@ -8,16 +8,31 @@ impl GraphBuilder {
     /// The builder already contains the new fragments, all contextual nodes and relations.
     /// A node whose membership changed has had every incident way recut.
     pub fn splice(
+        self,
+        old: &Graph,
+        recut: &HashSet<i64>,
+        changed: &HashSet<i64>,
+    ) -> Result<Graph> {
+        self.splice_resolved(old, recut, changed, |graph| {
+            (Vec::new(), graph.diagnostics().clone())
+        })
+    }
+
+    /// Resolve turn relations against the new adjacency before reconciling
+    /// start flags, so unchanged restrictions never dirty their segment pages.
+    pub fn splice_resolved(
         mut self,
         old: &Graph,
         recut: &HashSet<i64>,
         changed: &HashSet<i64>,
+        resolve: impl FnOnce(&Graph) -> (Vec<crate::Restriction>, crate::Diagnostics),
     ) -> Result<Graph> {
         self.format = Some(crate::storage::PATCHED);
         let (before, after) = self.merge_vertices(old, changed)?;
         let parts = std::mem::take(&mut self.segments);
         let shapes = std::mem::take(&mut self.points);
         self.segments = Table::new_in(self.dir.as_deref())?;
+        self.segments.seed(&old.data.segments)?;
         self.points = Table::new_in(self.dir.as_deref())?;
         let mut replacements = HashMap::new();
         for (i, s) in parts.iter().enumerate() {
@@ -58,8 +73,20 @@ impl GraphBuilder {
             }
         }
         ensure!(!self.segments.is_empty(), "update removes the entire graph");
-        let mut graph = self.build()?;
-        graph.keep_group_numbers(old, recut);
+        let mut graph = self.finish_build(Some(old))?;
+        let (rules, diagnostics) = resolve(&graph);
+        graph.set_diagnostics(diagnostics);
+        graph.set_restrictions(rules)?;
+        // Surviving segments carry their old flags. Remove only obsolete ones.
+        for (i, s) in graph.data.segments.make_mut().iter_mut().enumerate() {
+            for reverse in [false, true] {
+                if s.starts_restriction(reverse)
+                    && !graph.turns.starts(crate::SegmentId(i as u32).arc(reverse))
+                {
+                    s.set_restriction_start(reverse, false);
+                }
+            }
+        }
         Ok(graph)
     }
 
@@ -75,9 +102,9 @@ impl GraphBuilder {
             fresh.iter().enumerate().map(|(i, v)| (v.node, i)).collect();
         ensure!(pending.len() == fresh.len(), "duplicate updated junction");
         let mut cells = vec![u32::MAX; fresh.len()];
-        for v in old.vertices() {
-            if let Some(&i) = pending.get(&v.node) {
-                cells[i] = v.cell;
+        for (i, v) in fresh.iter().enumerate() {
+            if let Some(id) = old.junction(v.node) {
+                cells[i] = old.vertices()[id.0 as usize].cell;
             }
         }
         let mut extra = Vec::new();
@@ -107,6 +134,7 @@ impl GraphBuilder {
             extra.sort_unstable_by_key(|&i| (cells[i], i));
         }
         self.vertices = Table::new_in(self.dir.as_deref())?;
+        self.vertices.seed(&old.data.vertices)?;
         let mut before = Vec::with_capacity(old.vertices().len());
         let mut after = vec![VertexId(0); fresh.len()];
         let mut extra = extra.into_iter();
@@ -129,9 +157,11 @@ impl GraphBuilder {
         Ok((before, after))
     }
 
-    fn placed(&mut self, v: crate::Vertex, cell: u32) -> Result<VertexId> {
-        let id = self.vertex(v.node, v.coord, v.pass)?;
-        self.vertices.make_mut()[id.0 as usize].cell = cell;
+    fn placed(&mut self, mut v: crate::Vertex, cell: u32) -> Result<VertexId> {
+        crate::capacity("vertex", self.vertices.len(), self.limits.vertices)?;
+        let id = VertexId(self.vertices.len() as u32);
+        v.cell = cell;
+        self.vertices.push_checked(v)?;
         Ok(id)
     }
 
@@ -225,14 +255,9 @@ impl GraphBuilder {
         if fixed && let Some(shared) = old.data.points.share_mapping() {
             self.points = shared;
         } else {
-            self.points.reserve_exact(n)?;
-            self.points.extend(&old.data.points)?;
+            self.points.copy_prefix(&old.data.points)?;
         }
-        for s in old
-            .segments()
-            .iter()
-            .filter(|s| recut.contains(&s.span.way))
-        {
+        for (_, s) in recut.iter().flat_map(|&way| old.way_segments(way)) {
             let at = s.offset as usize;
             let end = at + (s.span.last - s.span.first) as usize;
             self.points.edit()?[at..=end].fill(crate::Coord {
@@ -278,43 +303,11 @@ impl GraphBuilder {
             self.points
                 .extend(&shapes.context("missing replacement geometry")?[start..=end])?;
         }
-        // Restrictions are resolved again against the new adjacency.
-        s.set_restriction_start(false, false);
-        s.set_restriction_start(true, false);
-        self.segments.push(s)
-    }
-}
-
-impl Graph {
-    /// Adding a policy group near the start of the class table would otherwise renumber
-    /// millions of untouched segments. Keep the numbers used by surviving roads first.
-    fn keep_group_numbers(&mut self, old: &Self, recut: &HashSet<i64>) {
-        let mut ids = vec![0; self.groups.len() + 1];
-        let mut taken = vec![false; ids.len()];
-        for (s, prior) in self.segments().iter().zip(old.segments()) {
-            let group = prior.group as usize;
-            if s.span == prior.span
-                && !recut.contains(&s.span.way)
-                && group < taken.len()
-                && !taken[group]
-                && ids[s.group as usize] == 0
-            {
-                ids[s.group as usize] = prior.group;
-                taken[group] = true;
-            }
+        // Only replacements have new geometry. Old headings survive renumbering.
+        if let Some(shapes) = shapes {
+            s.set_headings(&shapes[start..=end]);
         }
-        let mut free = (1..ids.len()).filter(|&i| !taken[i]);
-        let groups = self.groups.clone();
-        for (g, id) in groups.iter().zip(&mut ids[1..]) {
-            if *id == 0 {
-                *id = free.next().expect("one slot per group") as u32;
-            }
-            self.groups[*id as usize - 1] = *g;
-        }
-        for s in self.data.segments.make_mut() {
-            s.group = ids[s.group as usize];
-        }
-        self.defaults = Default::default();
+        self.segments.push_checked(s)
     }
 }
 
