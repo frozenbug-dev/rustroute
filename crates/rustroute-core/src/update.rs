@@ -2,6 +2,7 @@
 //! allows it, so both mapped file extents and cell prices can be reused.
 use crate::{Graph, GraphBuilder, Segment, VertexId, table::Table};
 use anyhow::{Context, Result, ensure};
+use bytemuck::Zeroable;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 impl GraphBuilder {
@@ -27,7 +28,7 @@ impl GraphBuilder {
         changed: &HashSet<i64>,
         resolve: impl FnOnce(&Graph) -> (Vec<crate::Restriction>, crate::Diagnostics),
     ) -> Result<Graph> {
-        self.format = Some(crate::storage::PATCHED);
+        self.format = Some(old.format_version().max(crate::storage::PATCHED));
         let (before, after) = self.merge_vertices(old, changed)?;
         let parts = std::mem::take(&mut self.segments);
         let shapes = std::mem::take(&mut self.points);
@@ -51,11 +52,20 @@ impl GraphBuilder {
             .count()
             == parts.len();
         let keep = self.retain_shapes(old, recut, shapes.len(), fixed)?;
+        // Preserve the slot of every surviving source span. Never recycle a
+        // retired pair of arc IDs for another road within this update chain.
         for s in old.segments() {
+            if s.retired() {
+                self.segments.push_checked(*s)?;
+                continue;
+            }
             if recut.contains(&s.span.way) {
                 if let Some(j) = replacements.remove(&(s.span.way, s.span.first)) {
                     let slot = (keep && parts[j].span.last <= s.span.last).then_some(s.offset);
                     self.append_part(parts[j], Some(&shapes), &after, &fresh_classes, slot)?;
+                } else {
+                    self.format = Some(crate::storage::STABLE);
+                    self.segments.push_checked(Segment::zeroed())?;
                 }
                 continue;
             }
@@ -72,7 +82,10 @@ impl GraphBuilder {
                 self.append_part(*s, Some(&shapes), &after, &fresh_classes, None)?;
             }
         }
-        ensure!(!self.segments.is_empty(), "update removes the entire graph");
+        ensure!(
+            self.segments.iter().any(|s| !s.retired()),
+            "update removes the entire graph"
+        );
         let mut graph = self.finish_build(Some(old))?;
         let (rules, diagnostics) = resolve(&graph);
         graph.set_diagnostics(diagnostics);
@@ -203,6 +216,13 @@ impl GraphBuilder {
                 }
             }
         }
+        // Fill remaining holes from the tail. Sliding later classes down would
+        // change the class number on potentially millions of untouched arcs.
+        for i in (0..slots.len()).rev() {
+            if slots[i] == (None, None) {
+                slots.swap_remove(i);
+            }
+        }
         for (original, new) in slots {
             let id = if let Some(i) = original {
                 let facts = old
@@ -246,7 +266,7 @@ impl GraphBuilder {
         let kept: usize = old
             .segments()
             .iter()
-            .filter(|s| !recut.contains(&s.span.way))
+            .filter(|s| !s.retired() && !recut.contains(&s.span.way))
             .map(|s| (s.span.last - s.span.first) as usize + 1)
             .sum();
         if kept < n.saturating_sub(n / 50) {
@@ -392,7 +412,7 @@ impl Graph {
             self.bounds = crate::search::Bounds::build(self.segments(), &self.data.classes);
         }
         self.reprice_speeds(&updates.keys().copied().collect::<Vec<_>>())?;
-        self.data.format = Some(crate::storage::PATCHED);
+        self.data.format = Some(self.format_version().max(crate::storage::PATCHED));
         tracing::info!(
             ways = ways.len(),
             segments = updates.len(),

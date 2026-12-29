@@ -62,7 +62,15 @@ Rollback publishes the previous graph and its source checkpoint under a new publ
 
 `--max-mib` caps logical store files during this invocation, including the candidate, rollback, pinned graphs, managed indexes, journals and manifest. Shared extents still count in full. `--reserve-mib` checks free space on the graph volume at staging and publication. It budgets for a complete output even on a reflink filesystem. Neither option limits external downloads, the original PBF, external indexes, concurrent writers on the volume or temporary build tables and index staging files. Allow room for scratch or put it on another volume with `update --tmp-dir DIR`. `--sort-mib` controls the sort buffers only. Plan for three logical graph files during an update and extra files for pinned readers.
 
-The compressed journal keeps the latest replacement or deletion for each object edited since bootstrap. It grows with distinct edits and is loaded in memory. Periodically publish a fresh full build with its matching checkpoint to reset the journal. If the source goes out of sync, stop replay and do the same. Updated RR v5 files can be queried with the usual CLI commands. Older binaries cannot read them. Full builds still produce RR v4. For an update, `source_sha256` identifies the original digest plus the canonical cumulative changes. Graph-local IDs may change across revisions.
+The compressed journal keeps the latest replacement or deletion for each object edited since bootstrap. It grows with distinct edits and is loaded in memory. Periodically publish a fresh full build with its matching checkpoint to reset the journal. If the source goes out of sync, stop replay and do the same. Full builds produce RR v4. Ordinary patches produce RR v5 until the first segment is retired. That revision and subsequent updates use RR v6. Upgrade servers and other readers before deploying the new updater. The current CLI reads all three formats. For an update, `source_sha256` identifies the original digest plus the canonical cumulative changes.
+
+### Stable arc IDs
+
+Along one continuous update chain, a segment keeps its slot when its OSM way ID and starting node-reference index match. Its forward and reverse arc IDs remain twice the slot and twice the slot plus one, even across repartitioning. A recut can change the end of the span, geometry or access. Always check the current graph before using a cached arc. Vertex IDs can change.
+
+New segments append to the table. Deleting a segment retires both arc IDs. Recreating the road in a later revision assigns a new slot. Each retired slot retains a 48-byte segment row and an entry in the way lookup when present. A full rebuild reclaims these slots and can renumber everything. Treat a rollback followed by different edits as a separate history. Keep the graph revision with any cached IDs.
+
+In the Rust library, `Graph::segments()` exposes physical slots for direct indexing. Use `Graph::active_segments()` to iterate over existing roads with their segment IDs. CSV exports and the segment count in `rustroute validate` exclude retired rows. The segment capacity figure includes them.
 
 ## API documentation
 

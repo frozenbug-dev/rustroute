@@ -311,6 +311,8 @@ rustroute graph --store data/out/romania-store update 101.osc.gz --base data/in/
 
 This feature is experimental. On the first update, Rustroute builds a compact [reroute-engine](docs/reroute-engine.md) index in the graph store. Subsequent updates reuse it to read only candidate PBF blocks. For eligible speed-limit edits, Rustroute keeps the existing road network and recalculates car costs only in affected cells and their parents. Use `--index PATH` for a prebuilt index or `--scan` to trade additional update time for less storage. Mixed edits and new roads can also [reuse cell boundaries and temporary data](docs/reroute-engine.md#mixed-edits-and-changes-to-the-road-network). Linux filesystems with reflinks can share unchanged pages between revisions. Allow space for complete copies on other filesystems. See [running updates and rollback](docs/serve.md#graph-updates) and [disk measurements](docs/scale.md#incremental-updates-in-romania).
 
+Incremental updates preserve [arc IDs](docs/serve.md#stable-arc-ids) for surviving roads. The first update that retires a segment writes RR v6. Upgrade readers before deploying the updater. A full rebuild reclaims retired slots and may renumber arcs.
+
 ### Routing coverage
 
 - Speeds come from road class, mode and numeric speed limits, including directional limits and mph. A profile can add delays. There is no automatic traffic, elevation or traffic-signal model.

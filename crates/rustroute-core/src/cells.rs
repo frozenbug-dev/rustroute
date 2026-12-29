@@ -187,7 +187,7 @@ impl Cells {
 fn finest_cells(graph: &Graph) -> usize {
     // Only needed during construction and full verification. Updated graphs can append
     // junctions to any cell without renumbering the untouched roads.
-    if graph.format_version() == crate::storage::PATCHED {
+    if graph.format_version() >= crate::storage::PATCHED {
         return graph
             .vertices()
             .iter()
@@ -203,8 +203,11 @@ impl Graph {
     /// Morton order, so that neighbours in space are neighbours in the tables at every scale.
     pub(super) fn with_cells(mut self, sizes: &[u32], limit: u32) -> Result<Self> {
         // Worked out again for the new numbers, and too big to keep for nothing.
-        (self.offsets, self.arcs) = Default::default();
-        (self.node_order, self.way_order) = (None, None);
+        let preserve = self.format_version() >= crate::storage::PATCHED;
+        if !preserve {
+            (self.offsets, self.arcs) = Default::default();
+            (self.node_order, self.way_order) = (None, None);
+        }
         let link = |i: usize| {
             let s = &self.segments()[i];
             // Most long trips are by car, so cut few roads for cars and rather more paths.
@@ -218,12 +221,24 @@ impl Graph {
         });
         drop(coords);
         tracing::debug!(cells = nest.leaves.len(), "cut the network into cells");
-        let mut cell = Vec::with_capacity(self.vertices().len());
-        for (i, leaf) in nest.leaves.iter().enumerate() {
-            cell.resize(cell.len() + leaf.len(), i as u32);
-        }
-        let mut graph = self.arrange(&nest.leaves.concat(), |v| cell[v])?;
-        drop(cell);
+        let mut graph = if preserve {
+            // A new partition only needs new cell membership. Rearranging
+            // the segment rows here would invalidate every retained arc ID.
+            let vertices = self.data.vertices.edit()?;
+            for (i, leaf) in nest.leaves.iter().enumerate() {
+                for &v in leaf {
+                    vertices[v as usize].cell = i as u32;
+                }
+            }
+            self.by_place = true;
+            self
+        } else {
+            let mut cell = Vec::with_capacity(self.vertices().len());
+            for (i, leaf) in nest.leaves.iter().enumerate() {
+                cell.resize(cell.len() + leaf.len(), i as u32);
+            }
+            self.arrange(&nest.leaves.concat(), |v| cell[v])?
+        };
         tracing::debug!("numbered the graph by place");
         let up = nest
             .uppers
@@ -330,7 +345,8 @@ impl Graph {
                     cells.open(dirty, to);
                     fixed &= from == to;
                     if i < prefix {
-                        fixed &= recut.contains(&other.segments()[i].span.way);
+                        let prior = &other.segments()[i];
+                        fixed &= prior.retired() || recut.contains(&prior.span.way);
                     } else {
                         tail += 1;
                     }
@@ -1189,6 +1205,74 @@ mod tests {
             }
         }
         found
+    }
+
+    #[test]
+    fn deleted_arc_slots_survive_reopening_repartition_and_another_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = town(11);
+        let removed = base.segments().len() / 2;
+        let way = base.segments()[removed].span.way;
+        let recut = HashSet::from([way]);
+        let deleted = GraphBuilder::default()
+            .splice(&base, &recut, &HashSet::new())
+            .unwrap()
+            .with_cells(&[8, 32, 90], u32::MAX)
+            .unwrap();
+        let path = dir.path().join("deleted.rr");
+        deleted.save(&path).unwrap();
+        let deleted = Graph::verify(&path).unwrap();
+        assert_eq!(deleted.format_version(), 6);
+        assert!(deleted.segments()[removed].retired());
+        assert_eq!(deleted.way_segments(way).count(), 0);
+        assert_eq!(deleted.active_segments().count(), base.segments().len() - 1);
+        assert!(
+            !deleted
+                .arcs
+                .iter()
+                .any(|a| a.segment().0 as usize == removed)
+        );
+        deleted
+            .index()
+            .visit(&deleted, [-180., -90., 180., 90.], |id| {
+                assert_ne!(id.0 as usize, removed);
+            });
+
+        let mut patch = GraphBuilder::default();
+        let [a, b] = [0, 1].map(|i| {
+            let v = deleted.vertices()[i];
+            patch.vertex(v.node, v.coord, v.pass).unwrap()
+        });
+        patch
+            .segment(
+                a,
+                b,
+                Span {
+                    way,
+                    first: 0,
+                    last: 1,
+                },
+                &[],
+                [[10; 3]; 2],
+            )
+            .unwrap();
+        let next = patch
+            .splice(&deleted, &recut, &HashSet::new())
+            .unwrap()
+            .optimize_update(deleted, &recut)
+            .unwrap();
+        assert!(next.segments()[removed].retired());
+        assert_eq!(
+            next.way_segments(way).next().unwrap().0,
+            base.segments().len()
+        );
+        for (i, s) in base.active_segments().filter(|(i, _)| *i != removed) {
+            assert_eq!(next.segments()[i].span, s.span);
+            for reverse in [false, true] {
+                let arc = SegmentId(i as u32).arc(reverse);
+                assert_eq!(next.segment(arc).span, base.segment(arc).span);
+            }
+        }
     }
 
     #[test]

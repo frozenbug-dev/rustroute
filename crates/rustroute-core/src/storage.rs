@@ -31,6 +31,8 @@ pub(super) const VERSION: u32 = 4;
 /// Patched tables can keep old row numbers and append a vertex to any cell. A v4
 /// reader assumes the final vertex belongs to the last cell, so it must reject these.
 pub(super) const PATCHED: u32 = 5;
+/// Retired segment IDs are represented by all-zero slots and never reassigned.
+pub(super) const STABLE: u32 = 6;
 /// Sections start on a page, so that reading one table does not touch another.
 const PAGE: usize = 4096;
 const ENTRY: usize = 32;
@@ -487,7 +489,7 @@ impl Graph {
         file.read_exact(&mut start).context("truncated graph")?;
         ensure!(&start[..8] == MAGIC, "expected rustroute graph");
         let version = u32::from_le_bytes(start[8..].try_into()?);
-        if matches!(version, VERSION | PATCHED) {
+        if matches!(version, VERSION | PATCHED | STABLE) {
             Self::from_sections(&Sections::read(&file)?, version)
         } else {
             Self::open_old(path)
@@ -497,7 +499,7 @@ impl Graph {
     /// Open a graph after checking every byte and every reference between its tables.
     pub fn verify(path: &Path) -> Result<Self> {
         let graph = Self::open(path)?;
-        if matches!(graph.format_version(), VERSION | PATCHED) {
+        if matches!(graph.format_version(), VERSION | PATCHED | STABLE) {
             let sections = Sections::read(&File::open(path)?)?;
             sections.entries.par_iter().try_for_each(|e| {
                 ensure!(
@@ -614,6 +616,10 @@ impl Graph {
                 && inside(&t.tags, t.pair_ends.len())
         });
         let rows = self.segments().par_iter().all(|s| {
+            if s.retired() {
+                return self.format_version() == STABLE
+                    && bytemuck::bytes_of(s).iter().all(|&b| b == 0);
+            }
             s.from.0.max(s.to.0) < vertices as u32
                 && s.span.last > s.span.first
                 && s.offset as usize + ((s.span.last - s.span.first) as usize) < points
@@ -624,7 +630,11 @@ impl Graph {
             .vertices()
             .par_iter()
             .all(|v| v.coord.valid() && v.barrier() as usize <= self.data.barriers.len());
-        let arcs = self.arcs.par_iter().all(|a| a.0 as usize / 2 < segments);
+        let arcs = self.arcs.par_iter().all(|a| {
+            self.segments()
+                .get(a.segment().0 as usize)
+                .is_some_and(|s| !s.retired())
+        });
         let orders = [(&self.node_order, vertices), (&self.way_order, segments)]
             .into_iter()
             .all(|(order, len)| order.as_ref().is_none_or(|o| inside(o, len)));
@@ -635,7 +645,7 @@ impl Graph {
                 && arcs
                 && orders
                 && ascending(&self.offsets, self.arcs.len())
-                && (self.format_version() == PATCHED
+                && (self.format_version() >= PATCHED
                     || self.vertices().is_sorted_by_key(|v| v.cell))
                 && self.vertices().iter().all(|v| (v.cell as usize) < vertices)
                 && self.cells.as_ref().is_none_or(|c| c.fits(self)),

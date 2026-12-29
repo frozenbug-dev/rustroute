@@ -381,7 +381,7 @@ fn through_points_keep_the_approach_barriers_and_one_shared_snap() {
 
 fn network(g: &Graph) -> Vec<String> {
     let mut roads = Vec::new();
-    for (i, s) in g.segments().iter().enumerate() {
+    for (i, s) in g.active_segments() {
         let id = rustroute_core::SegmentId(i as u32);
         let ends = [s.from, s.to].map(|v| {
             let v = g.vertices()[v.0 as usize];

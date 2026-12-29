@@ -18,6 +18,17 @@ pub(super) struct Bounds {
 
 impl Bounds {
     fn shape(points: &[Coord]) -> Self {
+        // A retired slot contributes nothing to the enclosing leaf.
+        if points.is_empty() {
+            let at = |n| Coord {
+                lon_e7: n,
+                lat_e7: n,
+            };
+            return Self {
+                lo: at(i32::MAX),
+                hi: at(i32::MIN),
+            };
+        }
         let mut lo = points[0];
         let mut hi = lo;
         for p in &points[1..] {

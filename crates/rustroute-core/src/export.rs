@@ -187,7 +187,7 @@ impl Graph {
             )?;
             let mut shapes =
                 Table::create(dir, "shapes.csv", &["segment", "seq", "lat_e7", "lon_e7"])?;
-            for (i, s) in self.segments().iter().enumerate() {
+            for (i, s) in self.active_segments() {
                 seg.line(&format!(
                     "{i},{},{},{},{},{},{},{}",
                     s.span.way, s.span.first, s.span.last, s.from.0, s.to.0, s.length_mm, s.class
@@ -221,7 +221,7 @@ impl Graph {
                 "potential_walk_kph",
             ],
         )?;
-        for (i, s) in self.segments().iter().enumerate() {
+        for (i, s) in self.active_segments() {
             for reverse in [false, true] {
                 if !s.enabled(reverse) {
                     continue;

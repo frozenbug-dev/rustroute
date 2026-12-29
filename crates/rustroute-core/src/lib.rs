@@ -186,6 +186,11 @@ pub struct Segment {
 }
 
 impl Segment {
+    /// An RR v6 slot retired by an update. Real spans contain at least two references.
+    pub fn retired(&self) -> bool {
+        self.span.last == 0
+    }
+
     pub fn ends(&self, reverse: bool) -> (VertexId, VertexId) {
         if reverse {
             (self.to, self.from)
@@ -651,6 +656,7 @@ impl Graph {
         rows_with(self.segments(), self.way_order.as_ref(), way, |s| {
             s.span.way
         })
+        .filter(|&i| !self.segments()[i].retired())
     }
 
     /// Use of each fixed-width table, to plan larger builds.
@@ -711,8 +717,16 @@ impl Graph {
     pub fn vertices(&self) -> &[Vertex] {
         &self.data.vertices
     }
+    /// Slots indexed by `SegmentId`, including retired slots in updated graphs.
+    /// Use `active_segments` to iterate over roads without losing their IDs.
     pub fn segments(&self) -> &[Segment] {
         &self.data.segments
+    }
+    pub fn active_segments(&self) -> impl Iterator<Item = (usize, &Segment)> {
+        self.segments()
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.retired())
     }
     pub fn arc_count(&self) -> usize {
         self.arcs.len()
@@ -726,6 +740,9 @@ impl Graph {
     }
     pub fn shape(&self, id: SegmentId) -> &[Coord] {
         let s = &self.data.segments[id.0 as usize];
+        if s.retired() {
+            return &[];
+        }
         let start = s.offset as usize;
         &self.data.points[start..=start + (s.span.last - s.span.first) as usize]
     }

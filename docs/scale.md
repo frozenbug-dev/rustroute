@@ -248,3 +248,9 @@ Two disposable Btrfs stores started with the same 356,430,156-byte graph and use
 | Delete existing way 1760 | 2.20 s | 2.14 s | 302.68 MiB | 266.21 MiB |
 
 All four graph files matched the previous updater byte for byte. A fresh Romania build also matched the original graph. The route and matrix comparison after adding the spur found zero differing answers. The first three changes retained crossing IDs and affected one cell per level. Deleting the original way shifted arc IDs and required broader repricing. These are single runs on one neighbourhood. Results depend on edit location, cache state and filesystem support for sharing extents.
+
+### Stable arc IDs on the Romania deletion
+
+Replaying the four changes above against `e6a94f9` and the [stable ID updater](serve.md#stable-arc-ids) reduced writes for the final deletion from 266.04 MiB to 30.11 MiB. Elapsed time including publication went from 2.07 s to 1.59 s. Both runs used the same prebuilt index and Btrfs store settings. These are single-run process output counters, including scratch writes.
+
+All 2,025,554 surviving segments kept their slots. The graph contained three retired slots from the four edits. The updater reused cell prices outside one affected cell per level. Filling gaps in the road class table from the tail also avoided rewriting segment rows that previously changed only because their class numbers shifted. The route and matrix benchmark reported zero differing answers against the previous updater after deletion.

@@ -108,7 +108,7 @@ fn summary(g: &Graph) -> serde_json::Value {
     json!({
         "format": g.format_version(),
         "vertices": g.vertices().len(),
-        "segments": g.segments().len(),
+        "segments": g.active_segments().count(),
         "arcs": g.arc_count(),
         "restriction_sequences": g.restrictions().len(),
         "capacity": g.capacity(),
@@ -119,12 +119,7 @@ fn summary(g: &Graph) -> serde_json::Value {
 
 fn way_segments(g: &Graph, id: i64) -> Result<serde_json::Value> {
     let mut parts = Vec::new();
-    for (i, s) in g
-        .segments()
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.span.way == id)
-    {
+    for (i, s) in g.way_segments(id) {
         let shape: Vec<_> = g
             .shape(SegmentId(i as u32))
             .iter()
