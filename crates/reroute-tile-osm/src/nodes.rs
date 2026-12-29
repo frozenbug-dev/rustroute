@@ -49,7 +49,7 @@ pub(crate) struct NodeChunk {
 #[derive(Debug)]
 pub struct NodeStore {
     repr: Repr,
-    replacements: std::collections::HashMap<i64, [i32; 2]>,
+    replacements: super::Replacements,
     len: usize,
     /// `[min_lon, min_lat, max_lon, max_lat]` in 1e-7 degrees.
     bounds: Option<[i32; 4]>,
@@ -89,7 +89,7 @@ impl NodeStore {
         }
         Self {
             len: chunks.iter().map(|c| c.ids.len()).sum(),
-            replacements: std::collections::HashMap::new(),
+            replacements: super::Replacements::default(),
             repr: Repr::Sorted {
                 firsts: chunks.iter().map(|c| c.ids[0]).collect(),
                 chunks,
@@ -101,7 +101,7 @@ impl NodeStore {
     pub(crate) fn packed(packed: Packed, bounds: Option<[i32; 4]>) -> Self {
         Self {
             len: packed.len(),
-            replacements: std::collections::HashMap::new(),
+            replacements: super::Replacements::default(),
             repr: Repr::Packed(packed),
             bounds,
         }
@@ -109,7 +109,7 @@ impl NodeStore {
 
     pub(crate) fn dense(dense: Dense, len: usize, bounds: Option<[i32; 4]>) -> Self {
         Self {
-            replacements: std::collections::HashMap::new(),
+            replacements: super::Replacements::default(),
             repr: Repr::Dense(dense),
             len,
             bounds,
@@ -148,29 +148,21 @@ impl NodeStore {
     }
 
     // Separate storage allows insertions anywhere in ID order without rewriting packed blocks.
-    pub(crate) fn add_replacements(
+    pub(super) fn add_replacements(
         &mut self,
-        changes: &super::Changes,
-        mut emit: impl FnMut(&super::OsmElement<'_>),
+        replacements: super::Replacements,
+        count: usize,
+        bounds: Option<[i32; 4]>,
     ) {
-        for (&id, node) in &changes.nodes {
-            let Some(obj) = node else { continue };
-            let (lon, lat) = (obj.lon, obj.lat);
-            self.replacements.insert(id, [lon, lat]);
-            self.len += 1;
-            self.bounds = merge_bounds(self.bounds, Some([lon, lat, lon, lat]));
-            if !obj.tags.is_empty() {
-                emit(&super::OsmElement::node(id, &obj.tags(), lon, lat));
-            }
-        }
+        self.replacements = replacements;
+        self.len += count;
+        self.bounds = merge_bounds(self.bounds, bounds);
     }
 
     /// Location of node `id` in world space.
     #[must_use]
     pub fn get(&self, id: i64) -> Option<WorldPoint> {
-        let [lon, lat] = self
-            .base(id)
-            .or_else(|| self.replacements.get(&id).copied())?;
+        let [lon, lat] = self.base(id).or_else(|| self.replacements.coords(id))?;
         Some(lon_lat_to_world(
             f64::from(lon) * 1e-7,
             f64::from(lat) * 1e-7,

@@ -1,6 +1,6 @@
 use anyhow::Result;
 use clap::Subcommand;
-use reroute_osm::{Changes, Index, Keys, Kind, Snapshot, Store};
+use reroute_osm::{Index, Keys, Kind, Snapshot, Store};
 use std::{
     io,
     path::{Path, PathBuf},
@@ -211,9 +211,9 @@ fn probe(
     let mut idx = Index::open(pbf, index)?;
     let ids = nodes.into_iter().map(|n| (Kind::Node, n)).collect::<Keys>();
     let changes = if let (Some(store), Some(seq)) = (store, sequence) {
-        Store::snapshot(&store, &idx, seq)?
+        Store::reader(&store, &idx, seq)?
     } else {
-        Changes::default()
+        reroute_osm::Reader::default()
     };
     let mut snapshot = Snapshot {
         index: &mut idx,
@@ -235,10 +235,8 @@ fn export_impact(
     relation_type: &[String],
 ) -> Result<()> {
     let mut idx = Index::open(pbf, index)?;
-    let (before, batch) = Store::edit(store, &idx, change)?;
+    let (before, after, batch) = Store::edit_readers(store, &idx, change)?;
     let edited = batch.entries().map(|(key, _)| key).collect();
-    let mut after = before.clone();
-    after.merge(batch);
     let impact = idx.impact(&before, &after, &edited, limit, relation_type)?;
     serde_json::to_writer(io::stdout().lock(), &impact)?;
     Ok(())

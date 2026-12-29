@@ -1,8 +1,10 @@
 //! An atomic source cursor. Runs of equal age merge like carries in a binary counter.
-//! Readers materialize a snapshot under a shared lock, then release the files.
+//! Readers pin immutable files under a shared lock and stream them after release.
 use crate::{Changes, Index, Key, Kind, Object};
+mod reader;
 use anyhow::{Context, Result, ensure};
 use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
+pub use reader::{Overlay, Reader};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -87,8 +89,9 @@ fn stage(dir: &Path) -> Result<NamedTempFile> {
         .prefix(".reroute-pending-")
         .tempfile_in(dir)?)
 }
-type Record = (Key, Option<Object>);
-type Records = Box<dyn Iterator<Item = Result<Record>>>;
+pub type Record = (Key, Option<Object>);
+type Rows<'a> = Box<dyn Iterator<Item = Result<Record>> + 'a>;
+type Records = Rows<'static>;
 
 fn entries(changes: Changes) -> Records {
     let rows = [
@@ -104,57 +107,66 @@ fn entries(changes: Changes) -> Records {
 
 // Inputs are oldest first. Hold one head per run and consume every matching
 // key together, including tombstones. An older value must never reappear.
-fn merge(inputs: Vec<Records>, mut emit: impl FnMut(Record) -> Result<()>) -> Result<()> {
-    let mut streams = inputs;
+fn merged(mut streams: Vec<Records>) -> Result<Records> {
     let mut heads = streams
         .iter_mut()
         .map(|stream| stream.next().transpose())
         .collect::<Result<Vec<_>>>()?;
-    while let Some(key) = heads.iter().flatten().map(|record| record.0).min() {
+    Ok(Box::new(std::iter::from_fn(move || {
+        let key = heads.iter().flatten().map(|record| record.0).min()?;
         let mut latest = None;
         for (stream, head) in streams.iter_mut().zip(&mut heads) {
             if head.as_ref().is_some_and(|r| r.0 == key) {
                 latest = head.take();
-                *head = stream.next().transpose()?;
+                match stream.next().transpose() {
+                    Ok(row) => *head = row,
+                    Err(e) => return Some(Err(e)),
+                }
             }
         }
-        emit(latest.context("missing merge record")?)?;
+        latest.map(Ok)
+    })))
+}
+
+fn write_records(rows: impl Iterator<Item = Result<Record>>, writer: impl Write) -> Result<()> {
+    let mut out = BufWriter::new(GzEncoder::new(writer, Compression::fast()));
+    for record in rows {
+        serde_json::to_writer(&mut out, &record?)?;
+        out.write_all(b"\n")?;
     }
+    out.into_inner()
+        .map_err(io::IntoInnerError::into_error)?
+        .finish()?;
     Ok(())
+}
+
+fn decode(file: impl io::Read + 'static, records: bool) -> Result<Records> {
+    if !records {
+        return Ok(entries(Changes::from_saved(file)?));
+    }
+    let input = BufReader::new(MultiGzDecoder::new(BufReader::new(file)));
+    Ok(Box::new(
+        serde_json::Deserializer::from_reader(input)
+            .into_iter::<Record>()
+            .map(|r| r.map_err(Into::into)),
+    ))
 }
 
 impl Run {
     fn open(&self, dir: &Path) -> Result<Records> {
         let mut file = File::open(run_path(dir, &self.checksum)?)?;
         ensure!(digest(&mut file)? == self.checksum, "damaged source run");
-        if !self.records {
-            // Version 1 stored one JSON map. Convert each legacy run when first merged.
-            return Ok(entries(Changes::from_saved(file)?));
-        }
-        let input = BufReader::new(MultiGzDecoder::new(file));
-        Ok(Box::new(
-            serde_json::Deserializer::from_reader(input)
-                .into_iter::<Record>()
-                .map(|r| r.map_err(Into::into)),
-        ))
+        decode(file, self.records)
     }
     fn write(dir: &Path, inputs: Vec<Records>, level: u32, remaining: u64) -> Result<Self> {
         let mut tmp = stage(dir)?;
-        let mut out = BufWriter::new(GzEncoder::new(
+        write_records(
+            merged(inputs)?,
             BudgetWriter {
                 file: tmp.as_file_mut(),
                 remaining,
             },
-            Compression::fast(),
-        ));
-        merge(inputs, |record| {
-            serde_json::to_writer(&mut out, &record)?;
-            out.write_all(b"\n")?;
-            Ok(())
-        })?;
-        out.into_inner()
-            .map_err(io::IntoInnerError::into_error)?
-            .finish()?;
+        )?;
         tmp.as_file().sync_all()?;
         tmp.as_file_mut().rewind()?;
         let checksum = digest(tmp.as_file_mut())?;
@@ -180,15 +192,15 @@ impl Revision {
     }
     fn load(&self, dir: &Path) -> Result<Changes> {
         let mut changes = Changes::default();
-        merge(self.inputs(dir)?, |((kind, id), o)| {
+        for row in merged(self.inputs(dir)?)? {
+            let ((kind, id), o) = row?;
             let map = match kind {
                 Kind::Node => &mut changes.nodes,
                 Kind::Way => &mut changes.ways,
                 Kind::Relation => &mut changes.relations,
             };
             map.insert(id, o);
-            Ok(())
-        })?;
+        }
         Ok(changes)
     }
 }
@@ -250,6 +262,7 @@ impl Store {
         let _lock = lock(dir, false)?;
         Self::read(dir)
     }
+    /// Materialize all changes. Use [`Self::reader`] for bounded reads.
     pub fn snapshot(dir: &Path, index: &Index, sequence: u64) -> Result<Changes> {
         let _lock = lock(dir, false)?;
         let store = Self::read(dir)?;
@@ -262,7 +275,7 @@ impl Store {
             .find(|r| r.sequence == sequence)
             .context("source revision no longer retained")
     }
-    /// Check the exact input and return the overlay immediately before this batch.
+    /// Materialize the previous overlay. Use [`Self::readers`] to stream both revisions.
     pub fn before(
         dir: &Path,
         base: &str,
@@ -285,7 +298,7 @@ impl Store {
             .context("missing previous source revision")?
             .load(dir)
     }
-    /// Resolve an exact change file against the checkpoint it advanced.
+    /// Materialize an edit and its prior overlay. See [`Self::edit_readers`] for large histories.
     pub fn edit(dir: &Path, index: &Index, path: &Path) -> Result<(Changes, Changes)> {
         let store = Self::status(dir)?;
         let mut file = File::open(path)?;

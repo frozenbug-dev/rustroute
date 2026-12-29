@@ -185,19 +185,30 @@ fn retire(conn: &Connection, id: i64) -> Result<()> {
 
 impl MbTilesSink {
     /// Enable object lookup for selective updates before accepting the first tile.
-    pub fn start_sources(&self, overlay: &[u8]) -> Result<()> {
+    pub fn start_sources(&self, overlay: impl std::io::Read) -> Result<()> {
         self.conn.execute_batch(
             "CREATE TABLE reroute_sources (tile INTEGER PRIMARY KEY, ids BLOB NOT NULL);
              CREATE TABLE reroute_overlay (changes BLOB NOT NULL);",
         )?;
-        self.conn
-            .execute("INSERT INTO reroute_overlay VALUES (?)", [overlay])?;
-        Ok(())
+        put_overlay(&self.conn, overlay)
     }
 
     /// Keep contributors even when all pieces disappear during merging.
     pub fn add_sources(&self, tile: TileCoord, ids: &[u8]) -> Result<()> {
         put_sources(&self.conn, tile, ids)
+    }
+}
+
+// Limit SQLite allocations even when the cumulative history exceeds its single-blob limit.
+fn put_overlay(conn: &Connection, mut input: impl std::io::Read) -> Result<()> {
+    let mut insert = conn.prepare("INSERT INTO reroute_overlay VALUES (?)")?;
+    let mut chunk = vec![0; 64 * 1024];
+    loop {
+        let n = input.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(());
+        }
+        insert.execute([&chunk[..n]])?;
     }
 }
 
@@ -214,10 +225,15 @@ fn put_sources(conn: &Connection, tile: TileCoord, ids: &[u8]) -> Result<()> {
 }
 
 impl Update {
-    pub fn overlay(&self) -> Result<Vec<u8>> {
-        Ok(self
+    pub fn copy_overlay(&self, mut out: impl std::io::Write) -> Result<()> {
+        let mut query = self
             .conn
-            .query_row("SELECT changes FROM reroute_overlay", [], |row| row.get(0))?)
+            .prepare("SELECT changes FROM reroute_overlay ORDER BY rowid")?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            out.write_all(row.get_ref(0)?.as_blob()?)?;
+        }
+        Ok(())
     }
 
     pub fn sources(&self, tile: TileCoord) -> Result<Option<Vec<u8>>> {
@@ -237,9 +253,9 @@ impl Update {
         Ok(())
     }
 
-    pub fn commit_overlay(self, overlay: &[u8]) -> Result<usize> {
-        self.conn
-            .execute("UPDATE reroute_overlay SET changes=?", [overlay])?;
+    pub fn commit_overlay(self, overlay: impl std::io::Read) -> Result<usize> {
+        self.conn.execute("DELETE FROM reroute_overlay", [])?;
+        put_overlay(&self.conn, overlay)?;
         self.finish(&Groups::new())
     }
 }

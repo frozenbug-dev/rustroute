@@ -116,7 +116,15 @@ Each apply merges runs of the same level. To combine all current runs ahead of t
 
 Pass `--max-mib N` to `apply` or `compact` to limit retained plus staged compressed run bytes. The writer syncs the new run before replacing the manifest and collects files that neither retained revision needs. A failed merge leaves the old cursor active. A rollback revision can keep old files alive until the next publication, so explicit compaction can temporarily increase disk usage. Budget separately for the manifest, immutable source, sort files and output archives.
 
-New runs use version 2 of the replication store. Existing version 1 runs remain readable and are loaded into memory when converted. Upgrade all consumers before the first write because older binaries cannot read the new manifest. Applying a change still holds the incoming batch in memory. Consumers materialize the requested cumulative overlay under a shared lock. Periodically rebase on a fresh extract to limit the number of distinct modified objects. Keep the old source available until rollback is no longer needed.
+New runs use version 2 of the replication store. Existing version 1 runs remain readable and are loaded into memory when converted. Upgrade all consumers before the first write because older binaries cannot read the new manifest. Applying a change still holds the incoming batch in memory.
+
+### Snapshot reads
+
+`osm probe`, `osm impact`, shared graph updates and indexed tile updates open and verify the compressed runs under a shared lock. They release the lock before processing records. Open file handles keep that revision readable across publication and compaction. Allow disk space for retired runs until the last reader closes them. They may no longer be visible to the writer’s run budget.
+
+A version 2 scan keeps a decoder and a pending record per run, with memory also depending on the largest individual record. Later runs win, including deletions. The Rust API exposes `Store::reader` for one revision and `Store::readers` for the two sides of an exact batch. The older `Store::snapshot`, `before` and `edit` methods still collect full maps. Graph fingerprints use the same canonical bytes as the original maps.
+
+The base index, edited IDs, affected geometry, graph rules and renderer buffers have separate memory costs. Compressed changes are sequential, so parent searches, dependency expansion and fingerprint checks can each scan the history. Periodically rebase on a fresh extract to limit that work. Keep the old source available until rollback is no longer needed.
 
 ## Geometry for downstream consumers
 

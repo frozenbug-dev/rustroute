@@ -303,6 +303,12 @@ fn compact_preserves_tombstones_checkpoints_and_rollback() {
         expected.merge(Changes::read(&edit).unwrap());
         Store::apply(dir, "local", i as u64 + 1, &edit).unwrap();
     }
+    let pinned = Store::reader(dir, &index, 3).unwrap();
+    let older = Store::reader(dir, &index, 2).unwrap();
+    assert_eq!(
+        pinned.differences(&older).unwrap(),
+        Keys::from([(Node, 3), (Way, 5)])
+    );
     Store::checkpoint(dir, "tiles".into(), Some(2)).unwrap();
     let manifest = dir.join("source.json");
     let before = fs::read(&manifest).unwrap();
@@ -326,6 +332,16 @@ fn compact_preserves_tombstones_checkpoints_and_rollback() {
     Store::checkpoint(dir, "tiles".into(), Some(3)).unwrap();
     Store::apply(dir, "local", 4, &edit).unwrap();
     assert_eq!(Store::snapshot(dir, &index, 4).unwrap(), expected);
+    // The pinned runs survive both compaction and retirement from the manifest.
+    assert!(Store::reader(dir, &index, 2).is_err());
+    for (reader, reference) in [(&older, &previous), (&pinned, &expected)] {
+        assert_eq!(
+            reader.fingerprint(index.source()).unwrap(),
+            reference.fingerprint(index.source()).unwrap()
+        );
+        assert!(reader.differences(reference).unwrap().is_empty());
+        assert!(reader.differences(reader).unwrap().is_empty());
+    }
 }
 
 #[test]
@@ -364,4 +380,30 @@ fn legacy_overlay_is_readable_before_and_after_compaction() {
     Store::compact(dir, u64::MAX).unwrap();
     assert_eq!(Store::snapshot(dir, &index, 9).unwrap(), changes);
     assert!(!dir.join(format!("run-{checksum}.gz")).exists());
+}
+
+#[test]
+fn archived_records_preserve_tombstones_and_read_legacy_maps() {
+    use reroute_osm::Reader;
+    let mut changes = Changes::default();
+    changes.nodes.insert(1, Some(Object::default()));
+    changes.ways.insert(42, None);
+    changes.relations.insert(42, Some(Object::default()));
+    for legacy in [true, false] {
+        let mut file = tempfile::tempfile().unwrap();
+        if legacy {
+            changes.save(&mut file).unwrap();
+        } else {
+            Reader::save(&changes, &mut file).unwrap();
+        }
+        let reader = Reader::from_records(file).unwrap();
+        assert!(reader.differences(&changes).unwrap().is_empty());
+        let mut next = changes.clone();
+        next.ways.clear();
+        next.relations.insert(41, None);
+        assert_eq!(
+            reader.differences(&next).unwrap(),
+            Keys::from([(Way, 42), (Relation, 41)])
+        );
+    }
 }

@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, ensure};
-use reroute_osm::{Changes, Index, Keys, Snapshot};
+use reroute_osm::{Index, Keys, Overlay, Reader, Snapshot};
 use reroute_tile_archive::MbTilesSink;
 use reroute_tile_archive::mbtiles::update::{Groups, Update};
 use reroute_tile_core::{Profile, TileCoord};
@@ -64,8 +64,7 @@ pub(super) fn run<P: Profile>(
     let coverage = Coverage::for_build(bounds, false);
     let layers = renderer.profile.layers();
     let encoder = TileEncoder::new(layers, config.format).with_shared_dict(config.mlt_shared_dict);
-    let mut overlay = Vec::new();
-    config.changes.save(&mut overlay)?;
+
     let check = || -> Result<()> {
         ensure!(
             inputs == fingerprint(renderer.profile, config)?,
@@ -88,7 +87,7 @@ pub(super) fn run<P: Profile>(
         );
         let mut sink =
             MbTilesSink::create_indexed(&config.output, &metadata, &settings, &Groups::new())?;
-        sink.start_sources(&overlay)?;
+        sink.start_sources(save(config, work)?)?;
         let (tiles, _) = encode_tiles(
             renderer.profile,
             config.max_zoom,
@@ -120,7 +119,7 @@ pub(super) fn run<P: Profile>(
         return Ok(());
     };
     check()?;
-    let changed = db.commit_overlay(&overlay)?;
+    let changed = db.commit_overlay(save(config, work)?)?;
     info!(
         tiles = count,
         changed,
@@ -133,6 +132,14 @@ pub(super) fn run<P: Profile>(
     Ok(())
 }
 
+fn save(config: &BuildConfig, work: &Path) -> Result<std::fs::File> {
+    use std::io::Seek;
+    let mut file = tempfile::tempfile_in(work)?;
+    Reader::save(config.overlay(), &mut file)?;
+    file.rewind()?;
+    Ok(file)
+}
+
 fn apply<P: Profile>(
     renderer: &Renderer<'_, P>,
     config: &BuildConfig,
@@ -142,14 +149,11 @@ fn apply<P: Profile>(
     encoder: &TileEncoder<'_>,
     db: &mut Update,
 ) -> Result<Option<(usize, usize)>> {
-    let before = Changes::from_saved(db.overlay()?.as_slice())?;
-    let after = &config.changes;
-    let edits: Keys = before
-        .entries()
-        .chain(after.entries())
-        .map(|(key, _)| key)
-        .filter(|&key| before.get(key) != after.get(key))
-        .collect();
+    let mut file = tempfile::tempfile_in(work)?;
+    db.copy_overlay(&mut file)?;
+    let before = Reader::from_records(file)?;
+    let after = config.overlay();
+    let edits = before.differences(after)?;
     if edits.is_empty() {
         return Ok(None);
     }
@@ -212,7 +216,7 @@ fn footprints<P: Profile>(
     config: &BuildConfig,
     work: &Path,
     index: &mut Index,
-    before: &Changes,
+    before: &dyn Overlay,
     roots: &Keys,
     coverage: &Coverage,
 ) -> Result<Dirty> {
@@ -228,7 +232,7 @@ fn footprints<P: Profile>(
                 .insert(key_layer(key));
             false
         });
-    for changes in [before, &config.changes] {
+    for changes in [before, config.overlay()] {
         render_selected(
             &mut Snapshot { index, changes },
             roots,

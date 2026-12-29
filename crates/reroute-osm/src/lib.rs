@@ -3,7 +3,7 @@ mod impact;
 pub mod pbf;
 pub use impact::{Geometry, Impact};
 mod store;
-pub use store::{Revision, Store};
+pub use store::{Overlay, Reader, Record, Revision, Store};
 mod changes;
 mod index;
 pub mod spill;
@@ -115,7 +115,7 @@ impl Changes {
 #[derive(Debug)]
 pub struct Snapshot<'a> {
     pub index: &'a mut Index,
-    pub changes: &'a Changes,
+    pub changes: &'a dyn Overlay,
 }
 impl Snapshot<'_> {
     /// Stream selected objects, applying overlay replacements and tombstones.
@@ -125,39 +125,26 @@ impl Snapshot<'_> {
         mut keys: Keys,
         mut visit: impl FnMut(Key, Object) -> Result<()>,
     ) -> Result<()> {
-        for (key, object) in self.changes.entries() {
-            if keys.remove(&key)
-                && let Some(object) = object
-            {
-                visit(key, object.clone())?;
-            }
-        }
+        self.changes.select(&mut keys, &mut visit)?;
         self.index.visit_many(&keys, visit)
     }
 
     pub fn objects(&mut self, keys: &Keys) -> Result<Objects> {
         let mut result = Objects::new();
-        let mut base = Keys::new();
-        for &k in keys {
-            match self.changes.get(k) {
-                Some(Some(o)) => {
-                    result.insert(k, o.clone());
-                }
-                Some(None) => (),
-                None => {
-                    base.insert(k);
-                }
-            }
-        }
-        result.extend(self.index.objects(&base)?);
+        self.visit(keys.clone(), |key, o| {
+            anyhow::ensure!(result.insert(key, o).is_none(), "duplicate OSM object");
+            Ok(())
+        })?;
         Ok(result)
     }
     pub fn parents(&mut self, keys: &Keys) -> Result<Keys> {
         let mut result = self.index.parents(keys)?;
-        result.retain(|&k| self.changes.get(k).is_none());
-        for (k, o) in self.changes.entries() {
+        for row in self.changes.records()? {
+            let (k, o) = row?;
             if o.is_some_and(|o| o.children().any(|c| keys.contains(&c))) {
                 result.insert(k);
+            } else {
+                result.remove(&k);
             }
         }
         Ok(result)

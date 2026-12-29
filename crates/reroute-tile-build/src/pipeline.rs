@@ -60,10 +60,20 @@ impl Layers {
     }
 }
 
+impl BuildConfig {
+    fn overlay(&self) -> &dyn reroute_osm::Overlay {
+        if let Some(reader) = &self.reader {
+            reader
+        } else {
+            &self.changes
+        }
+    }
+}
 /// Settings of one build.
 #[derive(Debug)]
 pub(crate) struct BuildConfig {
     pub(crate) osm: PathBuf,
+    pub(crate) reader: Option<reroute_osm::Reader>,
     pub(crate) changes: reroute_tile_osm::Changes,
     pub(crate) index: Option<PathBuf>,
     pub(crate) output: PathBuf,
@@ -743,7 +753,8 @@ fn read_sources<P: Profile>(
     let node_bounds = crate::osm_source::read(
         reroute_tile_osm::Source {
             path: &config.osm,
-            changes: &config.changes,
+            changes: config.overlay(),
+            work,
         },
         renderer,
         store,
@@ -1207,6 +1218,7 @@ mod tests {
     fn test_config(output: PathBuf) -> BuildConfig {
         BuildConfig {
             osm: PathBuf::new(),
+            reader: None,
             changes: reroute_tile_osm::Changes::default(),
             index: None,
             output,

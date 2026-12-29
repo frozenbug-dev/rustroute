@@ -21,7 +21,9 @@ use reroute_tile_core::Progress;
 #[derive(Clone, Copy, Debug)]
 pub struct Source<'a> {
     pub path: &'a Path,
-    pub changes: &'a Changes,
+    pub changes: &'a dyn reroute_osm::Overlay,
+    /// Existing scratch directory for anonymous replacement tables.
+    pub work: &'a Path,
 }
 
 use nodes::{Dense, NodeChunk, merge_bounds};
@@ -30,6 +32,8 @@ use packed::PackedWriter;
 mod members;
 mod multipolygon;
 mod nodes;
+mod replacements;
+use replacements::Replacements;
 mod packed;
 
 #[cfg(test)]
@@ -256,7 +260,13 @@ pub fn read_nodes_and_relations<S, R: Send>(
     keep_relation: impl Fn(&[(&str, &str)]) -> bool + Sync,
 ) -> Result<Pass1<R>, Error> {
     let sink = NodeSink::create(store)?;
-    let changes = source.changes;
+    let replacements::Nodes {
+        ids,
+        extra,
+        added,
+        extent,
+    } = replacements::nodes(source, &init, &finish, &f)?;
+    let (relation_ids, additions) = replacements::relations(source, &keep_relation)?;
     let blocks = par_blocks(
         source.path,
         progress,
@@ -284,21 +294,21 @@ pub fn read_nodes_and_relations<S, R: Send>(
                     ),
                     Item::Pbf(Element::Relation(r)) => {
                         let tags: Vec<(&str, &str)> = r.tags().collect();
-                        if !changes.relations.contains_key(&r.id()) && keep_relation(&tags) {
+                        if !relation_ids.contains(r.id()) && keep_relation(&tags) {
                             relations.push(owned_relation(&r, &tags));
                         }
                         return;
                     }
                     Item::Packed((Kind::Node, id), o) => (id, o.lon, o.lat, o.tags()),
                     Item::Packed((Kind::Relation, id), o) => {
-                        if !changes.relations.contains_key(&id) && keep_relation(&o.tags()) {
+                        if !relation_ids.contains(id) && keep_relation(&o.tags()) {
                             relations.push(replacement_relation(id, o));
                         }
                         return;
                     }
                     Item::Pbf(Element::Way(_)) | Item::Packed((Kind::Way, _), _) => return,
                 };
-                if changes.nodes.contains_key(&id) {
+                if ids.contains_node(id) {
                     return;
                 }
                 count += 1;
@@ -337,20 +347,11 @@ pub fn read_nodes_and_relations<S, R: Send>(
         relations.extend(block_relations);
         results.push(result);
     }
-    for (&id, relation) in &changes.relations {
-        if let Some(obj) = relation
-            && keep_relation(&obj.tags())
-        {
-            relations.push(replacement_relation(id, obj));
-        }
-    }
+    relations.extend(additions);
     relations.sort_unstable_by_key(|r| r.id);
     let mut nodes = sink.finish(chunks, count, bounds)?;
-    if !changes.nodes.is_empty() {
-        let mut state = init();
-        nodes.add_replacements(changes, |node| f(node, &mut state));
-        results.push(finish(state));
-    }
+    nodes.add_replacements(ids, added, extent);
+    results.extend(extra);
     Ok(Pass1 {
         nodes,
         results,
@@ -492,12 +493,23 @@ pub fn read_ways<S, R: Send>(
     f: impl Fn(&OsmElement<'_>, &mut S) + Sync,
     finish: impl Fn(S) -> R + Sync,
 ) -> Result<Vec<R>, Error> {
+    let (way_ids, extra) =
+        Replacements::blocks(source, Kind::Way, &init, &finish, |id, obj, state| {
+            f(
+                &OsmElement {
+                    id,
+                    tags: &obj.tags(),
+                    geometry: OsmGeometry::Way { refs: &obj.refs },
+                },
+                state,
+            );
+        })?;
     let mut results = par_blocks(source.path, progress, &[Kind::Way], |block| {
         let mut state = init();
         let mut refs: Vec<i64> = Vec::new();
         block.for_each_element(|element| {
             if let Item::Packed((Kind::Way, id), o) = element
-                && !source.changes.ways.contains_key(&id)
+                && !way_ids.contains(id)
             {
                 f(
                     &OsmElement {
@@ -511,7 +523,7 @@ pub fn read_ways<S, R: Send>(
             let Item::Pbf(Element::Way(way)) = element else {
                 return;
             };
-            if source.changes.ways.contains_key(&way.id()) {
+            if way_ids.contains(way.id()) {
                 return;
             }
             let tags: Vec<(&str, &str)> = way.tags().collect();
@@ -526,21 +538,6 @@ pub fn read_ways<S, R: Send>(
         });
         finish(state)
     })?;
-    if !source.changes.ways.is_empty() {
-        let mut state = init();
-        for (&id, way) in &source.changes.ways {
-            if let Some(obj) = way {
-                f(
-                    &OsmElement {
-                        id,
-                        tags: &obj.tags(),
-                        geometry: OsmGeometry::Way { refs: &obj.refs },
-                    },
-                    &mut state,
-                );
-            }
-        }
-        results.push(finish(state));
-    }
+    results.extend(extra);
     Ok(results)
 }

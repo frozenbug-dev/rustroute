@@ -33,7 +33,7 @@ impl Patch {
     pub(super) fn indexed(
         &mut self,
         idx: &mut Index,
-        changes: &mut Changes,
+        history: &mut super::update::History<'_>,
         batch: Changes,
         import: &mut Import<'_>,
         previous: &mut reroute_route_core::Graph,
@@ -45,7 +45,7 @@ impl Patch {
             .collect();
         let old = Snapshot {
             index: idx,
-            changes,
+            changes: history.prior(),
         }
         .objects(&edits)?;
         // Rejoin incomplete extracts so a missing reference on an edited road
@@ -54,7 +54,7 @@ impl Patch {
             && let Some(edits) = speed_edits(&old, &batch)
             && previous.patch_speed_limits(&edits)?
         {
-            changes.merge(batch);
+            history.apply(batch);
             return Ok(true);
         }
         self.dirty.extend(batch.nodes.keys());
@@ -66,7 +66,7 @@ impl Patch {
                     .filter_map(|(role, kind, id)| (role == "via" && kind == "node").then_some(id)),
             );
         }
-        changes.merge(batch);
+        let changes = history.apply(batch);
         let dirty = self.dirty.iter().map(|&id| (Kind::Node, id)).collect();
         let mut snapshot = Snapshot {
             index: idx,
@@ -87,43 +87,35 @@ impl Patch {
             import.node(id, n.lat, n.lon, Tags(&n.tags()), true)?;
         }
         // These rules are re-resolved against the spliced graph, including unchanged roads.
-        let context = idx.context(RULES)?;
-        for (&id, n) in context
-            .nodes
-            .iter()
-            .filter(|(id, _)| !changes.nodes.contains_key(id))
-            .chain(&changes.nodes)
-        {
-            if !self.needed.contains(&id)
-                && let Some(n) = n
-            {
-                import.node(id, n.lat, n.lon, Tags(&n.tags()), false)?;
-            }
+        let mut context = idx.context(RULES)?;
+        for row in changes.records()? {
+            let ((kind, id), _) = row?;
+            match kind {
+                Kind::Node => context.nodes.remove(&id),
+                Kind::Way => context.ways.remove(&id),
+                Kind::Relation => context.relations.remove(&id),
+            };
         }
-        for (&id, w) in context
-            .ways
-            .iter()
-            .filter(|(id, _)| !changes.ways.contains_key(id))
-            .chain(&changes.ways)
-        {
-            if !roads.contains_key(&(Kind::Way, id))
-                && let Some(w) = w
-            {
-                let pairs = w.tags();
-                let tags = Tags(&pairs);
-                if (tags.get("highway").is_some() || tags.ferry()) && tags.conditional() {
+        let base = context.entries().map(|(key, o)| Ok((key, o.cloned())));
+        for row in base.chain(changes.records()?) {
+            let ((kind, id), Some(o)) = row? else {
+                continue;
+            };
+            let pairs = o.tags();
+            let tags = Tags(&pairs);
+            match kind {
+                Kind::Node if !self.needed.contains(&id) => {
+                    import.node(id, o.lat, o.lon, tags, false)?;
+                }
+                Kind::Way
+                    if !roads.contains_key(&(kind, id))
+                        && (tags.get("highway").is_some() || tags.ferry())
+                        && tags.conditional() =>
+                {
                     import.builder.diagnostics.conditional_objects += 1;
                 }
-            }
-        }
-        for (&id, r) in context
-            .relations
-            .iter()
-            .filter(|(id, _)| !changes.relations.contains_key(id))
-            .chain(&changes.relations)
-        {
-            if let Some(r) = r {
-                import.relation(id, r.members(), Tags(&r.tags()));
+                Kind::Relation => import.relation(id, o.members(), tags),
+                _ => {}
             }
         }
         tracing::info!(

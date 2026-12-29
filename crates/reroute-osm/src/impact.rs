@@ -1,5 +1,5 @@
 //! Reconstruct both sides of changed OSM geometry for downstream renderers.
-use crate::{Changes, Index, Key, Keys, Kind, Objects, Snapshot};
+use crate::{Index, Key, Keys, Kind, Objects, Overlay, Snapshot};
 use anyhow::{Result, ensure};
 use serde::Serialize;
 
@@ -66,8 +66,8 @@ impl Index {
     /// A renderer must still expand style-dependent neighbours and buffered coverage.
     pub fn impact(
         &mut self,
-        before: &Changes,
-        after: &Changes,
+        before: &dyn Overlay,
+        after: &dyn Overlay,
         edited: &Keys,
         limit: usize,
         relations: &[String],

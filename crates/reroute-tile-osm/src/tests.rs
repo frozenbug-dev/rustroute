@@ -17,6 +17,7 @@ fn reads_monaco_when_available() {
         Source {
             path: &path,
             changes: &Changes::default(),
+            work: path.parent().unwrap(),
         },
         &progress,
         &NodeStoreKind::Sorted,
@@ -45,6 +46,7 @@ fn reads_monaco_when_available() {
         Source {
             path: &path,
             changes: &Changes::default(),
+            work: path.parent().unwrap(),
         },
         &progress,
         Vec::new,
@@ -101,6 +103,7 @@ fn dense_and_packed_stores_match_sorted_on_monaco() {
             Source {
                 path: &path,
                 changes: &Changes::default(),
+                work: path.parent().unwrap(),
             },
             &Progress::default(),
             kind,
@@ -122,6 +125,7 @@ fn dense_and_packed_stores_match_sorted_on_monaco() {
         Source {
             path: &path,
             changes: &Changes::default(),
+            work: path.parent().unwrap(),
         },
         &Progress::default(),
         Vec::new,

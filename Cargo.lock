@@ -1760,6 +1760,7 @@ dependencies = [
  "reroute-osm",
  "reroute-tile-core",
  "reroute-tile-geom",
+ "tempfile",
 ]
 
 [[package]]

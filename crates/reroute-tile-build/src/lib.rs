@@ -271,6 +271,7 @@ fn read_importance(path: &Path) -> anyhow::Result<Importance> {
 fn build(
     args: BuildArgs,
     update: Option<reroute_tile_osm::Changes>,
+    reader: Option<reroute_osm::Reader>,
     index: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     let BuildArgs {
@@ -322,6 +323,7 @@ fn build(
     let incremental = update.is_some();
     let config = pipeline::BuildConfig {
         changes: update.unwrap_or_default(),
+        reader,
         index,
         osm,
         output,
@@ -387,7 +389,7 @@ fn render(
 
 pub fn run(command: Command) -> anyhow::Result<()> {
     match command {
-        Command::Build(args) => build(*args, None, None),
+        Command::Build(args) => build(*args, None, None, None),
         Command::Update {
             args,
             changes,
@@ -395,17 +397,18 @@ pub fn run(command: Command) -> anyhow::Result<()> {
             source_store,
             sequence,
         } => {
-            let mut overlay =
+            let reader =
                 if let (Some(store), Some(seq), Some(path)) = (source_store, sequence, &index) {
                     let source = reroute_osm::Index::open(&args.osm, path)?;
-                    reroute_osm::Store::snapshot(&store, &source, seq)?
+                    Some(reroute_osm::Store::reader(&store, &source, seq)?)
                 } else {
-                    reroute_tile_osm::Changes::default()
+                    None
                 };
+            let mut overlay = reroute_tile_osm::Changes::default();
             for path in changes {
                 overlay.merge(reroute_tile_osm::Changes::read(&path)?);
             }
-            build(*args, Some(overlay), index)
+            build(*args, Some(overlay), reader, index)
         }
         Command::Diff { a, b, zoom } => {
             let report = diff::diff(&a, &b, zoom)?;

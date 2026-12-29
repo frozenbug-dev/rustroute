@@ -529,9 +529,7 @@ impl Update {
         change: File,
     ) -> Result<Root> {
         let root = &manifest.active;
-        let mut changes = if let Some(store) = &self.source_store {
-            reroute_osm::Store::before(store, &root.base, &self.source, self.sequence, &digest)?
-        } else if root.batch.is_some() {
+        let mut changes = if self.source_store.is_none() && root.batch.is_some() {
             ensure!(!root.shared, "previous graph requires --source-store");
             Changes::load(&journal(dir, root.id))?
         } else {
@@ -555,15 +553,36 @@ impl Update {
             strict: self.strict,
         };
         let index = self.source_index(dir, &root.base, &options, budget)?;
-        let graph = reroute_route_osm::update_with_index(
-            &self.base,
-            index.as_deref(),
-            &root.base,
-            revision.graph,
-            &mut changes,
-            batch,
-            &options,
-        )?;
+        let graph = if let Some(store) = &self.source_store {
+            let readers = reroute_osm::Store::readers(
+                store,
+                &root.base,
+                &self.source,
+                self.sequence,
+                &digest,
+            )?;
+            reroute_route_osm::update_shared(
+                &self.base,
+                index
+                    .as_deref()
+                    .context("shared updates require an index")?,
+                &root.base,
+                revision.graph,
+                &readers,
+                batch,
+                &options,
+            )?
+        } else {
+            reroute_route_osm::update_with_index(
+                &self.base,
+                index.as_deref(),
+                &root.base,
+                revision.graph,
+                &mut changes,
+                batch,
+                &options,
+            )?
+        };
         let journal_file = if self.source_store.is_none() {
             let mut tmp = stage(dir)?;
             changes.save(Limited {

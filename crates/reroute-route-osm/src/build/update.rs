@@ -215,13 +215,99 @@ pub fn update(
     update_with_index(path, None, base, previous, changes, batch, options)
 }
 
+pub(super) enum History<'a> {
+    Local(&'a mut Changes),
+    Shared(&'a reroute_osm::Reader, &'a reroute_osm::Reader),
+}
+impl History<'_> {
+    pub(super) fn prior(&self) -> &dyn reroute_osm::Overlay {
+        match self {
+            Self::Local(c) => *c,
+            Self::Shared(before, _) => *before,
+        }
+    }
+    pub(super) fn apply(&mut self, batch: Changes) -> &dyn reroute_osm::Overlay {
+        match self {
+            Self::Local(c) => {
+                c.merge(batch);
+                *c
+            }
+            Self::Shared(_, after) => *after,
+        }
+    }
+    fn fingerprint(&self, base: &str) -> Result<[u8; 32]> {
+        match self {
+            Self::Local(c) => c.fingerprint(base),
+            Self::Shared(_, after) => after.fingerprint(base),
+        }
+    }
+    fn verify(&self, base: &str, expected: &str) -> Result<()> {
+        use reroute_osm::Overlay;
+        match self {
+            Self::Local(c) => c.verify(base, expected),
+            Self::Shared(before, _) => {
+                if expected == base && before.records()?.next().transpose()?.is_none() {
+                    return Ok(());
+                }
+                let hash = sha2::digest::Output::<Sha256>::from(before.fingerprint(base)?);
+                ensure!(
+                    format!("{hash:x}") == expected,
+                    "source revision does not match the previous graph"
+                );
+                Ok(())
+            }
+        }
+    }
+}
+
 /// An index is optional so that existing installations can keep using the scan.
 pub fn update_with_index(
     path: &Path,
     index: Option<&Path>,
     base: &str,
-    mut previous: Graph,
+    previous: Graph,
     changes: &mut Changes,
+    batch: Changes,
+    options: &BuildOptions<'_>,
+) -> Result<Graph> {
+    update_history(
+        path,
+        index,
+        base,
+        previous,
+        History::Local(changes),
+        batch,
+        options,
+    )
+}
+
+/// Both readers must come from the same verified replication publication.
+pub fn update_shared(
+    path: &Path,
+    index: &Path,
+    base: &str,
+    previous: Graph,
+    readers: &(reroute_osm::Reader, reroute_osm::Reader),
+    batch: Changes,
+    options: &BuildOptions<'_>,
+) -> Result<Graph> {
+    update_history(
+        path,
+        Some(index),
+        base,
+        previous,
+        History::Shared(&readers.0, &readers.1),
+        batch,
+        options,
+    )
+}
+
+fn update_history(
+    path: &Path,
+    index: Option<&Path>,
+    base: &str,
+    mut previous: Graph,
+    mut changes: History<'_>,
     batch: Changes,
     options: &BuildOptions<'_>,
 ) -> Result<Graph> {
@@ -251,7 +337,7 @@ pub fn update_with_index(
             idx.source() == base,
             "source index does not match the published graph"
         );
-        if patch.indexed(&mut idx, changes, batch, &mut import, &mut previous)? {
+        if patch.indexed(&mut idx, &mut changes, batch, &mut import, &mut previous)? {
             if options.strict {
                 ensure!(
                     *previous.diagnostics() == reroute_route_core::Diagnostics::default(),
@@ -262,6 +348,9 @@ pub fn update_with_index(
             return Ok(previous);
         }
     } else {
+        let History::Local(ref mut changes) = changes else {
+            anyhow::bail!("shared updates require an index")
+        };
         let mut file = File::open(path)?;
         patch.dirty = affected(&mut file, base, changes, &batch, &mut patch.blocks)?;
         changes.merge(batch);

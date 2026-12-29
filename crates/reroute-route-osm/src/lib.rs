@@ -3,7 +3,7 @@ mod build;
 mod restriction;
 mod survey;
 
-pub use build::{BuildOptions, build, update, update_with_index};
+pub use build::{BuildOptions, build, update, update_shared, update_with_index};
 pub use reroute_osm::Changes;
 use reroute_osm::spill;
 pub use survey::{Survey, survey};
