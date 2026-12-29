@@ -135,6 +135,12 @@ impl PackedWriter {
         // SAFETY: the file is ours (a temporary file we just wrote) and nobody modifies it
         // while it is mapped.
         let map = unsafe { Mmap::map(&file)? };
+        // At planet scale the map exceeds the page cache. Unrelated references
+        // can otherwise evict each other's headers with speculative read-ahead.
+        #[cfg(target_os = "linux")]
+        if map.len() as u64 >= 32_u64 << 30 {
+            map.advise(memmap2::Advice::Random)?;
+        }
         Ok(Packed {
             path: self.path,
             map,
