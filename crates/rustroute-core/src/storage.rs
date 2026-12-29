@@ -1,4 +1,4 @@
-//! RR v4 and v5: the graph's tables as they are in memory, each in its own section of the file, so
+//! RR v4 through v8: the graph's tables as they are in memory, each in its own section of the file, so
 //! that opening a graph maps the file instead of reading it. Little endian.
 //!
 //! The file starts with one page: the magic, the version, the file's length, the list of
@@ -35,6 +35,8 @@ pub(super) const PATCHED: u32 = 5;
 pub(super) const STABLE: u32 = 6;
 /// Retired vertex slots keep subsequent junction IDs stable.
 pub(super) const STABLE_VERTICES: u32 = 7;
+/// Retired slots retain OSM keys. Sparse rows override the base adjacency.
+pub(super) const INCREMENTAL: u32 = 8;
 /// Sections start on a page, so that reading one table does not touch another.
 const PAGE: usize = 4096;
 const ENTRY: usize = 32;
@@ -80,6 +82,7 @@ pub(crate) enum Section {
     AreasByCell = 29,
     AreasByArea = 30,
     Connectivity = 31,
+    AdjacencyEdits = 32,
 }
 
 /// The part of a table that exists per mode and level of cells.
@@ -470,6 +473,10 @@ impl Graph {
         if let Some(order) = &self.way_order {
             w.section(Section::WayOrder, 0, order)?;
         }
+        let edits = self.edits.encode();
+        if !edits.is_empty() {
+            w.section(Section::AdjacencyEdits, 0, &edits)?;
+        }
         w.finish()?;
         file.as_file().sync_all()?;
         file.persist(path)?;
@@ -491,7 +498,10 @@ impl Graph {
         file.read_exact(&mut start).context("truncated graph")?;
         ensure!(&start[..8] == MAGIC, "expected rustroute graph");
         let version = u32::from_le_bytes(start[8..].try_into()?);
-        if matches!(version, VERSION | PATCHED | STABLE | STABLE_VERTICES) {
+        if matches!(
+            version,
+            VERSION | PATCHED | STABLE | STABLE_VERTICES | INCREMENTAL
+        ) {
             Self::from_sections(&Sections::read(&file)?, version)
         } else {
             Self::open_old(path)
@@ -503,7 +513,7 @@ impl Graph {
         let graph = Self::open(path)?;
         if matches!(
             graph.format_version(),
-            VERSION | PATCHED | STABLE | STABLE_VERTICES
+            VERSION | PATCHED | STABLE | STABLE_VERTICES | INCREMENTAL
         ) {
             let sections = Sections::read(&File::open(path)?)?;
             sections.entries.par_iter().try_for_each(|e| {
@@ -564,6 +574,7 @@ impl Graph {
             defaults: Default::default(),
             bounds: meta.bounds,
             data,
+            edits: crate::reconstruct::Edits::default(),
             offsets: s.table(Section::Offsets)?,
             arcs: s.table::<ArcId>(Section::Arcs)?,
             turns: crate::turns::Turns::default(),
@@ -588,6 +599,17 @@ impl Graph {
                     .all(|t| t.len() == segments),
             "graph tables of different sizes"
         );
+        if s.entry(Section::AdjacencyEdits, 0).is_some() {
+            ensure!(
+                graph.format_version() >= INCREMENTAL,
+                "unexpected adjacency edits"
+            );
+            graph.edits = crate::reconstruct::Edits::decode(
+                bytemuck::try_cast_slice(s.checked(Section::AdjacencyEdits)?)
+                    .map_err(|_| anyhow::anyhow!("invalid adjacency encoding"))?,
+                &graph,
+            )?;
+        }
         graph.turns = crate::turns::Turns::compile(&graph.rules)?;
         graph.resolve_defaults();
         if graph.default_rules() == meta.default_rules {
@@ -622,8 +644,12 @@ impl Graph {
         });
         let rows = self.segments().par_iter().all(|s| {
             if s.retired() {
+                let mut slot = *s;
+                if self.format_version() >= INCREMENTAL {
+                    slot.span.way = 0;
+                }
                 return self.format_version() >= STABLE
-                    && bytemuck::bytes_of(s).iter().all(|&b| b == 0);
+                    && bytemuck::bytes_of(&slot).iter().all(|&b| b == 0);
             }
             s.from.0.max(s.to.0) < vertices as u32
                 && (self.format_version() < STABLE_VERTICES
@@ -634,22 +660,41 @@ impl Graph {
                 && s.class as usize <= self.data.classes.len()
                 && s.group as usize <= self.groups.len()
         });
+        ensure!(
+            ascending(&self.offsets, self.arcs.len()) && self.offsets.first() == Some(&0),
+            "invalid adjacency offsets"
+        );
         let barriers = self.vertices().par_iter().enumerate().all(|(i, v)| {
             if v.retired() {
-                return self.format_version() == STABLE_VERTICES
+                return self.format_version() >= STABLE_VERTICES
                     && v.pass == 128
-                    && v.node == 0
+                    && (self.format_version() >= INCREMENTAL || v.node == 0)
                     && v.barrier() == 0
                     && v.cell == 0
-                    && self.offsets[i] == self.offsets[i + 1];
+                    && self.outgoing(crate::VertexId(i as u32)).is_empty();
             }
             v.coord.valid() && v.barrier() as usize <= self.data.barriers.len()
         });
-        let arcs = self.arcs.par_iter().all(|a| {
-            self.segments()
-                .get(a.segment().0 as usize)
-                .is_some_and(|s| !s.retired())
-        });
+        // Unique, correctly placed arcs and the total together also rule out
+        // a missing override that would silently hide a new direction.
+        let expected: usize = self
+            .segments()
+            .par_iter()
+            .map(|s| usize::from(s.enabled(false)) + usize::from(s.enabled(true)))
+            .sum();
+        let arcs = expected == self.arc_count()
+            && (0..vertices).into_par_iter().all(|i| {
+                let v = crate::VertexId(i as u32);
+                let row = self.outgoing(v);
+                row.windows(2).all(|p| p[0] < p[1])
+                    && row.iter().all(|a| {
+                        self.segments()
+                            .get(a.segment().0 as usize)
+                            .is_some_and(|s| {
+                                !s.retired() && s.enabled(a.reverse()) && s.ends(a.reverse()).0 == v
+                            })
+                    })
+            });
         let orders = [(&self.node_order, vertices), (&self.way_order, segments)]
             .into_iter()
             .all(|(order, len)| order.as_ref().is_none_or(|o| inside(o, len)));
@@ -659,7 +704,6 @@ impl Graph {
                 && barriers
                 && arcs
                 && orders
-                && ascending(&self.offsets, self.arcs.len())
                 && (self.format_version() >= PATCHED
                     || self.vertices().is_sorted_by_key(|v| v.cell))
                 && self.vertices().iter().all(|v| (v.cell as usize) < vertices)

@@ -24,7 +24,7 @@ Rustroute preserves [vertex and arc IDs](serve.md#stable-arc-ids) across updates
 
 The updater checks which signals belong to the same junction in both graphs. When a signal starts or stops counting as a repeat, the updater includes the cells at both ends of that arc. A changed turn restriction adds the cells along both its old and new paths, including intermediate ways. Internal turn history numbers can change across the graph when a rule is added or removed. Rustroute matches histories by their actual arc sequences before reusing prices. If crossings change or histories change order, it reconstructs the boundary tables and only reuses unaffected matrices whose entries and exits still match.
 
-Allow space for graph-wide work. This path still rebuilds adjacency, connectivity and lookup tables. See [Romania measurements](scale.md#mixed-and-topology-changing-updates-in-romania).
+Small updates reuse the mapped adjacency tables and store [changed outgoing rows](serve.md#stable-arc-ids). The node and way indexes stay in place when no slots are appended. For additions, Rustroute sorts the new keys and merges them into the previous order. Each mode can reuse its connectivity labels if a bounded search confirms the change preserves them. Allow space for full reconstruction on larger edits and for graph-wide work on classes, destination areas and publication. See [Europe measurements](scale.md#reusing-derived-tables-in-europe).
 
 ## Prebuild an index
 

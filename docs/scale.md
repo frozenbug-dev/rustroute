@@ -279,6 +279,19 @@ The Ballards Lane deletion above was repeated with [stable vertex IDs](serve.md#
 | Exclusive revision space | 11.62 GiB | 2.55 GiB |
 | Surviving segments with changed endpoint IDs | 133,090,288 | 1 |
 
-All 145,671,255 surviving vertex IDs and 185,940,898 surviving segment IDs stayed in place. Two vertices and four segments retired. One remaining span extended to a different endpoint. Removing one repeated signal required pricing just one cell at each of four levels. The turn rules stayed unchanged. All 318 route results and 12 matrices matched the previous run. The London detour matched down to the trace and snap IDs. Adjacency, lookup and connectivity tables still involve graph-wide work.
+All 145,671,255 surviving vertex IDs and 185,940,898 surviving segment IDs stayed in place. Two vertices and four segments retired. One remaining span extended to a different endpoint. Removing one repeated signal required pricing just one cell at each of four levels. The turn rules stayed unchanged. All 318 route results and 12 matrices matched the previous run. The London detour matched down to the trace and snap IDs. That version still rebuilt adjacency, lookup and connectivity tables.
 
 Two successive synthetic deletions of real Romanian turn relations compared the previous full pricing pass with local pricing. Both resulting RR files matched byte for byte. Removing relation 28772 inside one cell took 1.48 s and wrote 10.61 MiB, down from 1.97 s and 47.84 MiB. Removing relation 29650 across two finest cells took 1.65 s and wrote 68.60 MiB, previously 1.97 s and 68.64 MiB. In the latter case the updater reconstructed crossing tables and reused unaffected prices. The write figures include temporary tables. The Romania build was also byte-identical to the existing graph and the routing comparison found no differences.
+
+### Reusing derived tables in Europe
+
+The same Ballards Lane deletion used the prebuilt Europe index, a 4 GiB sort budget and a 39 GiB memory limit with swap disabled. Each column represents one timed update including publication. The baseline is the stable-vertex run above. GNU time counts filesystem outputs including scratch files. Btrfs reports the space exclusive to the new revision. Both graph files have a logical size of 30.08 GiB.
+
+| Metric | Stable vertices | Reused tables |
+|---|---:|---:|
+| Elapsed | 157.21 s | 141.38 s |
+| Cumulative writes | 3.12 GiB | 598.68 MiB |
+| Exclusive revision space | 2.55 GiB | 544 KiB |
+| Peak process RSS | 49.96 GiB | 55.11 GiB |
+
+The base adjacency offsets, arcs and both OSM lookup sections kept their positions, sizes and checksums. The replacement adjacency section used 72 bytes. All three modes reused connectivity labels. Every surviving vertex and segment kept its ID. All 318 route results and 12 matrices matched. The London detour differed only in the reported graph format. Peak process RSS includes mapped pages and can count shared pages multiple times. It rose in this run even though the same cgroup memory limit held. The storage savings depend on reflinks and the layout of the particular edit.

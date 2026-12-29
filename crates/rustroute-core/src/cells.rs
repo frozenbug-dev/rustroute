@@ -1396,7 +1396,7 @@ mod tests {
         let path = dir.path().join("deleted.rr");
         deleted.save(&path).unwrap();
         let deleted = Graph::verify(&path).unwrap();
-        assert_eq!(deleted.format_version(), 7);
+        assert_eq!(deleted.format_version(), 8);
         assert!(deleted.vertices()[42].retired());
         assert_eq!(deleted.junction(node), None);
         assert!(
@@ -1439,7 +1439,7 @@ mod tests {
         let path = dir.path().join("deleted.rr");
         deleted.save(&path).unwrap();
         let deleted = Graph::verify(&path).unwrap();
-        assert_eq!(deleted.format_version(), 6);
+        assert_eq!(deleted.format_version(), 8);
         assert!(deleted.segments()[removed].retired());
         assert_eq!(deleted.way_segments(way).count(), 0);
         assert_eq!(deleted.active_segments().count(), base.segments().len() - 1);

@@ -223,7 +223,7 @@ impl Policy<'_> {
 
     // These are necessary connectivity tests only. Search still checks turns,
     // direction and barriers on the chosen pair.
-    fn components(&self) -> Table<u32> {
+    pub(super) fn components(&self) -> Table<u32> {
         fn root(ids: &mut [u32], mut v: u32) -> u32 {
             while ids[v as usize] != v {
                 let next = ids[v as usize];

@@ -14,6 +14,7 @@ mod policy;
 mod policy_groups;
 pub mod predict;
 mod profile;
+mod reconstruct;
 mod search;
 pub mod section;
 mod spatial;
@@ -161,7 +162,7 @@ pub struct Vertex {
 }
 
 impl Vertex {
-    /// The high bit of the pass mask is reserved for retired RR v7 slots.
+    /// The high bit of the pass mask is reserved for retired slots since RR v7.
     pub fn retired(&self) -> bool {
         self.pass & 128 != 0
     }
@@ -191,7 +192,7 @@ pub struct Segment {
 }
 
 impl Segment {
-    /// An RR v6 slot retired by an update. Real spans contain at least two references.
+    /// A slot retired by an update since RR v6. Real spans contain at least two references.
     pub fn retired(&self) -> bool {
         self.span.last == 0
     }
@@ -477,10 +478,10 @@ impl GraphBuilder {
             let start = s.offset as usize;
             s.set_headings(&points[start..=start + (s.span.last - s.span.first) as usize]);
         });
-        self.finish_build(None)
+        self.finish_build(None, &[])
     }
 
-    fn finish_build(mut self, previous: Option<&Graph>) -> Result<Graph> {
+    fn finish_build(mut self, previous: Option<&Graph>, changed: &[usize]) -> Result<Graph> {
         self.classes.finish();
         self.barriers.finish();
         self.potentials = Vec::new();
@@ -494,7 +495,17 @@ impl GraphBuilder {
             }
         }
         let groups = policy_groups::group(&self.classes, self.segments.make_mut(), previous);
-        let (offsets, arcs) = self.adjacency()?;
+        let (offsets, arcs, edits) = if let Some(old) = previous
+            && let Some(tables) = self.updated_adjacency(old, changed)?
+        {
+            if !tables.2.is_empty() {
+                self.format = Some(storage::INCREMENTAL);
+            }
+            tables
+        } else {
+            let (offsets, arcs) = self.adjacency()?;
+            (offsets, arcs, reconstruct::Edits::default())
+        };
         let bounds = search::Bounds::build(&self.segments, &self.classes);
         let mut barrier_use = vec![BarrierUse::default(); self.barriers.len()];
         for (&node, &set) in &self.nodes {
@@ -507,14 +518,23 @@ impl GraphBuilder {
         }
         let mut graph = Graph {
             barrier_use: barrier_use.into(),
-            node_order: order_unless_sorted(&self.vertices, |v| v.node),
-            way_order: order_unless_sorted(&self.segments, |s| s.span.way),
+            node_order: reconstruct::order(
+                &self.vertices,
+                |v| v.node,
+                previous.map(|g| (g.vertices().len(), g.node_order.as_ref())),
+            ),
+            way_order: reconstruct::order(
+                &self.segments,
+                |s| s.span.way,
+                previous.map(|g| (g.segments().len(), g.way_order.as_ref())),
+            ),
             defaults: Default::default(),
             groups,
             bounds,
             data: self,
             offsets,
             arcs,
+            edits,
             turns: turns::Turns::default(),
             rules: vec![],
             spatial: std::sync::OnceLock::new(),
@@ -628,6 +648,7 @@ pub struct Graph {
     data: GraphBuilder,
     offsets: Table<u32>,
     arcs: Table<ArcId>,
+    edits: reconstruct::Edits,
     turns: turns::Turns,
     rules: Vec<Restriction>,
     spatial: std::sync::OnceLock<spatial_index::Index>,
@@ -690,7 +711,7 @@ impl Graph {
             },
             Capacity {
                 table: "arc",
-                used: self.arcs.len() as u64,
+                used: self.arc_count() as u64,
                 limit: limits.arcs,
             },
             Capacity {
@@ -745,13 +766,16 @@ impl Graph {
             .filter(|(_, s)| !s.retired())
     }
     pub fn arc_count(&self) -> usize {
-        self.arcs.len()
+        self.arcs.len().wrapping_add_signed(self.edits.delta)
     }
     pub fn restrictions(&self) -> &[Restriction] {
         &self.rules
     }
     pub fn outgoing(&self, v: VertexId) -> &[ArcId] {
         let i = v.0 as usize;
+        if let Some(row) = self.edits.get(i) {
+            return row;
+        }
         &self.arcs[self.offsets[i] as usize..self.offsets[i + 1] as usize]
     }
     pub fn shape(&self, id: SegmentId) -> &[Coord] {

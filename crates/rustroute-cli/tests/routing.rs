@@ -495,9 +495,8 @@ fn patch_matches_independent_full_snapshot() {
     assert_eq!(merged.way_segments(21).count(), 2);
     assert!(
         !merged
-            .vertices()
-            .iter()
-            .any(|v| v.node == 27 || v.node == 300)
+            .active_vertices()
+            .any(|(_, v)| v.node == 27 || v.node == 300)
     );
 }
 

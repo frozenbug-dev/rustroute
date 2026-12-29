@@ -906,3 +906,79 @@ fn lights_of_one_junction_count_once_and_survive_saving() {
     }
     assert_eq!(size_of::<Segment>(), 48);
 }
+
+fn check_reconstructed_tables(graph: &Graph) {
+    let (offsets, arcs) = graph.data.adjacency().unwrap();
+    assert_eq!(graph.arc_count(), arcs.len());
+    for i in 0..graph.vertices().len() {
+        assert_eq!(
+            graph.outgoing(VertexId(i as u32)),
+            &arcs[offsets[i] as usize..offsets[i + 1] as usize]
+        );
+    }
+    for mode in access::MODES {
+        assert_eq!(
+            graph.connected(mode),
+            &*graph.default_policy(mode).components()
+        );
+    }
+    for (i, v) in graph.active_vertices() {
+        assert_eq!(graph.junction(v.node), Some(VertexId(i as u32)));
+    }
+    for (i, s) in graph.active_segments() {
+        assert!(graph.way_rows(s.span.way).any(|j| i == j));
+    }
+}
+
+#[test]
+fn mapped_edits_match_full_tables_over_deletion_recreation_and_mode_split() {
+    use std::collections::HashSet;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("chain.rr");
+    let reopen = |g: &Graph| {
+        g.save(&file).unwrap();
+        let next = Graph::verify(&file).unwrap();
+        check_reconstructed_tables(&next);
+        next
+    };
+    let original = reopen(&diamond(false));
+    let cut = HashSet::from([10, 11]);
+    let deleted = GraphBuilder::default()
+        .splice(&original, &cut, &HashSet::from([2]))
+        .unwrap();
+    assert!(deleted.components.iter().all(|c| c.get().is_some()));
+    assert_eq!(&*deleted.arcs, &*original.arcs);
+    assert_ne!(deleted.edits.encode(), Vec::<u32>::new());
+    let deleted = reopen(&deleted);
+    assert_eq!(deleted.junction(2), None);
+    assert_eq!(deleted.way_rows(10).count(), 0);
+    assert_eq!(deleted.outgoing(VertexId(1)), []);
+
+    let mut patch = GraphBuilder::default();
+    let start = vertex(&mut patch, 1, 0, 0);
+    let new = vertex(&mut patch, 2, 1, 0);
+    let end = vertex(&mut patch, 3, 2, 0);
+    link(&mut patch, start, new, 10, 40);
+    link(&mut patch, new, end, 11, 40);
+    let restored = patch.splice(&deleted, &cut, &HashSet::from([2])).unwrap();
+    assert!(restored.components.iter().all(|c| c.get().is_some()));
+    let mut graph = reopen(&restored);
+    assert_eq!(graph.junction(2), Some(VertexId(6)));
+    assert_eq!(graph.way_rows(10).collect::<Vec<_>>(), [5]);
+    assert_eq!(graph.outgoing(VertexId(1)), []);
+
+    // Closing and reopening the bridge only for cars splits and rejoins
+    // their component, while the other modes keep their previous labels.
+    for car in [0, 40] {
+        let mut patch = GraphBuilder::default();
+        let a = vertex(&mut patch, 3, 2, 0);
+        let b = vertex(&mut patch, 5, 3, 0);
+        link(&mut patch, a, b, 14, car);
+        let changed = patch
+            .splice(&graph, &HashSet::from([14]), &HashSet::new())
+            .unwrap();
+        assert!(changed.components[Mode::Car as usize].get().is_none());
+        assert!(changed.components[Mode::Bike as usize].get().is_some());
+        graph = reopen(&changed);
+    }
+}

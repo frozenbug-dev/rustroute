@@ -64,8 +64,10 @@ impl GraphBuilder {
                     let slot = (keep && parts[j].span.last <= s.span.last).then_some(s.offset);
                     self.append_part(parts[j], Some(&shapes), Some(&after), &fresh_classes, slot)?;
                 } else {
-                    self.format = Some(self.format.unwrap().max(crate::storage::STABLE));
-                    self.segments.push_checked(Segment::zeroed())?;
+                    self.format = Some(crate::storage::INCREMENTAL);
+                    let mut retired = Segment::zeroed();
+                    retired.span.way = s.span.way;
+                    self.segments.push_checked(retired)?;
                 }
                 continue;
             }
@@ -86,10 +88,17 @@ impl GraphBuilder {
             self.segments.iter().any(|s| !s.retired()),
             "update removes the entire graph"
         );
-        let mut graph = self.finish_build(Some(old))?;
+        let slots: Vec<_> = recut
+            .iter()
+            .flat_map(|&way| old.way_rows(way))
+            .chain(old.segments().len()..self.segments.len())
+            .take(crate::reconstruct::MAX_ROWS + 1)
+            .collect();
+        let mut graph = self.finish_build(Some(old), &slots)?;
         let (rules, diagnostics) = resolve(&graph);
         graph.set_diagnostics(diagnostics);
         graph.set_restrictions(rules)?;
+        graph.reuse_components(old, &slots)?;
         // Surviving segments carry their old flags. Remove only obsolete ones.
         for (i, s) in graph.data.segments.make_mut().iter_mut().enumerate() {
             for reverse in [false, true] {
@@ -151,8 +160,9 @@ impl GraphBuilder {
             } else if let Some(i) = pending.remove(&v.node) {
                 after[i] = self.placed(fresh[i], v.cell)?;
             } else if changed.contains(&v.node) {
-                self.format = Some(crate::storage::STABLE_VERTICES);
+                self.format = Some(crate::storage::INCREMENTAL);
                 self.vertices.push_checked(crate::Vertex {
+                    node: v.node,
                     pass: 128,
                     ..crate::Vertex::zeroed()
                 })?;
@@ -185,7 +195,7 @@ impl GraphBuilder {
         let mut before = vec![0; old.data.classes.len() + 1];
         let mut after = vec![0; fresh.len() + 1];
         for s in old.segments() {
-            if !recut.contains(&s.span.way) {
+            if s.class != 0 && !recut.contains(&s.span.way) {
                 before[s.class as usize] = 1;
             }
         }
