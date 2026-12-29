@@ -61,7 +61,7 @@ enum Action {
 #[derive(clap::Args)]
 struct Update {
     change: PathBuf,
-    /// The original, unchanged PBF from which the initial graph was built.
+    /// Original PBF or its packed object file with --index.
     #[arg(long)]
     base: PathBuf,
     /// Scan the PBF on every update instead of caching an index.

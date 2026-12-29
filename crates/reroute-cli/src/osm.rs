@@ -67,6 +67,12 @@ pub(super) enum Command {
         #[arg(long, default_value_t = 1)]
         group: i64,
     },
+    /// Pack a PBF into a standalone object source for indexed updates.
+    Pack {
+        pbf: PathBuf,
+        index: PathBuf,
+        output: PathBuf,
+    },
     /// Check the entire base and index.
     Verify { pbf: PathBuf, index: PathBuf },
     /// Measure direct parent lookup and object decoding for a batch of nodes.
@@ -144,6 +150,9 @@ pub(super) fn run(command: Command) -> Result<()> {
             reroute_osm::RULES,
             reroute_osm::rules,
         )?)?,
+        Command::Pack { pbf, index, output } => {
+            serde_json::json!({"bytes":Index::pack_objects(&pbf,&index,&output)?})
+        }
         Command::Verify { pbf, index } => {
             let mut idx = Index::open(&pbf, &index)?;
             idx.verify()?;
@@ -169,7 +178,7 @@ pub(super) fn run(command: Command) -> Result<()> {
             };
             let parents = snapshot.parents(&ids)?;
             let objects = snapshot.objects(&parents)?;
-            serde_json::json!({"parents":objects.len(),"pbf_bytes":idx.bytes_read,"blocks":idx.blocks_read})
+            serde_json::json!({"parents":objects.len(),"pbf_bytes":if idx.packed(){0}else{idx.bytes_read},"object_bytes":if idx.packed(){idx.bytes_read}else{0},"blocks":idx.blocks_read})
         }
     };
     serde_json::to_writer(

@@ -1405,9 +1405,18 @@ mod tests {
         .unwrap();
         let profile = Shortbread::default();
         let index = test_index(dir.path(), &fixture.join("streets.osm.pbf"));
-        for (i, (format, index)) in [TileFormat::Mvt, TileFormat::Mlt(MltTarget::Web)]
+        let objects = dir.path().join("base.objects");
+        reroute_osm::Index::pack_objects(&fixture.join("streets.osm.pbf"), &index, &objects)
+            .unwrap();
+        for (i, (format, index, packed)) in [TileFormat::Mvt, TileFormat::Mlt(MltTarget::Web)]
             .into_iter()
-            .flat_map(|f| [(f, None), (f, Some(index.clone()))])
+            .flat_map(|f| {
+                [
+                    (f, None, false),
+                    (f, Some(index.clone()), false),
+                    (f, Some(index.clone()), true),
+                ]
+            })
             .enumerate()
         {
             let mut config = test_config(dir.path().join(format!("{i}.mbtiles")));
@@ -1417,6 +1426,9 @@ mod tests {
             config.bounds = Some([-0.1, -0.1, 0.1, 0.1]);
             update(&profile, &config).unwrap();
             let original = contents(&config.output);
+            if packed {
+                config.osm.clone_from(&objects);
+            }
             config.changes = reroute_tile_osm::Changes::read(&path).unwrap();
             update(&profile, &config).unwrap();
             let edited = contents(&config.output);

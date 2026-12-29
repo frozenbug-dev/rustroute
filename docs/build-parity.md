@@ -116,3 +116,19 @@ We repeated the same indexed updates with compressed pre-merge features for laye
 The update read 95.6% fewer compressed PBF bytes. This counts requested blocks including rereads, excluding the index, SQLite and filesystem read-ahead. Timings are single runs with different filesystem cache conditions. The archive used 5,328,785,408 bytes for layer inputs and byte lengths. The edit changed seven tiles and occupied 7.20 MiB of exclusive Btrfs data against a pre-edit reflink. All 6,076,161 tile addresses and MLT payloads matched the full build. Repeating the overlay took 0.16 s with zero PBF data blocks read.
 
 Deleting way 1759 in Romania read 633 blocks (62.31 MiB), down from 3,715 (232.33 MiB). The layer input table grew from 28.37 to 37.25 MiB. Starting with ID-only records reproduced the original read count on deletion and the reduced count on restoration. Monaco still needed all eight blocks (708,271 bytes) for way 4224972. Both the deletion and restoration matched the reference tiles on each extract.
+
+### Packed objects shared by routing and tiles
+
+We ran [`osm pack`](reroute-engine.md#pack-the-source-for-offline-updates) and `osm verify` on Monaco, Romania and Europe, in that order. Each pair of consumers used the same immutable object file and existing index. Full builds still used the original PBF. The update commands used the object path as `--base` or `--osm`, with no PBF path supplied. A separate automated fixture test removed the original PBF before looking up objects and parents.
+
+| Extract | PBF bytes | Object bytes | Existing index bytes | Object and index bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Monaco | 708,462 | 673,134 | 187,486 | 860,620 |
+| Romania | 336,010,569 | 295,952,335 | 41,800,098 | 337,752,433 |
+| Europe | 35,720,126,217 | 31,227,913,482 | 4,634,560,167 | 35,862,473,649 |
+
+Europe conversion took 288.47 s with 1.24 GiB peak RSS under an 8 GiB limit, including source hashing and page compression. The initial tile build ran concurrently for part of that time. The packer staged the new object file beside its destination and produced no additional sort runs. The combined size projects to about 95.4 GB for a 95 GB planet PBF if Europe's ratios hold. This estimate covers only the immutable source and index. It excludes replication history, graph, tiles and scratch space. During conversion allow space for the PBF as well.
+
+Monaco and Romania tile deletions and restorations matched the respective fresh reference tiles. The Romania deletion read 53,982,361 bytes of object pages. In Europe restoring way 74 selected seven tiles and read 470,308,154 bytes across 3,955 object page reads in 2.25 s with 287 MiB peak RSS. These counts include rereads and exclude reverse index and MBTiles reads. The packed reader processes the same ID ranges as the PBF reader and currently skips the small decoded PBF cache. Individual timings depend on filesystem caching.
+
+All 6,076,161 Europe tile addresses and MLT payloads matched the full PMTiles build. Updated graph files matched the corresponding PBF-backed updates byte for byte on all three extracts. The Europe graph deletion read 44 object pages (10,152,147 bytes), recut seven roads and took 193.17 s under a 40 GiB cgroup limit with swap disabled. GNU time reported 50.86 GiB process RSS including shared mappings. Removing the PBF dependency leaves graph-wide work and publication costs in place.

@@ -224,3 +224,51 @@ fn changes_preserve_precise_coordinates_and_reject_stale_replacements() {
     .unwrap();
     assert!(Changes::read(&file).is_err());
 }
+
+#[test]
+fn packed_source_survives_removal_of_the_pbf_and_detects_damage() {
+    let dir = tempfile::tempdir().unwrap();
+    let pbf = dir.path().join("base.pbf");
+    fs::copy(FIXTURE, &pbf).unwrap();
+    let path = dir.path().join("base.idx");
+    let objects = dir.path().join("base.objects");
+    Index::build(&pbf, &path, 1024, 16, RULES, rules).unwrap();
+    let mut original = Index::open(&pbf, &path).unwrap();
+    let keys: Keys = [Node, Way, Relation]
+        .into_iter()
+        .flat_map(|kind| (1..=1000).map(move |id| (kind, id)))
+        .collect();
+    let expected = original.objects(&keys).unwrap();
+    let parents = original.parents(&keys).unwrap();
+    let bounds = reroute_osm::pbf::header_bounds(&pbf).unwrap();
+    drop(original);
+    Index::pack_objects(&pbf, &path, &objects).unwrap();
+    assert!(Index::pack_objects(&pbf, &path, &objects).is_err());
+    let wrong = dir.path().join("wrong.idx");
+    Index::build(
+        &Path::new(FIXTURE).with_file_name("updated.osm.pbf"),
+        &wrong,
+        1024,
+        16,
+        RULES,
+        rules,
+    )
+    .unwrap();
+    assert!(Index::open(&objects, &wrong).is_err());
+    fs::remove_file(pbf).unwrap();
+    let mut packed = Index::open(&objects, &path).unwrap();
+    assert!(packed.packed());
+    assert_eq!(packed.packed_bounds(), bounds);
+    packed.verify().unwrap();
+    assert_eq!(packed.objects(&keys).unwrap(), expected);
+    assert_eq!(packed.parents(&keys).unwrap(), parents);
+    let mut bytes = fs::read(&objects).unwrap();
+    bytes[8] ^= 1;
+    fs::write(&objects, &bytes).unwrap();
+    assert!(packed.verify().is_err());
+    assert!(packed.objects(&keys).is_err());
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    fs::write(&objects, bytes).unwrap();
+    assert!(Index::open(&objects, &path).is_err());
+}

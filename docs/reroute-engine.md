@@ -1,6 +1,6 @@
 # Indexed OSM sources
 
-The experimental Rust library and CLI in [crates/reroute-osm](../crates/reroute-osm) let several consumers use one immutable OSM PBF, a compressed lookup index and an optional shared replication store. Ordinary rustroute builds and queries need none of these extra files.
+The experimental Rust library and CLI in [crates/reroute-osm](../crates/reroute-osm) let several consumers use one immutable OSM source (PBF or packed objects), a compressed lookup index and an optional shared replication store. Ordinary rustroute builds and queries need none of these extra files.
 
 ## Automatic graph indexing
 
@@ -40,9 +40,26 @@ reroute osm probe "$base" "$idx" 6193443330 10699211811 10699211812 255848765
 
 Use a new output path. Indexing hashes the PBF, records block offsets and ID ranges, sorts typed child-to-parent pairs and compresses the deduplicated delta-coded postings in independent pages. It retains a small subset of source objects for global access, restriction and connectivity checks. The sort can spill compressed runs beside the index. The sort budget excludes PBF decoding, rule objects and directory metadata. The Docker image also contains the source commands under `/reroute osm`.
 
-The standalone `reroute osm index` command defaults to exact postings. Add `--group 16` to save disk by sharing candidate parents between nearby node IDs. The engine reads the candidates and checks actual membership, so results stay exact. See the [Romania comparison](scale.md#indexed-source-updates). `probe` prints parent count, compressed PBF bytes fetched, blocks read and elapsed time as JSON.
+The standalone `reroute osm index` command defaults to exact postings. Add `--group 16` to save disk by sharing candidate parents between nearby node IDs. The engine reads the candidates and checks actual membership, so results stay exact. See the [Romania comparison](scale.md#indexed-source-updates). `probe` prints parent count, compressed PBF and object bytes fetched, blocks read and elapsed time as JSON.
 
 Keep the PBF immutable. Opening checks its size and modification time. Reads verify the directory and touched blocks by CRC. The graph updater checks the index’s original SHA-256 against the published graph. Use `verify` to hash the entire source and check every posting page after transfer or suspected damage. If the file’s modification time changed, build a new index. Overlapping ranges in unsorted inputs and geographically scattered edits can still require reading most blocks.
+
+## Pack the source for offline updates
+
+After building the original graph and initializing an indexed basemap with the PBF, you can replace the PBF on the update machine with one immutable object file shared by both engines. Keep the matching index. Packing requires a single additional pass over the indexed PBF and temporary space for the new file beside its destination. It uses no external sort. Use a new destination path.
+
+```sh
+objects=data/out/romania.objects
+reroute osm pack "$base" "$idx" "$objects"
+reroute osm verify "$objects" "$idx"
+reroute osm probe "$objects" "$idx" 6193443330 10699211811
+```
+
+For graph updates pass `--base "$objects" --index "$idx"`. For an existing [indexed basemap](content/tiles/updates.mdx#read-only-the-affected-regions) use `--osm "$objects" --index "$idx"` with the same coverage, rendering options and cumulative changes. The two engines keep their existing change and rollback conventions. The source checkpoint commands also accept the object file in the PBF position.
+
+The packer checks the original SHA-256 before publishing. The object file contains the source identity, original bounds, versions, coordinates, tags, way references and ordered relation members including roles. Each compressed page covers the same IDs as one original block. Coordinates and references use a separate stream of integer differences within each page. The reader checks the directory and touched pages by CRC. With packed input, `osm verify` checks all object pages, reverse postings and rule context. A local change can still require scattered reads from the object file.
+
+Keep an archival copy of the original extract if you need to rebuild, reindex or run a sequential scan. The object file omits editing history and cannot reconstruct the original PBF. It is an experimental update format. Budget for both source files during conversion and for new snapshots as changes accumulate.
 
 ## Update one graph
 

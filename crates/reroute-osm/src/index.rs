@@ -1,3 +1,4 @@
+mod objects;
 use super::{
     Key, Keys, Kind, Objects, key, owned,
     spill::{Sort, SpillStats},
@@ -107,7 +108,8 @@ pub struct Report {
 #[derive(Debug)]
 pub struct Index {
     dir: Directory,
-    pbf: File,
+    base: File,
+    packed: Option<objects::Header>,
     file: File,
     pub bytes_read: u64,
     pub blocks_read: u64,
@@ -369,7 +371,7 @@ impl Index {
     }
 
     pub fn open(path: &Path, target: &Path) -> Result<Self> {
-        let pbf = File::open(path)?;
+        let mut base = File::open(path)?;
         let mut file = File::open(target)?;
         let end = file.seek(SeekFrom::End(-20))?;
         let mut b = [0; 20];
@@ -381,20 +383,30 @@ impl Index {
             len,
             crc: u32::from_le_bytes(b[8..12].try_into()?),
         };
-        let dir: Directory = serde_json::from_slice(&footer.read(&mut file)?)?;
-        let meta = pbf.metadata()?;
+        let mut dir: Directory = serde_json::from_slice(&footer.read(&mut file)?)?;
+        let packed = objects::open(&mut base, &dir.source, &mut dir.blocks)?;
+        let meta = base.metadata()?;
         ensure!(
-            dir.bytes == meta.len() && dir.modified == meta.modified()?,
+            packed.is_some() || dir.bytes == meta.len() && dir.modified == meta.modified()?,
             "source PBF changed since indexing"
         );
         Ok(Self {
             dir,
-            pbf,
+            base,
+            packed,
             file,
             bytes_read: 0,
             blocks_read: 0,
             cache: VecDeque::new(),
         })
+    }
+    /// Whether reads use packed object pages instead of PBF blobs.
+    pub fn packed(&self) -> bool {
+        self.packed.is_some()
+    }
+    /// Original geographic bounds recorded during packing, if present.
+    pub fn packed_bounds(&self) -> Option<[f64; 4]> {
+        self.packed.as_ref()?.bounds
     }
     pub fn source(&self) -> &str {
         &self.dir.source
@@ -407,13 +419,19 @@ impl Index {
         ))?)
     }
     pub fn verify(&mut self) -> Result<()> {
-        self.pbf.rewind()?;
-        let mut h = Sha256::new();
-        std::io::copy(&mut self.pbf, &mut h)?;
-        ensure!(
-            format!("{:x}", h.finalize()) == self.dir.source,
-            "PBF checksum mismatch"
-        );
+        if self.packed() {
+            for block in &self.dir.blocks {
+                block.span.read(&mut self.base)?;
+            }
+        } else {
+            self.base.rewind()?;
+            let mut h = Sha256::new();
+            std::io::copy(&mut self.base, &mut h)?;
+            ensure!(
+                format!("{:x}", h.finalize()) == self.dir.source,
+                "PBF checksum mismatch"
+            );
+        }
         for p in &self.dir.pages {
             p.span.read(&mut self.file)?;
         }
@@ -447,7 +465,7 @@ impl Index {
         loop {
             let mut batch = Vec::new();
             for block in blocks.by_ref().take(16) {
-                let bytes = block.span.read(&mut self.pbf)?;
+                let bytes = block.span.read(&mut self.base)?;
                 self.bytes_read += block.span.len;
                 self.blocks_read += 1;
                 batch.push((block, bytes));
@@ -458,7 +476,13 @@ impl Index {
             let results: Vec<_> = pool.install(|| {
                 batch
                     .into_par_iter()
-                    .map(|(block, bytes)| block.select(keys, &bytes))
+                    .map(|(block, bytes)| {
+                        if self.packed() {
+                            objects::select(&bytes, keys)
+                        } else {
+                            block.select(keys, &bytes)
+                        }
+                    })
                     .collect()
             });
             for result in results {
@@ -470,7 +494,7 @@ impl Index {
     }
 
     fn use_cache(&self, keys: &Keys) -> bool {
-        keys.len() < 128 || self.dir.blocks.len() <= 16
+        !self.packed() && (keys.len() < 128 || self.dir.blocks.len() <= 16)
     }
 
     pub fn objects(&mut self, keys: &Keys) -> Result<Objects> {
@@ -502,7 +526,7 @@ impl Index {
                 let hit = self.cache.remove(i).context("cache entry missing")?;
                 self.cache.push_back(hit);
             } else {
-                let bytes = block.span.read(&mut self.pbf)?;
+                let bytes = block.span.read(&mut self.base)?;
                 self.bytes_read += block.span.len;
                 self.blocks_read += 1;
                 let blob = BlobReader::new(&bytes[..])

@@ -449,20 +449,24 @@ fn patch_matches_independent_full_snapshot() {
             reroute_osm::rules,
         )
         .unwrap();
-        let original = import(dir, 128);
-        let mut changes = Changes::default();
-        let patched = reroute_route_osm::update_with_index(
-            Path::new(INPUT),
-            Some(&index),
-            &original.source_sha256(),
-            original,
-            &mut changes,
-            Changes::read(&path).unwrap(),
-            &options,
-        )
-        .unwrap();
-        assert_eq!(network(&patched), network(&reference));
-        assert_eq!(patched.diagnostics(), reference.diagnostics());
+        let objects = index.with_extension("objects");
+        reroute_osm::Index::pack_objects(Path::new(INPUT), &index, &objects).unwrap();
+        for base in [Path::new(INPUT), objects.as_path()] {
+            let original = import(dir, 128);
+            let mut changes = Changes::default();
+            let patched = reroute_route_osm::update_with_index(
+                base,
+                Some(&index),
+                &original.source_sha256(),
+                original,
+                &mut changes,
+                Changes::read(&path).unwrap(),
+                &options,
+            )
+            .unwrap();
+            assert_eq!(network(&patched), network(&reference));
+            assert_eq!(patched.diagnostics(), reference.diagnostics());
+        }
     }
     let original = import(dir, 128);
     let base = original.source_sha256();

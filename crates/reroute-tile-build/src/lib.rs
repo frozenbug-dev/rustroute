@@ -72,7 +72,7 @@ pub enum Command {
     "natural_earth", "land_cover", "timezones", "importance",
 ]))]
 pub struct BuildArgs {
-    /// Input OSM PBF file.
+    /// Input PBF, or packed objects for an existing indexed archive.
     #[arg(long)]
     osm: PathBuf,
     /// Output archive: .pmtiles (one static file) or .mbtiles (SQLite).

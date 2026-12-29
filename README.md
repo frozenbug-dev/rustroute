@@ -11,7 +11,7 @@ target/release/reroute tile build --osm data/in/monaco.osm.pbf --streets -o data
 target/release/reroute tile inspect data/out/monaco.pmtiles
 ```
 
-See the [tile guides](docs/content/tiles/index.mdx), [incremental graph updates](docs/reroute-engine.md) and [build comparisons](docs/build-parity.md). For [incremental tile updates](docs/content/tiles/updates.mdx), start with `reroute tile update --osm data/in/monaco.osm.pbf -o data/out/live.mbtiles`. Repeat with a newer complete extract or add `--changes` for every change file since the original extract. For selective basemap updates, include `--index data/out/monaco.idx` on every run, including initialization, using the [shared OSM index](docs/reroute-engine.md). Indexed archives cache dense layers to reduce PBF reads during updates.
+See the [tile guides](docs/content/tiles/index.mdx), [incremental graph updates](docs/reroute-engine.md) and [build comparisons](docs/build-parity.md). For [incremental tile updates](docs/content/tiles/updates.mdx), start with `reroute tile update --osm data/in/monaco.osm.pbf -o data/out/live.mbtiles`. Repeat with a newer complete extract or add `--changes` for every change file since the original extract. For selective basemap updates, include `--index data/out/monaco.idx` on every run, including initialization, using the [shared OSM index](docs/reroute-engine.md). Indexed archives cache dense layers to reduce PBF reads during updates. Use [`reroute osm pack`](docs/reroute-engine.md#pack-the-source-for-offline-updates) to update both engines without the original PBF.
 
 [Documentation](https://frozenbug-dev.github.io/rustroute/) · [HTTP API Reference](https://frozenbug-dev.github.io/rustroute/http/) · [Build the docs locally](docs/README.md)
 

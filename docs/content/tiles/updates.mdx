@@ -19,6 +19,8 @@ reroute tile update --osm data/in/monaco.osm.pbf --index data/out/monaco.idx \
   --changes data/in/001.osc.gz -o data/out/map.mbtiles
 ```
 
+After initialization, you can [pack the source](../../reroute-engine.md#pack-the-source-for-offline-updates) and pass the resulting object file to `--osm` alongside the original `--index`. Indexed refreshes then run without access to the PBF.
+
 Include **all changes since the base PBF** on each refresh. An identical overlay skips PBF data blocks. Running without any changes restores the base extract. Changing the base PBF, switching between update modes or changing rendering options requires a new archive.
 
 The database records the inputs to each tile layer, including pieces later merged or removed. Most layers store sorted source ID differences. For layers with at least 4,096 pieces and at most 16 MiB of uncompressed records, it stores the compressed pieces instead. This saves scattered reads from the PBF at the cost of a larger archive and more journal space when those layers change. The updater decompresses one layer at a time. The 16 MiB limit applies to that buffer only.

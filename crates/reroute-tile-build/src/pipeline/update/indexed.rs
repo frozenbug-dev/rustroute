@@ -44,9 +44,17 @@ pub(super) fn run<P: Profile>(
         "--index supports OSM basemaps only, omit it for extensions and external sources"
     );
     let mut index = Index::open(&config.osm, path)?;
+    ensure!(
+        !initial || !index.packed(),
+        "initialize tiles with the original PBF before using packed objects"
+    );
     let bounds = config
         .bounds
-        .or(reroute_tile_osm::header_bounds(&config.osm)?)
+        .or(if index.packed() {
+            index.packed_bounds()
+        } else {
+            reroute_tile_osm::header_bounds(&config.osm)?
+        })
         .context("indexed tile updates need --bounds for a PBF without header bounds")?;
     let settings = format!(
         "layers-v1 {} {}",
@@ -117,6 +125,7 @@ pub(super) fn run<P: Profile>(
         tiles = count,
         changed,
         objects,
+        packed = index.packed(),
         blocks = index.blocks_read,
         bytes = index.bytes_read,
         "indexed tile update"
