@@ -31,7 +31,7 @@ use crate::streets::{Extension, NodeBlock};
 /// Reads `path` and renders every feature the profile emits into `store`. Returns the
 /// `[min_lon, min_lat, max_lon, max_lat]` bounds of the data.
 pub(crate) fn read<P: Profile>(
-    path: &Path,
+    source: reroute_tile_osm::Source<'_>,
     renderer: &Renderer<'_, P>,
     store: &FeatureStore,
     node_store: &NodeStoreKind,
@@ -49,7 +49,7 @@ pub(crate) fn read<P: Profile>(
         &progress,
         || {
             read_nodes_and_relations(
-                path,
+                source,
                 &progress,
                 node_store,
                 || (store.writer(), NodeBlock::default()),
@@ -64,7 +64,7 @@ pub(crate) fn read<P: Profile>(
             )
         },
     )
-    .with_context(|| format!("reading nodes from {}", path.display()))?;
+    .with_context(|| format!("reading nodes from {}", source.path.display()))?;
     let nodes = pass1.nodes;
     let mut relations = pass1.relations;
     let mut connectivity = reroute_tile_streets::Connectivity::default();
@@ -88,7 +88,7 @@ pub(crate) fn read<P: Profile>(
     let progress = Progress::default();
     let blocks = report("pass 2: ways", Unit::Bytes, &progress, || {
         read_ways(
-            path,
+            source,
             &progress,
             || (store.writer(), MemberBuf::default(), Extension::block(ext)),
             |w, (out, members, block)| {
@@ -100,7 +100,7 @@ pub(crate) fn read<P: Profile>(
             |(_, members, block)| member_writer.append(&members).map(|()| block.finish()),
         )
     })
-    .with_context(|| format!("reading ways from {}", path.display()))?;
+    .with_context(|| format!("reading ways from {}", source.path.display()))?;
     let blocks = blocks
         .into_iter()
         .collect::<std::io::Result<Vec<_>>>()
@@ -129,8 +129,8 @@ pub(crate) fn read<P: Profile>(
         let buildings = if index.is_empty() {
             Vec::new()
         } else {
-            find_buildings(path, &index, &nodes, &areas, &members)
-                .with_context(|| format!("reading buildings from {}", path.display()))?
+            find_buildings(source, &index, &nodes, &areas, &members)
+                .with_context(|| format!("reading buildings from {}", source.path.display()))?
         };
         info!(elapsed = ?t.elapsed(), "pass 4: buildings around interiors");
         index.release(&buildings, renderer, store)?;
@@ -149,7 +149,7 @@ pub(crate) fn read<P: Profile>(
 /// Pass 4: the buildings with an indoor element inside. Nearly all buildings are skipped after
 /// looking up one of their nodes.
 fn find_buildings(
-    path: &Path,
+    source: reroute_tile_osm::Source<'_>,
     index: &Index,
     nodes: &NodeStore,
     areas: &[&OsmRelation],
@@ -166,7 +166,7 @@ fn find_buildings(
         &progress,
         || {
             read_ways(
-                path,
+                source,
                 &progress,
                 Vec::new,
                 |way, found| {

@@ -1,0 +1,232 @@
+//! Keep a multiset fingerprint per short Hilbert interval. The first pass of a refresh
+//! discards records immediately. Only changed intervals reach the external sorter.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Result, ensure};
+use reroute_tile_archive::mbtiles::update::{Groups, Update};
+use reroute_tile_archive::{ArchiveFormat, MbTilesSink};
+use reroute_tile_core::{Profile, TileCoord};
+use reroute_tile_mlt::{TileEncoder, TileFormat};
+use reroute_tile_sort::{FeatureStore, key_tile_id};
+use tracing::info;
+use twox_hash::XxHash3_128;
+
+use super::{
+    BuildConfig, Coverage, Renderer, archive_info, attribution, encode_tiles, fingerprint,
+    read_sources, streets, validate, work_dir,
+};
+
+/// Grouping amortizes each 16-byte digest over up to 64 neighboring tiles.
+const WIDTH: u64 = 64;
+type Shards = [Mutex<HashMap<u32, u128>>; 256];
+
+fn group(key: u64) -> u32 {
+    (key_tile_id(key) / WIDTH) as u32
+}
+
+fn collect(shards: &Shards, key: u64, source: u64, bytes: &[u8]) {
+    let id = group(key);
+    let mut record = [0; 24];
+    record[..8].copy_from_slice(&key.to_le_bytes());
+    record[8..].copy_from_slice(&XxHash3_128::oneshot_with_seed(source, bytes).to_le_bytes());
+    let hash = XxHash3_128::oneshot(&record);
+    let mut shard = shards[id as usize % shards.len()]
+        .lock()
+        .expect("group lock");
+    let sum = shard.entry(id).or_default();
+    // Addition preserves multiplicities and ignores the arrival order of parallel writers.
+    *sum = sum.wrapping_add(hash);
+}
+
+fn drain(shards: &Shards) -> Groups {
+    let mut groups = Groups::new();
+    for shard in shards {
+        let map = std::mem::take(&mut *shard.lock().expect("group lock"));
+        groups.extend(map.into_iter().map(|(id, hash)| (id, Some(hash))));
+    }
+    groups
+}
+
+pub(crate) fn update<P: Profile>(profile: &P, config: &BuildConfig) -> Result<()> {
+    validate(config)?;
+    ensure!(
+        ArchiveFormat::of(&config.output)? == ArchiveFormat::MbTiles,
+        "tile update requires .mbtiles"
+    );
+    let initial = !config.output.try_exists()?;
+    let inputs = fingerprint(profile, config)?;
+    let parent = work_dir(config);
+    let dir = parent
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let work = tempfile::tempdir_in(dir)?;
+    let renderer = Renderer {
+        profile,
+        min_zoom: config.min_zoom,
+        max_zoom: config.max_zoom,
+        interiors: None,
+    };
+    let scan = tempfile::tempdir_in(work.path())?;
+    let (store, mut groups, bounds) = scan_groups(&renderer, config, scan.path(), initial)?;
+    let attribution = attribution(config)?;
+    let settings = settings::<P>(config, bounds, attribution.as_deref());
+    let coverage = Coverage::for_build(bounds, config.whole_world());
+    let mut layers = profile.layers().to_vec();
+    if config.layers.streets() {
+        layers.extend(streets::layers());
+    }
+    let encoder = TileEncoder::new(&layers, config.format).with_shared_dict(config.mlt_shared_dict);
+    let unchanged_inputs = || -> Result<()> {
+        ensure!(
+            inputs == fingerprint(profile, config)?,
+            "inputs changed during tile update"
+        );
+        Ok(())
+    };
+    if initial {
+        let advertised = if config.layers.standalone() {
+            &layers[reroute_tile_shortbread::BASE_LAYERS..]
+        } else {
+            &layers
+        };
+        let info = archive_info(
+            profile.name(),
+            advertised,
+            config.format,
+            config.min_zoom,
+            config.max_zoom,
+            bounds,
+            config.whole_world(),
+            attribution.as_deref(),
+        );
+        let mut sink = MbTilesSink::create_indexed(&config.output, &info, &settings, &groups)?;
+        let (tiles, _) = encode_tiles(
+            profile,
+            config.max_zoom,
+            &coverage,
+            &store,
+            &encoder,
+            |tile, data| sink.add(tile, data),
+        )?;
+        unchanged_inputs()?;
+        sink.finish()?;
+        info!(
+            tiles,
+            groups = groups.len(),
+            "initialized tile update index"
+        );
+        return Ok(());
+    }
+    drop(store);
+    scan.close()?;
+    let mut db = Update::open(
+        &config.output,
+        &settings,
+        matches!(config.format, TileFormat::Mvt),
+        &mut groups,
+    )?;
+    info!(groups = groups.len(), "changed tile groups");
+    if groups.is_empty() {
+        return unchanged_inputs();
+    }
+    let groups = Arc::new(groups);
+    let encoded = refresh(
+        &renderer,
+        config,
+        &encoder,
+        &coverage,
+        work.path(),
+        &mut db,
+        &groups,
+    )?;
+    unchanged_inputs()?;
+    let changed = db.finish(&groups)?;
+    info!(encoded, changed, "committed tile update");
+    Ok(())
+}
+
+fn refresh<P: Profile>(
+    renderer: &Renderer<'_, P>,
+    config: &BuildConfig,
+    encoder: &TileEncoder<'_>,
+    coverage: &Coverage,
+    work: &std::path::Path,
+    db: &mut Update,
+    groups: &Arc<Groups>,
+) -> Result<usize> {
+    let dirty = groups.clone();
+    let store = FeatureStore::create(&work.join("features"), config.store)?
+        .filter(move |key, _, _| dirty.contains_key(&group(key)));
+    if groups.values().any(Option::is_some) {
+        read_sources(renderer, config, &store, work)?;
+    }
+    let mut ids = groups
+        .keys()
+        .flat_map(|&id| {
+            let start = u64::from(id) * WIDTH;
+            start..start + WIDTH
+        })
+        .peekable();
+    // Missing coordinates in the new stream include tiles whose last feature disappeared.
+    let (encoded, _) = encode_tiles(
+        renderer.profile,
+        config.max_zoom,
+        coverage,
+        &store,
+        encoder,
+        |tile, data| {
+            let id = tile.tile_id();
+            while let Some(old) = ids.next_if(|&old| old < id) {
+                db.set(TileCoord::from_tile_id(old), None)?;
+            }
+            ensure!(ids.next() == Some(id), "unexpected tile in update");
+            db.set(tile, Some(data))
+        },
+    )?;
+    for old in ids {
+        db.set(TileCoord::from_tile_id(old), None)?;
+    }
+    Ok(encoded)
+}
+
+fn scan_groups<P: Profile>(
+    renderer: &Renderer<'_, P>,
+    config: &BuildConfig,
+    dir: &std::path::Path,
+    initial: bool,
+) -> Result<(FeatureStore, Groups, [f64; 4])> {
+    let shards: Arc<Shards> = Arc::new(std::array::from_fn(|_| Mutex::default()));
+    let hashes = shards.clone();
+    let store = FeatureStore::create(&dir.join("features"), config.store)?.filter(
+        move |key, source, data| {
+            collect(&hashes, key, source, data);
+            initial
+        },
+    );
+    let bounds = read_sources(renderer, config, &store, dir)?;
+    let groups = drain(&shards);
+    Ok((store, groups, bounds))
+}
+
+fn settings<P: Profile>(
+    config: &BuildConfig,
+    bounds: [f64; 4],
+    attribution: Option<&str>,
+) -> String {
+    // Bump the index version when merge rules, layer schemas or encoder behavior change.
+    format!(
+        "v2 {} {} {:?} {} {:?} {} {} {bounds:?} {} {attribution:?}",
+        env!("CARGO_PKG_VERSION"),
+        std::any::type_name::<P>(),
+        config.format,
+        config.mlt_shared_dict,
+        config.layers,
+        config.min_zoom,
+        config.max_zoom,
+        config.whole_world()
+    )
+}

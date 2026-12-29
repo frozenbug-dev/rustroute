@@ -1723,7 +1723,9 @@ dependencies = [
  "reroute-tile-sort",
  "reroute-tile-sources",
  "reroute-tile-streets",
+ "tempfile",
  "tracing",
+ "twox-hash",
 ]
 
 [[package]]

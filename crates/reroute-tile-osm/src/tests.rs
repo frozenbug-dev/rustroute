@@ -14,7 +14,10 @@ fn reads_monaco_when_available() {
     }
     let progress = Progress::default();
     let pass1 = read_nodes_and_relations(
-        &path,
+        Source {
+            path: &path,
+            changes: &Changes::default(),
+        },
         &progress,
         &NodeStoreKind::Sorted,
         Vec::new,
@@ -39,7 +42,10 @@ fn reads_monaco_when_available() {
 
     let missing = AtomicUsize::new(0);
     let ways = read_ways(
-        &path,
+        Source {
+            path: &path,
+            changes: &Changes::default(),
+        },
         &progress,
         Vec::new,
         |w, out: &mut Vec<i64>| {
@@ -92,7 +98,10 @@ fn dense_and_packed_stores_match_sorted_on_monaco() {
     let dir = std::env::temp_dir().join(format!("rustile-dense-{}", std::process::id()));
     let read = |kind: &NodeStoreKind| {
         read_nodes_and_relations(
-            &path,
+            Source {
+                path: &path,
+                changes: &Changes::default(),
+            },
             &Progress::default(),
             kind,
             || (),
@@ -110,7 +119,10 @@ fn dense_and_packed_stores_match_sorted_on_monaco() {
     assert_eq!(sorted.bounds(), dense.bounds());
     assert_eq!(sorted.bounds(), packed.bounds());
     let ids = read_ways(
-        &path,
+        Source {
+            path: &path,
+            changes: &Changes::default(),
+        },
         &Progress::default(),
         Vec::new,
         |w, out: &mut Vec<i64>| {

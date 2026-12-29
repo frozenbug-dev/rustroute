@@ -1,0 +1,58 @@
+---
+title: Update an MBTiles archive
+description: Refresh changed tiles from a new OSM extract or an extract plus change files.
+---
+
+Use `reroute tile update` when you want to keep an MBTiles database in place and limit temporary storage. This experimental command works with MLT and MVT, including street and indoor layers. PMTiles is a static export and still needs a full build.
+
+## Create the archive
+
+Start with a new filename. The first run builds every tile and adds a small index to the same database. An archive created with `tile build` lacks this index.
+
+```sh
+reroute tile update --osm data/in/monaco.osm.pbf -o data/out/live.mbtiles
+```
+
+Keep the same layer selection, encoding, merge settings, zooms and geographic coverage on subsequent runs. For extracts whose bounds change, set a fixed `--bounds` from the first run. If settings change, initialize a new file. Give each output a single writer and keep inputs stable throughout a run.
+
+## Refresh from changes
+
+Supply the original PBF and **every change since that PBF**, in chronological order. Each invocation describes the entire desired map. Omitting an earlier file can undo its edits. Use changes clipped to your extract and check the replication sequence yourself.
+
+```sh
+reroute tile update --osm data/in/monaco.osm.pbf -o data/out/live.mbtiles \
+  --changes data/in/001.osc.gz
+
+reroute tile update --osm data/in/monaco.osm.pbf -o data/out/live.mbtiles \
+  --changes data/in/001.osc.gz --changes data/in/002.osc.gz
+```
+
+The reader keeps the latest replacement or deletion for each changed object in memory. It applies the same edits when resolving ways, multipolygons and indoor buildings. It writes no intermediate PBF. To limit memory as changes accumulate, switch to a newer complete extract and supply only changes since that snapshot.
+
+```sh
+reroute tile update --osm data/in/monaco-new.osm.pbf -o data/out/live.mbtiles
+```
+
+## Plan for disk and memory
+
+The first pass renders all sources and hashes the features going into each group of 64 consecutive tile IDs. This catches changes to neighboring tiles, including features that moved or disappeared. If all groups match, the database stays untouched. The fingerprints are 128-bit non-cryptographic checksums. As with other hash-based comparisons, a collision could hide a change.
+
+When groups differ, the renderer runs again. Only features for changed groups enter the final sort and encoder. The writer compares stored bytes, deletes empty tiles and updates only changed payloads and index rows in one SQLite transaction. SQLite reuses freed pages. You can compare the actual tile bytes with a fresh build even though the two database files have different page layouts.
+
+This saves space at the cost of a second render. Budget for node coordinates, relation members, and any street or indoor intermediate files on each pass. The passes run sequentially and release scratch space between them. The rollback journal also needs space for modified database pages. A widespread edit can approach full-build storage costs.
+
+Use `--nodes packed` to trade scratch disk for less RAM. Lower `--sort-budget` (MiB) to reduce sort buffers, and set `RAYON_NUM_THREADS` to limit parallel workers. The sort budget covers sorting only. For example, on a machine with limited RAM you can run
+
+```sh
+RAYON_NUM_THREADS=8 reroute tile update --nodes packed --sort-budget 128 \
+  --osm data/in/monaco.osm.pbf --changes data/in/001.osc.gz -o data/out/live.mbtiles
+```
+
+## Check the result
+
+From the repository root, compare with a fresh build of the same snapshot and settings. This reads every coordinate and compares the uncompressed encoded bytes, stopping at the first mismatch. A successful comparison exits silently.
+
+```sh
+cargo run --release -p reroute-tile-archive --example check_update -- \
+  data/out/fresh.pmtiles data/out/live.mbtiles
+```

@@ -13,7 +13,15 @@ pub use nodes::{NodeStore, NodeStoreKind};
 pub use osmpbf::Error;
 use osmpbf::{Element, PrimitiveBlock};
 
+pub use reroute_osm::Changes;
 use reroute_tile_core::Progress;
+
+/// Immutable extract and all replacements since that extract, shared by every pass.
+#[derive(Clone, Copy, Debug)]
+pub struct Source<'a> {
+    pub path: &'a Path,
+    pub changes: &'a Changes,
+}
 
 use nodes::{Dense, NodeChunk, merge_bounds};
 use packed::PackedWriter;
@@ -32,6 +40,19 @@ pub struct OsmElement<'a> {
     pub id: i64,
     pub tags: &'a [(&'a str, &'a str)],
     pub geometry: OsmGeometry<'a>,
+}
+
+impl<'a> OsmElement<'a> {
+    fn node(id: i64, tags: &'a [(&'a str, &'a str)], lon: i32, lat: i32) -> Self {
+        Self {
+            id,
+            tags,
+            geometry: OsmGeometry::Node {
+                lon: f64::from(lon) * 1e-7,
+                lat: f64::from(lat) * 1e-7,
+            },
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -175,7 +196,7 @@ pub struct Pass1<R> {
 /// Blocks are decoded in parallel. Each block gets fresh state from `init`, which `f` updates and
 /// `finish` turns into the block's result.
 pub fn read_nodes_and_relations<S, R: Send>(
-    path: &Path,
+    source: Source<'_>,
     progress: &Progress,
     store: &NodeStoreKind,
     init: impl Fn() -> S + Sync,
@@ -184,7 +205,8 @@ pub fn read_nodes_and_relations<S, R: Send>(
     keep_relation: impl Fn(&[(&str, &str)]) -> bool + Sync,
 ) -> Result<Pass1<R>, Error> {
     let sink = NodeSink::create(store)?;
-    let blocks = par_blocks(path, progress, |block| {
+    let changes = source.changes;
+    let blocks = par_blocks(source.path, progress, |block| {
         let mut state = init();
         let mut nodes = NodeChunk::default();
         let mut count = 0usize;
@@ -207,27 +229,23 @@ pub fn read_nodes_and_relations<S, R: Send>(
                 ),
                 Element::Relation(r) => {
                     let tags: Vec<(&str, &str)> = r.tags().collect();
-                    if keep_relation(&tags) {
+                    if !changes.relations.contains_key(&r.id()) && keep_relation(&tags) {
                         relations.push(owned_relation(&r, &tags));
                     }
                     return;
                 }
                 Element::Way(_) => return,
             };
+            if changes.nodes.contains_key(&id) {
+                return;
+            }
             count += 1;
             bounds = merge_bounds(bounds, Some([lon, lat, lon, lat]));
             if let Err(id) = sink.add(&mut nodes, id, [lon, lat]) {
                 bad_id.get_or_insert(id);
             }
             if !tags.is_empty() {
-                let element = OsmElement {
-                    id,
-                    tags: &tags,
-                    geometry: OsmGeometry::Node {
-                        lon: f64::from(lon) * 1e-7,
-                        lat: f64::from(lat) * 1e-7,
-                    },
-                };
+                let element = OsmElement::node(id, &tags, lon, lat);
                 f(&element, &mut state);
             }
         });
@@ -266,23 +284,59 @@ pub fn read_nodes_and_relations<S, R: Send>(
         relations.extend(block_relations);
         results.push(result);
     }
+    for (&id, relation) in &changes.relations {
+        if let Some(obj) = relation
+            && keep_relation(&obj.tags())
+        {
+            relations.push(replacement_relation(id, obj));
+        }
+    }
     relations.sort_unstable_by_key(|r| r.id);
+    let mut nodes = sink.finish(chunks, count, bounds)?;
+    if !changes.nodes.is_empty() {
+        let mut state = init();
+        nodes.add_replacements(changes, |node| f(node, &mut state));
+        results.push(finish(state));
+    }
     Ok(Pass1 {
-        nodes: sink.finish(chunks, count, bounds)?,
+        nodes,
         results,
         relations,
     })
+}
+
+fn replacement_relation(id: i64, obj: &reroute_osm::Object) -> OsmRelation {
+    OsmRelation {
+        id,
+        tags: obj
+            .tags()
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect(),
+        members: obj
+            .members()
+            .map(|(role, kind, id)| Member {
+                kind: member_kind(&kind),
+                id,
+                role: role.unwrap_or_default().into(),
+            })
+            .collect(),
+    }
+}
+
+fn member_kind(kind: &osmpbf::RelMemberType) -> MemberKind {
+    match kind {
+        osmpbf::RelMemberType::Node => MemberKind::Node,
+        osmpbf::RelMemberType::Way => MemberKind::Way,
+        osmpbf::RelMemberType::Relation => MemberKind::Relation,
+    }
 }
 
 fn owned_relation(r: &osmpbf::Relation<'_>, tags: &[(&str, &str)]) -> OsmRelation {
     let members = r
         .members()
         .map(|m| Member {
-            kind: match m.member_type {
-                osmpbf::RelMemberType::Node => MemberKind::Node,
-                osmpbf::RelMemberType::Way => MemberKind::Way,
-                osmpbf::RelMemberType::Relation => MemberKind::Relation,
-            },
+            kind: member_kind(&m.member_type),
             id: m.member_id,
             role: m.role().unwrap_or_default().into(),
         })
@@ -359,19 +413,22 @@ struct BlockNodes {
 ///
 /// Per-block state works as in [`read_nodes_and_relations`].
 pub fn read_ways<S, R: Send>(
-    path: &Path,
+    source: Source<'_>,
     progress: &Progress,
     init: impl Fn() -> S + Sync,
     f: impl Fn(&OsmElement<'_>, &mut S) + Sync,
     finish: impl Fn(S) -> R + Sync,
 ) -> Result<Vec<R>, Error> {
-    par_blocks(path, progress, |block| {
+    let mut results = par_blocks(source.path, progress, |block| {
         let mut state = init();
         let mut refs: Vec<i64> = Vec::new();
         block.for_each_element(|element| {
             let Element::Way(way) = element else {
                 return;
             };
+            if source.changes.ways.contains_key(&way.id()) {
+                return;
+            }
             let tags: Vec<(&str, &str)> = way.tags().collect();
             refs.clear();
             refs.extend(way.refs());
@@ -383,5 +440,22 @@ pub fn read_ways<S, R: Send>(
             f(&element, &mut state);
         });
         finish(state)
-    })
+    })?;
+    if !source.changes.ways.is_empty() {
+        let mut state = init();
+        for (&id, way) in &source.changes.ways {
+            if let Some(obj) = way {
+                f(
+                    &OsmElement {
+                        id,
+                        tags: &obj.tags(),
+                        geometry: OsmGeometry::Way { refs: &obj.refs },
+                    },
+                    &mut state,
+                );
+            }
+        }
+        results.push(finish(state));
+    }
+    Ok(results)
 }

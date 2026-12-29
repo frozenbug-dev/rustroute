@@ -1,5 +1,8 @@
 //! The build pipeline: read → profile → render → sort → encode → write.
 
+mod update;
+pub(crate) use update::update;
+
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -51,6 +54,7 @@ impl Layers {
 #[derive(Debug)]
 pub(crate) struct BuildConfig {
     pub(crate) osm: PathBuf,
+    pub(crate) changes: reroute_tile_osm::Changes,
     pub(crate) output: PathBuf,
     pub(crate) format: TileFormat,
     pub(crate) mlt_shared_dict: bool,
@@ -589,12 +593,14 @@ pub(crate) fn build(profile: &impl Profile, config: &BuildConfig) -> Result<()> 
     )
     .with_context(|| format!("creating {}", config.output.display()))?;
     let encoder = TileEncoder::new(&layers, config.format).with_shared_dict(config.mlt_shared_dict);
-    let progress = Progress::new(store.len());
-    let (tile_count, bytes) = report("encoding", Unit::Count, &progress, || {
-        encode_tiles(
-            profile, max_zoom, &coverage, &store, &encoder, &mut sink, &progress,
-        )
-    })?;
+    let (tile_count, bytes) = encode_tiles(
+        profile,
+        max_zoom,
+        &coverage,
+        &store,
+        &encoder,
+        |tile, data| sink.add(tile, data),
+    )?;
     sink.finish()?;
     store.remove();
     let _ = std::fs::remove_dir_all(&work);
@@ -709,7 +715,10 @@ fn read_sources<P: Profile>(
         .then(|| Interiors::create(&work.join("indoor")))
         .transpose()?;
     let node_bounds = crate::osm_source::read(
-        &config.osm,
+        reroute_tile_osm::Source {
+            path: &config.osm,
+            changes: &config.changes,
+        },
         renderer,
         store,
         &node_store,
@@ -993,9 +1002,9 @@ fn encode_tiles(
     coverage: &Coverage,
     store: &FeatureStore,
     encoder: &TileEncoder<'_>,
-    sink: &mut TileSink,
-    progress: &Progress,
+    mut write: impl FnMut(TileCoord, &[u8]) -> Result<()>,
 ) -> Result<(usize, usize)> {
+    let progress = Progress::new(store.len());
     let encode_part = |part: Part| -> Result<Vec<(TileCoord, Vec<u8>)>> {
         let batch = part.load()?;
         let mut encoded = Vec::new();
@@ -1011,29 +1020,31 @@ fn encode_tiles(
     let window = (ENCODE_WINDOW_BYTES / parts.part_bytes()).max(2 * rayon::current_num_threads());
     let mut bytes = 0usize;
     let mut tile_count = 0usize;
-    rayon::in_place_scope(|scope| -> Result<()> {
-        // The parts in the window, in order, each with a channel for its one result.
-        let mut started = VecDeque::with_capacity(window);
-        loop {
-            while started.len() < window
-                && let Some(part) = parts.next()
-            {
-                let part = part?;
-                let (send, result) = std::sync::mpsc::sync_channel(1);
-                // Sending fails when this thread gave up after an error.
-                scope.spawn(move |_| drop(send.send(encode_part(part))));
-                started.push_back(result);
+    report("encoding", Unit::Count, &progress, || {
+        rayon::in_place_scope(|scope| -> Result<()> {
+            // The parts in the window, in order, each with a channel for its one result.
+            let mut started = VecDeque::with_capacity(window);
+            loop {
+                while started.len() < window
+                    && let Some(part) = parts.next()
+                {
+                    let part = part?;
+                    let (send, result) = std::sync::mpsc::sync_channel(1);
+                    // Sending fails when this thread gave up after an error.
+                    scope.spawn(move |_| drop(send.send(encode_part(part))));
+                    started.push_back(result);
+                }
+                let Some(result) = started.pop_front() else {
+                    return Ok(());
+                };
+                let encoded = result.recv().context("encoding tiles panicked")??;
+                tile_count += encoded.len();
+                for (tile, data) in encoded {
+                    bytes += data.len();
+                    write(tile, &data)?;
+                }
             }
-            let Some(result) = started.pop_front() else {
-                return Ok(());
-            };
-            let encoded = result.recv().context("encoding tiles panicked")??;
-            tile_count += encoded.len();
-            for (tile, data) in encoded {
-                bytes += data.len();
-                sink.add(tile, &data)?;
-            }
-        }
+        })
     })?;
     Ok((tile_count, bytes))
 }
@@ -1135,6 +1146,7 @@ mod tests {
     fn test_config(output: PathBuf) -> BuildConfig {
         BuildConfig {
             osm: PathBuf::new(),
+            changes: reroute_tile_osm::Changes::default(),
             output,
             format: TileFormat::Mvt,
             mlt_shared_dict: false,
@@ -1154,6 +1166,89 @@ mod tests {
             land_cover: None,
             timezones: None,
             importance: None,
+        }
+    }
+
+    fn contents(path: &Path) -> std::collections::BTreeMap<TileCoord, Vec<u8>> {
+        let mut tiles = std::collections::BTreeMap::new();
+        reroute_tile_archive::for_each_tile(path, |_, tile, bytes| {
+            assert!(tiles.insert(tile, bytes.to_vec()).is_none());
+            Ok(())
+        })
+        .unwrap();
+        tiles
+    }
+
+    #[test]
+    fn deleting_the_only_feature_removes_the_entire_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config(dir.path().join("point.mbtiles"));
+        config.osm = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../reroute-cli/tests/fixtures/streets.osm.pbf");
+        // Put the point well outside the fixture so its group will have no replacements.
+        config.bounds = Some([6., 43., 9., 45.]);
+        config.min_zoom = 14;
+        config.nodes = Some(NodeLayout::Packed);
+        let path = dir.path().join("point.osc");
+        std::fs::write(
+            &path,
+            r#"<osmChange version="0.6"><create>
+            <node id="19000000000" lon="7.411" lat="43.740">
+              <tag k="name" v="Cafe Test"/><tag k="amenity" v="cafe"/>
+            </node></create></osmChange>"#,
+        )
+        .unwrap();
+        config.changes = reroute_tile_osm::Changes::read(&path).unwrap();
+        let profile = Shortbread::default();
+        update(&profile, &config).unwrap();
+        assert!(!contents(&config.output).is_empty());
+        config.changes = reroute_tile_osm::Changes::default();
+        update(&profile, &config).unwrap();
+        assert!(contents(&config.output).is_empty());
+    }
+
+    #[test]
+    fn incremental_tiles_match_fresh_extract_and_revert() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../reroute-cli/tests/fixtures");
+        let path = dir.path().join("edit.osc");
+        std::fs::write(
+            &path,
+            r#"<osmChange version="0.6">
+      <delete><way id="15"/><relation id="101"/></delete>
+      <modify><node id="3" lat="0.003" lon="0.001"/></modify>
+      <create>
+        <node id="300" lat="-0.002" lon="0.021"/>
+        <way id="300"><nd ref="27"/><nd ref="300"/><tag k="highway" v="residential"/>
+          <tag k="oneway" v="no"/><tag k="name" v="A &amp; B"/></way>
+        <relation id="300"><member type="way" ref="20" role="from"/>
+         <member type="node" ref="21" role="via"/><member type="way" ref="21" role="to"/>
+         <tag k="type" v="restriction"/><tag k="restriction" v="no_right_turn"/></relation>
+      </create></osmChange>"#,
+        )
+        .unwrap();
+        let profile = Shortbread::default();
+        for format in [TileFormat::Mvt, TileFormat::Mlt(MltTarget::Web)] {
+            let mut config = test_config(dir.path().join(format!("{format:?}.mbtiles")));
+            config.format = format;
+            config.osm = fixture.join("streets.osm.pbf");
+            config.bounds = Some([-0.1, -0.1, 0.1, 0.1]);
+            update(&profile, &config).unwrap();
+            let original = contents(&config.output);
+            config.changes = reroute_tile_osm::Changes::read(&path).unwrap();
+            update(&profile, &config).unwrap();
+            let edited = contents(&config.output);
+            assert_ne!(original, edited);
+            let unchanged = std::fs::read(&config.output).unwrap();
+            update(&profile, &config).unwrap();
+            assert_eq!(unchanged, std::fs::read(&config.output).unwrap());
+            config.changes = reroute_tile_osm::Changes::default();
+            update(&profile, &config).unwrap();
+            assert_eq!(original, contents(&config.output));
+            config.osm = fixture.join("updated.osm.pbf");
+            config.output = dir.path().join("fresh.mbtiles");
+            build(&profile, &config).unwrap();
+            assert_eq!(edited, contents(&config.output));
         }
     }
 

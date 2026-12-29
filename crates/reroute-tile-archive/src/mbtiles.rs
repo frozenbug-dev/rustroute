@@ -8,6 +8,8 @@
 //! all-ocean, all-land and other fill tiles, which are small, and the hashes of every tile
 //! would take gigabytes on the planet.
 
+pub mod update;
+
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -49,6 +51,7 @@ pub struct MbTilesSink {
     gzip: bool,
     /// Content hash → id of the small tiles written so far.
     seen: HashMap<u128, i64>,
+    indexed: bool,
     next_id: i64,
     buf: Vec<u8>,
 }
@@ -86,6 +89,7 @@ impl MbTilesSink {
             part,
             gzip: !info.mlt,
             seen: HashMap::new(),
+            indexed: false,
             next_id: 1,
             buf: Vec::new(),
         })
@@ -100,6 +104,9 @@ impl MbTilesSink {
         let stored = stored_bytes(self.gzip, data, &mut buf)?;
         let key = (stored.len() <= DEDUP_MAX).then(|| XxHash3_128::oneshot(stored));
         let id = if let Some(&id) = key.and_then(|k| self.seen.get(&k)) {
+            if self.indexed {
+                update::share(&self.conn, id)?;
+            }
             id
         } else {
             let id = self.next_id;
@@ -261,6 +268,40 @@ mod tests {
         assert_eq!(got.len(), 4);
         assert_eq!(got[0], (1, 0, 0, ocean.to_vec()));
         assert_eq!(got[1], (1, 0, 1, big));
+    }
+
+    #[test]
+    fn rollback_and_reclaim_shared_payloads() {
+        use update::{Groups, Update};
+        let path = dir("update").join("edit.mbtiles");
+        let groups = Groups::from([(0, Some(123)), (1, Some(456))]);
+        let mut sink = MbTilesSink::create_indexed(&path, &info(true), "test", &groups).unwrap();
+        let a = TileCoord::new(1, 0, 0);
+        let b = TileCoord::new(1, 1, 1);
+        sink.add(a, b"shared").unwrap();
+        sink.add(b, b"shared").unwrap();
+        sink.finish().unwrap();
+        assert_eq!(count(&path, "reroute_shared"), 1);
+        let mut next = Groups::from([(0, Some(123)), (2, Some(789))]);
+        assert!(Update::open(&path, "different", false, &mut next).is_err());
+        let mut db = Update::open(&path, "test", false, &mut next).unwrap();
+        assert_eq!(next, Groups::from([(1, None), (2, Some(789))]));
+        db.set(a, None).unwrap();
+        db.set(b, Some(b"replacement")).unwrap();
+        drop(db);
+        assert_eq!(tiles(&path).len(), 2);
+        let mut next = Groups::new();
+        let mut db = Update::open(&path, "test", false, &mut next).unwrap();
+        db.set(a, None).unwrap();
+        db.set(b, Some(b"shared")).unwrap();
+        assert_eq!(db.finish(&next).unwrap(), 1);
+        assert_eq!(tiles(&path), vec![(1, 1, 1, b"shared".to_vec())]);
+        assert_eq!(count(&path, "reroute_shared"), 0);
+        assert_eq!(count(&path, "reroute_groups"), 0);
+        let mut db = Update::open(&path, "test", false, &mut Groups::new()).unwrap();
+        db.set(b, None).unwrap();
+        db.finish(&Groups::new()).unwrap();
+        assert_eq!(count(&path, "tiles_data"), 0);
     }
 
     #[test]

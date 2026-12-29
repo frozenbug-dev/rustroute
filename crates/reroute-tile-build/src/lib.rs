@@ -31,6 +31,14 @@ struct Cli {
 pub enum Command {
     /// Build a tile archive from an OSM PBF extract, using the Shortbread profile.
     Build(Box<BuildArgs>),
+    /// Create or incrementally refresh an indexed .mbtiles archive from a complete PBF.
+    Update {
+        #[command(flatten)]
+        args: Box<BuildArgs>,
+        /// All .osc or .osc.gz files since --osm, repeated in chronological order.
+        #[arg(long)]
+        changes: Vec<PathBuf>,
+    },
     /// Decode every tile of a .pmtiles or .mbtiles archive (MLT or MVT) and print statistics.
     Inspect {
         /// Archive to inspect.
@@ -252,7 +260,7 @@ fn read_importance(path: &Path) -> anyhow::Result<Importance> {
     Ok(importance)
 }
 
-fn build(args: BuildArgs) -> anyhow::Result<()> {
+fn build(args: BuildArgs, update: Option<reroute_tile_osm::Changes>) -> anyhow::Result<()> {
     let BuildArgs {
         osm,
         output,
@@ -304,7 +312,9 @@ fn build(args: BuildArgs) -> anyhow::Result<()> {
         },
         |mib| mib << 20,
     );
+    let incremental = update.is_some();
     let config = pipeline::BuildConfig {
+        changes: update.unwrap_or_default(),
         osm,
         output,
         format: tile_format(format, mlt_target),
@@ -349,15 +359,34 @@ fn build(args: BuildArgs) -> anyhow::Result<()> {
         standalone: layers.standalone(),
     };
     if no_merge {
-        pipeline::build(&pipeline::NoMerge(profile), &config)
+        render(&pipeline::NoMerge(profile), &config, incremental)
     } else {
-        pipeline::build(&profile, &config)
+        render(&profile, &config, incremental)
+    }
+}
+
+fn render(
+    profile: &impl reroute_tile_core::Profile,
+    config: &pipeline::BuildConfig,
+    incremental: bool,
+) -> anyhow::Result<()> {
+    if incremental {
+        pipeline::update(profile, config)
+    } else {
+        pipeline::build(profile, config)
     }
 }
 
 pub fn run(command: Command) -> anyhow::Result<()> {
     match command {
-        Command::Build(args) => build(*args),
+        Command::Build(args) => build(*args, None),
+        Command::Update { args, changes } => {
+            let mut overlay = reroute_tile_osm::Changes::default();
+            for path in changes {
+                overlay.merge(reroute_tile_osm::Changes::read(&path)?);
+            }
+            build(*args, Some(overlay))
+        }
         Command::Diff { a, b, zoom } => {
             let report = diff::diff(&a, &b, zoom)?;
             // Stdout is the command's output.

@@ -87,7 +87,9 @@ pub enum Backend {
 }
 
 /// Rendered features, sorted on disk by `(key, source)`.
-pub struct FeatureStore(Inner);
+pub struct FeatureStore(Inner, Option<Box<Filter>>);
+
+type Filter = dyn Fn(u64, u64, &[u8]) -> bool + Send + Sync;
 
 enum Inner {
     Spill(spill::SpillStore),
@@ -108,10 +110,23 @@ impl FeatureStore {
     /// # Errors
     /// When the directory or database cannot be created.
     pub fn create(dir: &Path, backend: Backend) -> Result<Self, Error> {
-        Ok(Self(match backend {
-            Backend::Spill { budget } => Inner::Spill(spill::SpillStore::create(dir, budget)?),
-            Backend::Fjall => Inner::Fjall(fjall_store::FjallStore::create(dir)?),
-        }))
+        Ok(Self(
+            match backend {
+                Backend::Spill { budget } => Inner::Spill(spill::SpillStore::create(dir, budget)?),
+                Backend::Fjall => Inner::Fjall(fjall_store::FjallStore::create(dir)?),
+            },
+            None,
+        ))
+    }
+
+    /// Inspect each encoded record before sorting. Rejected records never enter a run.
+    #[must_use]
+    pub fn filter(
+        mut self,
+        accept: impl Fn(u64, u64, &[u8]) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.1 = Some(Box::new(accept));
+        self
     }
 
     /// Reopens a store that [`FeatureStore::checkpoint`] left in `dir`, with the `meta` given
@@ -122,7 +137,7 @@ impl FeatureStore {
     pub fn open(dir: &Path, backend: Backend) -> Result<Option<(Self, String)>, Error> {
         Ok(match backend {
             Backend::Spill { budget } => spill::SpillStore::open(dir, budget)?
-                .map(|(store, meta)| (Self(Inner::Spill(store)), meta)),
+                .map(|(store, meta)| (Self(Inner::Spill(store), None), meta)),
             Backend::Fjall => None,
         })
     }
@@ -153,6 +168,7 @@ impl FeatureStore {
     /// store when its buffer fills and on drop.
     pub fn writer(&self) -> Writer<'_> {
         Writer {
+            filter: self.1.as_deref(),
             inner: match &self.0 {
                 Inner::Spill(s) => WriterInner::Spill(s.writer()),
                 Inner::Fjall(s) => WriterInner::Fjall(s.writer()),
@@ -196,6 +212,7 @@ impl FeatureStore {
 
 /// Encodes features and buffers them for a [`FeatureStore`].
 pub struct Writer<'a> {
+    filter: Option<&'a Filter>,
     inner: WriterInner<'a>,
     buf: Vec<u8>,
 }
@@ -218,6 +235,12 @@ impl Writer<'_> {
     pub fn add(&mut self, key: u64, source: u64, feature: &RenderedFeature) {
         self.buf.clear();
         encode_feature(feature, &mut self.buf);
+        if self
+            .filter
+            .is_some_and(|accept| !accept(key, source, &self.buf))
+        {
+            return;
+        }
         match &mut self.inner {
             WriterInner::Spill(w) => w.add(key, source, &self.buf),
             WriterInner::Fjall(w) => w.add(key, source, &self.buf),

@@ -25,7 +25,7 @@ The two budgets cover different things. Routing spills fixed-width rows to disk.
 
 For a disposable replay, run `python3 bench/updates.py BASE GRAPH VOLUME 000001.osc.gz --index INDEX` with a matching [source index](reroute-engine.md). The graph store uses a private reflink where available and writes changed page ranges. On a filesystem without reflinks, reserve space for a complete second graph. Include the persistent index separately when comparing storage budgets.
 
-On the Romania input of 336,010,569 bytes, deleting way 1760 with a group-16 index produced identical graph bytes in the original and merged builds. The new revision occupied 7.11 MiB of exclusive Btrfs space. This measures a single synthetic deletion. Tile archives still require a fresh build.
+On the Romania input of 336,010,569 bytes, deleting way 1760 with a group-16 index produced identical graph bytes in the original and merged builds. The new revision occupied 7.11 MiB of exclusive Btrfs space. This measures a single synthetic deletion. For the separate tile workflow see [incremental MBTiles updates](content/tiles/updates.mdx).
 
 ## Europe results
 
@@ -52,3 +52,30 @@ Both graph stores started from the fresh Europe graph and the same prebuilt 4,63
 ## Container check
 
 The Linux amd64 musl images built from the original rustile Dockerfile and the merged Dockerfile produced identical Monaco basemap archives. Both differ from the native GNU build in six bytes. The tile diff reported one zoom-14 water polygon with a different floating-point `way_area` value. Use the same target and toolchain for both sides of a byte comparison. The merged container's Monaco graph matched the native graph.
+
+## Incremental tile checks
+
+Use a fresh build of the final OSM snapshot as the reference. The following comparison reads every reference tile in order and looks up the same coordinate in the updated database. It checks encoding, coordinate count and every uncompressed tile byte. The two containers can have different layouts, metadata conventions and compression.
+
+```sh
+cargo run --release -p reroute-tile-archive --example check_update -- fresh.pmtiles live.mbtiles
+```
+
+For Monaco and Romania, the reference PBF came from applying the same deletion with libosmium. Removing Monaco way 4224972 changed four basemap tiles and five with streets and indoor layers enabled. The basemap used MLT and the detailed build used MVT. Removing Romania way 1759 re-encoded 256 tiles and changed four. All 119,236 resulting Romania tiles matched. SQLite comparisons also matched the stored payloads and metadata against fresh MBTiles builds for both extracts. Repeating the same changes selected zero groups.
+
+The Romania update index occupied 76 KiB. With eight workers, a 128 MiB sort budget and packed nodes, replaying the edit in reverse used about 532 MiB peak RSS. Reapplying it with sorted nodes used about 1,028 MiB. Packed nodes use a temporary file in each pass. The sort budget excludes node storage and parallel rendering. These single runs illustrate the tradeoff between disk and memory.
+
+### Europe basemap refresh
+
+On the Europe PBF above, the first `tile update` used an OSC deleting way 74. Repeating the command with the original PBF restored that road. Both runs used 32 threads, a 1,536 MiB sort budget, packed nodes and a 32 GiB cgroup limit with swap disabled. The reference was the default PMTiles build already compared with the standalone engine. All 6,076,161 stored tile coordinates and their MLT bytes matched after the refresh.
+
+| Measurement | Initialize | Restore way 74 |
+| --- | ---: | ---: |
+| Wall time | 5m 44s | 5m 29s |
+| Peak RSS including mapped files | 31.5 GiB | 29.3 GiB |
+| Feature sort files at the end of rendering | 73.64 GiB | 0 |
+| Filesystem writes including deleted scratch files | 124.53 GiB | 47.35 GiB |
+
+The refresh selected seven of 122,138 groups, encoded 426 tiles and changed seven. The final archive occupied 26.90 GiB including 3.06 MiB of update tables. The refreshed file had 1.14 MiB of exclusive Btrfs data against a reflink taken before the edit. The command itself needs no snapshot.
+
+Sampling the refresh work directory every second found a peak of 23.67 GiB, mainly packed nodes and relation members. This excludes the archive and SQLite journal. The two renders used the same scratch budget in succession. The expensive part left is scanning and rendering the full source twice, especially for detailed street builds. The Europe test covers the basemap only.
