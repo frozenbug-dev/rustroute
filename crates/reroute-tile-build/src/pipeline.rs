@@ -1270,6 +1270,53 @@ mod tests {
     }
 
     #[test]
+    fn indexed_layers_cross_the_cache_threshold_in_both_directions() {
+        use std::fmt::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config(dir.path().join("live.mbtiles"));
+        config.osm = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../reroute-cli/tests/fixtures/streets.osm.pbf");
+        config.index = Some(test_index(dir.path(), &config.osm));
+        config.bounds = Some([6., 43., 9., 45.]);
+        config.min_zoom = 14;
+        let path = dir.path().join("points.osc");
+        let mut xml = String::from(r#"<osmChange version="0.6"><create>"#);
+        for id in 0..4096 {
+            write!(
+                xml,
+                r#"<node id="{}" lon="7.411" lat="43.740">
+                <tag k="name" v="Cafe {id}"/><tag k="amenity" v="cafe"/>
+                </node>"#,
+                19_000_000_000_i64 + id
+            )
+            .unwrap();
+        }
+        xml.push_str("</create></osmChange>");
+        std::fs::write(&path, xml).unwrap();
+        let profile = Shortbread::default();
+        config.changes = reroute_tile_osm::Changes::read(&path).unwrap();
+        update(&profile, &config).unwrap();
+        let dense = contents(&config.output);
+        assert!(!dense.is_empty());
+        let id = 19_000_000_000;
+        let removed = config.changes.nodes.remove(&id).unwrap();
+        update(&profile, &config).unwrap();
+        let sparse = contents(&config.output);
+        assert_ne!(sparse, dense);
+        let mut reference = test_config(dir.path().join("sparse.mbtiles"));
+        reference.osm = config.osm.clone();
+        reference.bounds = config.bounds;
+        reference.min_zoom = config.min_zoom;
+        reference.changes = config.changes.clone();
+        build(&profile, &reference).unwrap();
+        assert_eq!(sparse, contents(&reference.output));
+        config.changes.nodes.insert(id, removed);
+        update(&profile, &config).unwrap();
+        assert_eq!(dense, contents(&config.output));
+    }
+
+    #[test]
     fn indexed_node_moves_and_relation_edits_match_complete_renders() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = test_config(dir.path().join("live.mbtiles"));

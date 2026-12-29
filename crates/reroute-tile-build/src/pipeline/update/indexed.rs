@@ -153,9 +153,13 @@ fn apply<P: Profile>(
         )?);
     }
     let dirty = footprints(renderer, config, work, index, &before, &roots, coverage)?;
+    let mut cached = Vec::new();
     for (&id, affected) in &dirty {
-        if let Some(data) = db.sources(TileCoord::from_tile_id(id))? {
-            layers::extend(&mut roots, &data, affected)?;
+        let tile = TileCoord::from_tile_id(id);
+        if let Some(data) = db.sources(tile)?
+            && layers::extend(&mut roots, &data, affected)?
+        {
+            cached.push(tile);
         }
     }
     let count = dirty.len();
@@ -165,6 +169,13 @@ fn apply<P: Profile>(
             changes: after,
         };
         let store = render_tiles(renderer, config, work, &mut view, &roots, &dirty)?;
+        if !cached.is_empty() {
+            let mut writer = store.writer();
+            for tile in cached {
+                let data = db.sources(tile)?.context("missing cached tile")?;
+                layers::replay(&mut writer, tile, &data, &dirty[&tile.tile_id()], &roots)?;
+            }
+        }
         let mut missing = dirty;
         encode_tiles(
             renderer.profile,

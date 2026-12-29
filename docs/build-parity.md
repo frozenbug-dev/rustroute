@@ -98,3 +98,21 @@ The archive spends 2,520,981,504 bytes on per-layer contributor lists and byte l
 The seven tiles included 120,379 source roots across the affected layers. Fetching the roots, their geometry and relation context required 144,667 compressed block reads totaling 10.94 GiB. This count includes rereads and excludes index pages and filesystem read-ahead. Objects in the same geographic area often occur in different ID ranges. Large or widely dispersed edits can still be expensive. The measurements are single runs with different memory limits and cache conditions.
 
 On Monaco and Romania, the indexed deletions above each rewrote four tiles. Both the deletion and the restoration matched the corresponding reference archives. For Romania the deletion took 1.17 s, used 250 MiB peak RSS and fetched 3,715 PBF blocks totaling 232.33 MiB. The contributor table occupied 28.37 MiB.
+
+### Reusing dense layer inputs
+
+We repeated the same indexed updates with compressed pre-merge features for layers of at least 4,096 pieces and at most 16 MiB before compression. The threshold limits the extra storage to layers where reconstructing thousands of features can require scattered reads. Other layers retain the original ID lists. The shared OSM index is unchanged.
+
+| Europe way 74 restoration | ID lists only | Dense layers cached |
+| --- | ---: | ---: |
+| Source objects selected for rendering | 120,379 | 5,399 |
+| Compressed PBF blocks read | 144,667 | 3,942 |
+| Compressed PBF bytes read | 11,742,883,303 | 520,614,425 |
+| Wall time | 57.36 s | 3.38 s |
+| Peak RSS | 488 MiB | 378 MiB |
+| Filesystem writes | 4.74 MiB | 27.72 MiB |
+| MBTiles archive | 29.25 GiB | 31.87 GiB |
+
+The update read 95.6% fewer compressed PBF bytes. This counts requested blocks including rereads, excluding the index, SQLite and filesystem read-ahead. Timings are single runs with different filesystem cache conditions. The archive used 5,328,785,408 bytes for layer inputs and byte lengths. The edit changed seven tiles and occupied 7.20 MiB of exclusive Btrfs data against a pre-edit reflink. All 6,076,161 tile addresses and MLT payloads matched the full build. Repeating the overlay took 0.16 s with zero PBF data blocks read.
+
+Deleting way 1759 in Romania read 633 blocks (62.31 MiB), down from 3,715 (232.33 MiB). The layer input table grew from 28.37 to 37.25 MiB. Starting with ID-only records reproduced the original read count on deletion and the reduced count on restoration. Monaco still needed all eight blocks (708,271 bytes) for way 4224972. Both the deletion and restoration matched the reference tiles on each extract.
