@@ -38,6 +38,9 @@ pub enum Command {
         /// All .osc or .osc.gz files since --osm, repeated in chronological order.
         #[arg(long)]
         changes: Vec<PathBuf>,
+        /// Shared OSM index for selective basemap updates. Supply on the first run and each refresh.
+        #[arg(long)]
+        index: Option<PathBuf>,
     },
     /// Decode every tile of a .pmtiles or .mbtiles archive (MLT or MVT) and print statistics.
     Inspect {
@@ -260,7 +263,11 @@ fn read_importance(path: &Path) -> anyhow::Result<Importance> {
     Ok(importance)
 }
 
-fn build(args: BuildArgs, update: Option<reroute_tile_osm::Changes>) -> anyhow::Result<()> {
+fn build(
+    args: BuildArgs,
+    update: Option<reroute_tile_osm::Changes>,
+    index: Option<PathBuf>,
+) -> anyhow::Result<()> {
     let BuildArgs {
         osm,
         output,
@@ -294,13 +301,7 @@ fn build(args: BuildArgs, update: Option<reroute_tile_osm::Changes>) -> anyhow::
     } else {
         Layers::Basemap { streets, indoor }
     };
-    let default_max_zoom = if layers.streets() {
-        streets::ZOOM
-    } else if layers.indoor() {
-        reroute_tile_shortbread::INDOOR_ZOOM
-    } else {
-        14
-    };
+    let default_max_zoom = layers.default_max_zoom();
     progress::set_interval(progress);
     let sort_budget = sort_budget.map_or_else(
         || {
@@ -315,6 +316,7 @@ fn build(args: BuildArgs, update: Option<reroute_tile_osm::Changes>) -> anyhow::
     let incremental = update.is_some();
     let config = pipeline::BuildConfig {
         changes: update.unwrap_or_default(),
+        index,
         osm,
         output,
         format: tile_format(format, mlt_target),
@@ -379,13 +381,17 @@ fn render(
 
 pub fn run(command: Command) -> anyhow::Result<()> {
     match command {
-        Command::Build(args) => build(*args, None),
-        Command::Update { args, changes } => {
+        Command::Build(args) => build(*args, None, None),
+        Command::Update {
+            args,
+            changes,
+            index,
+        } => {
             let mut overlay = reroute_tile_osm::Changes::default();
             for path in changes {
                 overlay.merge(reroute_tile_osm::Changes::read(&path)?);
             }
-            build(*args, Some(overlay))
+            build(*args, Some(overlay), index)
         }
         Command::Diff { a, b, zoom } => {
             let report = diff::diff(&a, &b, zoom)?;

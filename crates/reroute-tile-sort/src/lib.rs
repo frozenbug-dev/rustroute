@@ -40,6 +40,12 @@ pub fn key_tile_id(key: u64) -> u64 {
     key >> TILE_SHIFT
 }
 
+/// The layer component of a packed sort key.
+#[must_use]
+pub fn key_layer(key: u64) -> u8 {
+    (key >> SORT_BITS) as u8
+}
+
 /// Failure of the feature store.
 #[derive(Debug)]
 pub enum Error {

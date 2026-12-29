@@ -131,8 +131,13 @@ impl Changes {
     }
 
     pub fn load(path: &Path) -> Result<Self> {
+        Self::from_saved(File::open(path)?)
+    }
+
+    /// Read a compressed overlay embedded in a revision or a tile database.
+    pub fn from_saved(reader: impl std::io::Read) -> Result<Self> {
         Ok(serde_json::from_reader(BufReader::new(
-            MultiGzDecoder::new(File::open(path)?),
+            MultiGzDecoder::new(reader),
         ))?)
     }
 

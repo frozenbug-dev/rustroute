@@ -1,5 +1,8 @@
 //! Reading OSM elements into the pipeline: three passes over nodes, ways and relations.
 
+mod selected;
+pub(crate) use selected::{affected, render_selected};
+
 use std::cell::OnceCell;
 use std::path::Path;
 use std::time::Instant;

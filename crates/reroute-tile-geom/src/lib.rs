@@ -9,6 +9,8 @@ mod measure;
 mod merge;
 mod simplify;
 
+use std::collections::BTreeSet;
+
 use reroute_tile_core::{TileCoord, TileGeom, WorldPoint};
 
 pub use clip::{clip_line, clip_ring};
@@ -99,6 +101,7 @@ struct Ctx<'e, F> {
     z: u8,
     extent: f64,
     buffer: f64,
+    selected: Option<&'e BTreeSet<(u32, u32)>>,
     emit: &'e mut F,
 }
 
@@ -110,6 +113,28 @@ pub fn render(
     geom: &WorldGeom,
     z: u8,
     opts: &RenderOptions,
+    emit: impl FnMut(TileCoord, TileGeom),
+) {
+    render_in(geom, z, opts, None, emit);
+}
+
+impl Range {
+    fn wanted(self, selected: Option<&BTreeSet<(u32, u32)>>) -> bool {
+        selected.is_none_or(|tiles| {
+            tiles
+                .range((self.x0, self.y0)..=(self.x1, self.y1))
+                .any(|&(_, y)| (self.y0..=self.y1).contains(&y))
+        })
+    }
+}
+
+/// Render only selected XYZ columns and rows at this zoom. Keep the original split tree
+/// so rounding at every clip boundary agrees with the full render.
+pub fn render_in(
+    geom: &WorldGeom,
+    z: u8,
+    opts: &RenderOptions,
+    selected: Option<&BTreeSet<(u32, u32)>>,
     mut emit: impl FnMut(TileCoord, TileGeom),
 ) {
     let extent = f64::from(opts.extent);
@@ -129,6 +154,7 @@ pub fn render(
         z,
         extent,
         buffer: opts.buffer,
+        selected,
         emit: &mut emit,
     };
 
@@ -138,6 +164,9 @@ pub fn render(
             let r = range(p, p);
             for tx in r.x0..=r.x1 {
                 for ty in r.y0..=r.y1 {
+                    if selected.is_some_and(|tiles| !tiles.contains(&(tx, ty))) {
+                        continue;
+                    }
                     let local = quantize(p, tx, ty, extent);
                     (ctx.emit)(TileCoord::new(z, tx, ty), TileGeom::Points(vec![local]));
                 }
@@ -153,7 +182,10 @@ pub fn render(
                 return;
             }
             let (min, max) = bbox(&px);
-            split_lines(&[px], range(min, max), &mut ctx);
+            let bounds = range(min, max);
+            if bounds.wanted(selected) {
+                split_lines(&[px], bounds, &mut ctx);
+            }
         }
         WorldGeom::Polygons(polygons) => {
             let mut px_polygons: Vec<Parts> = Vec::with_capacity(polygons.len());
@@ -177,7 +209,7 @@ pub fn render(
                 max = [max[0].max(hi[0]), max[1].max(hi[1])];
                 px_polygons.push(rings);
             }
-            if !px_polygons.is_empty() {
+            if !px_polygons.is_empty() && range(min, max).wanted(selected) {
                 split_polygons(&px_polygons, range(min, max), &mut ctx);
             }
         }
@@ -197,6 +229,9 @@ fn split_lines<F: FnMut(TileCoord, TileGeom)>(parts: &[Vec<Pt>], r: Range, ctx: 
         return;
     };
     for half in [halves.0, halves.1] {
+        if !half.wanted(ctx.selected) {
+            continue;
+        }
         let rect = half.rect(ctx.extent, ctx.buffer);
         let clipped: Parts = parts
             .iter()
@@ -235,6 +270,9 @@ fn split_polygons<F: FnMut(TileCoord, TileGeom)>(
         return;
     };
     for half in [halves.0, halves.1] {
+        if !half.wanted(ctx.selected) {
+            continue;
+        }
         let rect = half.rect(ctx.extent, ctx.buffer);
         let clipped: Vec<Parts> = polygons
             .iter()
@@ -476,6 +514,25 @@ mod tests {
                 panic!("expected polygons")
             };
             assert!(signed_area(&polygons[0][0]) > 0);
+        }
+    }
+
+    #[test]
+    fn selected_tiles_keep_full_render_clipping() {
+        let tiles = BTreeSet::from([(1, 1), (7, 7), (8, 7), (14, 12)]);
+        for geom in [
+            WorldGeom::Point([0.5, 0.5]),
+            WorldGeom::Line(vec![[0.07, 0.09], [0.92, 0.79]]),
+            WorldGeom::Polygons(vec![vec![vec![[0.07, 0.09], [0.92, 0.79], [0.15, 0.95]]]]),
+        ] {
+            let mut expected = collect(&geom, 4, &OPTS);
+            expected.retain(|(t, _)| tiles.contains(&(t.x, t.y)));
+            let mut got = Vec::new();
+            render_in(&geom, 4, &OPTS, Some(&tiles), |tile, shape| {
+                got.push((tile, shape));
+            });
+            got.sort_by_key(|(tile, _)| *tile);
+            assert_eq!(got, expected);
         }
     }
 

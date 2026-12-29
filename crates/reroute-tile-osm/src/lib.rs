@@ -43,7 +43,7 @@ pub struct OsmElement<'a> {
 }
 
 impl<'a> OsmElement<'a> {
-    fn node(id: i64, tags: &'a [(&'a str, &'a str)], lon: i32, lat: i32) -> Self {
+    pub fn node(id: i64, tags: &'a [(&'a str, &'a str)], lon: i32, lat: i32) -> Self {
         Self {
             id,
             tags,
@@ -305,7 +305,7 @@ pub fn read_nodes_and_relations<S, R: Send>(
     })
 }
 
-fn replacement_relation(id: i64, obj: &reroute_osm::Object) -> OsmRelation {
+pub fn replacement_relation(id: i64, obj: &reroute_osm::Object) -> OsmRelation {
     OsmRelation {
         id,
         tags: obj

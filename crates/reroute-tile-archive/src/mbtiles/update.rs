@@ -182,3 +182,86 @@ fn retire(conn: &Connection, id: i64) -> Result<()> {
     }
     Ok(())
 }
+
+impl MbTilesSink {
+    /// Enable object lookup for selective updates before accepting the first tile.
+    pub fn start_sources(&self, overlay: &[u8]) -> Result<()> {
+        self.conn.execute_batch(
+            "CREATE TABLE reroute_sources (tile INTEGER PRIMARY KEY, ids BLOB NOT NULL);
+             CREATE TABLE reroute_overlay (changes BLOB NOT NULL);",
+        )?;
+        self.conn
+            .execute("INSERT INTO reroute_overlay VALUES (?)", [overlay])?;
+        Ok(())
+    }
+
+    /// Keep contributors even when all pieces disappear during merging.
+    pub fn add_sources(&self, tile: TileCoord, ids: &[u8]) -> Result<()> {
+        put_sources(&self.conn, tile, ids)
+    }
+}
+
+fn put_sources(conn: &Connection, tile: TileCoord, ids: &[u8]) -> Result<()> {
+    let id = i64::try_from(tile.tile_id())?;
+    if ids.is_empty() {
+        conn.prepare_cached("DELETE FROM reroute_sources WHERE tile=?")?
+            .execute([id])?;
+    } else {
+        conn.prepare_cached("INSERT OR REPLACE INTO reroute_sources VALUES (?,?)")?
+            .execute(params![id, ids])?;
+    }
+    Ok(())
+}
+
+impl Update {
+    pub fn overlay(&self) -> Result<Vec<u8>> {
+        Ok(self
+            .conn
+            .query_row("SELECT changes FROM reroute_overlay", [], |row| row.get(0))?)
+    }
+
+    pub fn sources(&self, tile: TileCoord) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT ids FROM reroute_sources WHERE tile=?")?
+            .query_row([i64::try_from(tile.tile_id())?], |row| row.get(0))
+            .optional()?)
+    }
+
+    /// Update the input list even if merging produced identical tile bytes.
+    pub fn replace(&mut self, tile: TileCoord, data: Option<&[u8]>, ids: &[u8]) -> Result<()> {
+        self.set(tile, data)?;
+        if self.sources(tile)?.as_deref().unwrap_or_default() != ids {
+            put_sources(&self.conn, tile, ids)?;
+        }
+        Ok(())
+    }
+
+    pub fn commit_overlay(self, overlay: &[u8]) -> Result<usize> {
+        self.conn
+            .execute("UPDATE reroute_overlay SET changes=?", [overlay])?;
+        self.finish(&Groups::new())
+    }
+}
+
+impl Update {
+    /// Original uncompressed bytes for splicing untouched layers into a revised tile.
+    pub fn payload(&self, tile: TileCoord) -> Result<Vec<u8>> {
+        let data: Option<Vec<u8>> = self
+            .conn
+            .prepare_cached(
+                "SELECT tile_data FROM tiles WHERE zoom_level=? AND tile_column=? AND tile_row=?",
+            )?
+            .query_row(params![tile.z, tile.x, tms_row(tile)], |row| row.get(0))
+            .optional()?;
+        let Some(data) = data else {
+            return Ok(Vec::new());
+        };
+        if !self.gzip {
+            return Ok(data);
+        }
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&data[..]), &mut bytes)?;
+        Ok(bytes)
+    }
+}

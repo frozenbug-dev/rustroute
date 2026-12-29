@@ -118,6 +118,23 @@ pub struct Snapshot<'a> {
     pub changes: &'a Changes,
 }
 impl Snapshot<'_> {
+    /// Stream selected objects, applying overlay replacements and tombstones.
+    /// The order is unspecified across block layouts. Each ID must be unique in the PBF.
+    pub fn visit(
+        &mut self,
+        mut keys: Keys,
+        mut visit: impl FnMut(Key, Object) -> Result<()>,
+    ) -> Result<()> {
+        for (key, object) in self.changes.entries() {
+            if keys.remove(&key)
+                && let Some(object) = object
+            {
+                visit(key, object.clone())?;
+            }
+        }
+        self.index.visit_many(&keys, visit)
+    }
+
     pub fn objects(&mut self, keys: &Keys) -> Result<Objects> {
         let mut result = Objects::new();
         let mut base = Keys::new();

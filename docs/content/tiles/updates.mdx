@@ -5,7 +5,29 @@ description: Refresh changed tiles from a new OSM extract or an extract plus cha
 
 Use `reroute tile update` when you want to keep an MBTiles database in place and limit temporary storage. This experimental command works with MLT and MVT, including street and indoor layers. PMTiles is a static export and still needs a full build.
 
-## Create the archive
+## Read only the affected regions
+
+For a basemap built from OSM alone, pass `--index` from the first run. Use the same immutable PBF and shared source index as the routing engine. If you already have that index, skip the first command. If the PBF has no geographic bounds in its header, specify `--bounds` on each invocation.
+
+```sh
+reroute osm index data/in/monaco.osm.pbf data/out/monaco.idx --group 16
+
+reroute tile update --osm data/in/monaco.osm.pbf --index data/out/monaco.idx \
+  -o data/out/map.mbtiles
+
+reroute tile update --osm data/in/monaco.osm.pbf --index data/out/monaco.idx \
+  --changes data/in/001.osc.gz -o data/out/map.mbtiles
+```
+
+Include **all changes since the base PBF** on each refresh. An identical overlay skips PBF data blocks. Running without any changes restores the base extract. Changing the base PBF, switching between update modes or changing rendering options requires a new archive.
+
+On initialization the database records the source IDs that contributed to each tile layer, including pieces later merged or removed. It stores sorted ID differences and layer byte lengths alongside a compressed copy of the current changes. The shared OSM index supplies the actual objects. This uses more permanent storage than the fingerprint mode below.
+
+The updater follows edited nodes to ways and ways to relations. For changed relations it also checks the previous and current member ways. It renders the affected objects on both sides to find exact tile and layer footprints, including buffers. It fetches unchanged contributors to those layers, merges them with the edits and copies all other layer bytes from the existing tile. It commits tiles, source lists and overlay together. A local edit can still touch many PBF blocks because the file groups objects by ID, and a low-zoom tile can span many kilometers.
+
+Use the fingerprint mode below for detailed street or indoor builds, external layers, Wikipedia importance data or changing PBF snapshots. These inputs have additional dependencies outside the indexed basemap.
+
+## Create a fingerprint archive
 
 Start with a new filename. The first run builds every tile and adds a small index to the same database. An archive created with `tile build` lacks this index.
 
@@ -15,7 +37,7 @@ reroute tile update --osm data/in/monaco.osm.pbf -o data/out/live.mbtiles
 
 Keep the same layer selection, encoding, merge settings, zooms and geographic coverage on subsequent runs. For extracts whose bounds change, set a fixed `--bounds` from the first run. If settings change, initialize a new file. Give each output a single writer and keep inputs stable throughout a run.
 
-## Refresh from changes
+### Refresh from changes
 
 Supply the original PBF and **every change since that PBF**, in chronological order. Each invocation describes the entire desired map. Omitting an earlier file can undo its edits. Use changes clipped to your extract and check the replication sequence yourself.
 
@@ -35,7 +57,7 @@ reroute tile update --osm data/in/monaco-new.osm.pbf -o data/out/live.mbtiles
 
 ## Plan for disk and memory
 
-The first pass renders all sources and hashes the features going into each group of 64 consecutive tile IDs. This catches changes to neighboring tiles, including features that moved or disappeared. If all groups match, the database stays untouched. The fingerprints are 128-bit non-cryptographic checksums. As with other hash-based comparisons, a collision could hide a change.
+In fingerprint mode, the first pass renders all sources and hashes the features going into each group of 64 consecutive tile IDs. This catches changes to neighboring tiles, including features that moved or disappeared. If all groups match, the database stays untouched. The fingerprints are 128-bit non-cryptographic checksums. As with other hash-based comparisons, a collision could hide a change.
 
 When groups differ, the renderer runs again. Only features for changed groups enter the final sort and encoder. The writer compares stored bytes, deletes empty tiles and updates only changed payloads and index rows in one SQLite transaction. SQLite reuses freed pages. You can compare the actual tile bytes with a fresh build even though the two database files have different page layouts.
 

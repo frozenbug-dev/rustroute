@@ -5,6 +5,7 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use flate2::{Compression, read::DeflateDecoder, write::DeflateEncoder};
 use osmpbf::{BlobReader, Element};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -44,6 +45,39 @@ struct Block {
     span: Span,
     ranges: [(i64, i64); 3],
 }
+impl Block {
+    fn ranges(&self) -> impl Iterator<Item = std::ops::RangeInclusive<Key>> + '_ {
+        [Kind::Node, Kind::Way, Kind::Relation]
+            .into_iter()
+            .filter_map(|kind| {
+                let (lo, hi) = self.ranges[kind as usize];
+                (lo <= hi).then_some((kind, lo)..=(kind, hi))
+            })
+    }
+
+    fn intersects(&self, keys: &Keys) -> bool {
+        self.ranges()
+            .any(|range| keys.range(range).next().is_some())
+    }
+
+    fn select(&self, keys: &Keys, bytes: &[u8]) -> Result<Vec<(Key, super::Object)>> {
+        let wanted: Vec<_> = self
+            .ranges()
+            .flat_map(|range| keys.range(range).copied())
+            .collect();
+        let blob = BlobReader::new(bytes).next().context("missing blob")??;
+        let block = blob.to_primitiveblock()?;
+        let mut output = Vec::new();
+        for element in block.elements() {
+            let k = key(&element);
+            if wanted.binary_search(&k).is_ok() {
+                output.push((k, owned(&element)?));
+            }
+        }
+        Ok(output)
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Page {
     span: Span,
@@ -386,18 +420,82 @@ impl Index {
         self.dir.context.read(&mut self.file)?;
         Ok(())
     }
-    pub fn objects(&mut self, keys: &Keys) -> Result<Objects> {
-        let mut out = Objects::new();
-        for block in &self.dir.blocks {
-            if ![Kind::Node, Kind::Way, Kind::Relation]
-                .into_iter()
-                .any(|k| {
-                    let (a, b) = block.ranges[k as usize];
-                    a <= b && keys.range((k, a)..=(k, b)).next().is_some()
-                })
-            {
-                continue;
+    /// Decode sparse requests in bounded batches. The caller can consume coordinates
+    /// immediately instead of materializing a map of tagged objects for every node.
+    pub(crate) fn visit_many(
+        &mut self,
+        keys: &Keys,
+        mut visit: impl FnMut(Key, super::Object) -> Result<()>,
+    ) -> Result<()> {
+        // Preserve the decoded cache when the whole extract fits or the query is tiny.
+        if self.use_cache(keys) {
+            for (key, object) in self.cached_objects(keys)? {
+                visit(key, object)?;
             }
+            return Ok(());
+        }
+        // A decoded block holds many strings. Limit worker-local allocations even when
+        // the application has a large global pool for rendering.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(rayon::current_num_threads().min(4))
+            .build()?;
+        let mut blocks = self
+            .dir
+            .blocks
+            .iter()
+            .filter(|block| block.intersects(keys));
+        loop {
+            let mut batch = Vec::new();
+            for block in blocks.by_ref().take(16) {
+                let bytes = block.span.read(&mut self.pbf)?;
+                self.bytes_read += block.span.len;
+                self.blocks_read += 1;
+                batch.push((block, bytes));
+            }
+            if batch.is_empty() {
+                return Ok(());
+            }
+            let results: Vec<_> = pool.install(|| {
+                batch
+                    .into_par_iter()
+                    .map(|(block, bytes)| block.select(keys, &bytes))
+                    .collect()
+            });
+            for result in results {
+                for (key, object) in result? {
+                    visit(key, object)?;
+                }
+            }
+        }
+    }
+
+    fn use_cache(&self, keys: &Keys) -> bool {
+        keys.len() < 128 || self.dir.blocks.len() <= 16
+    }
+
+    pub fn objects(&mut self, keys: &Keys) -> Result<Objects> {
+        if self.use_cache(keys) {
+            return self.cached_objects(keys);
+        }
+        let mut out = Objects::new();
+        self.visit_many(keys, |key, object| {
+            ensure!(out.insert(key, object).is_none(), "duplicate OSM object");
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    fn cached_objects(&mut self, keys: &Keys) -> Result<Objects> {
+        let mut out = Objects::new();
+        if keys.is_empty() {
+            return Ok(out);
+        }
+        for block in self
+            .dir
+            .blocks
+            .iter()
+            .filter(|block| block.intersects(keys))
+        {
             // Grouped postings may have decoded these blocks while verifying candidates.
             let offset = block.span.offset;
             if let Some(i) = self.cache.iter().position(|(id, _)| *id == offset) {
@@ -449,7 +547,8 @@ impl Index {
                 }
             }
         }
-        if self.dir.group > 1 {
+        // Only nodes share a bucket. Way and relation postings already name exact parents.
+        if self.dir.group > 1 && keys.iter().any(|k| k.0 == Kind::Node) {
             let objects = self.objects(&result)?;
             result.retain(|k| {
                 objects

@@ -79,3 +79,22 @@ On the Europe PBF above, the first `tile update` used an OSC deleting way 74. Re
 The refresh selected seven of 122,138 groups, encoded 426 tiles and changed seven. The final archive occupied 26.90 GiB including 3.06 MiB of update tables. The refreshed file had 1.14 MiB of exclusive Btrfs data against a reflink taken before the edit. The command itself needs no snapshot.
 
 Sampling the refresh work directory every second found a peak of 23.67 GiB, mainly packed nodes and relation members. This excludes the archive and SQLite journal. The two renders used the same scratch budget in succession. The expensive part left is scanning and rendering the full source twice, especially for detailed street builds. The Europe test covers the basemap only.
+
+### Europe refresh with the shared OSM index
+
+The [selective mode](content/tiles/updates.mdx#read-only-the-affected-regions) repeats the same way 74 restoration with `tile update --index`. The initial archive used the Europe PBF, the existing 4,634,560,167-byte shared source index and an OSC deleting that way. Restoring the road used the same inputs without the OSC, a 128 MiB sort budget and an 8 GiB cgroup limit with swap disabled. All 6,076,161 tile addresses and MLT payloads matched the reference PMTiles archive.
+
+| Basemap refresh | Fingerprints | Shared index |
+| --- | ---: | ---: |
+| Wall time | 328.73 s | 57.36 s |
+| Peak RSS | 29.3 GiB | 488 MiB |
+| Filesystem writes | 47.35 GiB | 4.74 MiB |
+| Tiles re-encoded | 426 | 7 |
+| Tiles changed | 7 | 7 |
+| Archive size | 26.90 GiB | 29.25 GiB |
+
+The archive spends 2,520,981,504 bytes on per-layer contributor lists and byte lengths. The shared index is separate and can serve both engines. The refreshed database occupied 1.79 MiB of exclusive Btrfs data against its pre-edit reflink. Repeating the same overlay took 0.18 s and read no PBF data blocks.
+
+The seven tiles included 120,379 source roots across the affected layers. Fetching the roots, their geometry and relation context required 144,667 compressed block reads totaling 10.94 GiB. This count includes rereads and excludes index pages and filesystem read-ahead. Objects in the same geographic area often occur in different ID ranges. Large or widely dispersed edits can still be expensive. The measurements are single runs with different memory limits and cache conditions.
+
+On Monaco and Romania, the indexed deletions above each rewrote four tiles. Both the deletion and the restoration matched the corresponding reference archives. For Romania the deletion took 1.17 s, used 250 MiB peak RSS and fetched 3,715 PBF blocks totaling 232.33 MiB. The contributor table occupied 28.37 MiB.

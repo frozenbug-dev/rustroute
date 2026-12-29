@@ -3,7 +3,7 @@
 mod update;
 pub(crate) use update::update;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -15,7 +15,7 @@ use reroute_tile_core::{
     ColId, EXTENT, FeatureCollector, GeomKind, Profile, Progress, RenderedFeature, SourceFeature,
     TileCoord, Value,
 };
-use reroute_tile_geom::{RenderOptions, WorldGeom, render};
+use reroute_tile_geom::{RenderOptions, WorldGeom, render_in};
 use reroute_tile_mlt::{TileEncoder, TileFormat};
 use reroute_tile_osm::NodeStoreKind;
 use reroute_tile_sort::{Backend, FeatureStore, Part, Tile, Writer};
@@ -34,6 +34,16 @@ pub(crate) enum Layers {
 }
 
 impl Layers {
+    pub(crate) fn default_max_zoom(self) -> u8 {
+        if self.streets() {
+            streets::ZOOM
+        } else if self.indoor() {
+            reroute_tile_shortbread::INDOOR_ZOOM
+        } else {
+            14
+        }
+    }
+
     pub(crate) fn streets(self) -> bool {
         matches!(
             self,
@@ -55,6 +65,7 @@ impl Layers {
 pub(crate) struct BuildConfig {
     pub(crate) osm: PathBuf,
     pub(crate) changes: reroute_tile_osm::Changes,
+    pub(crate) index: Option<PathBuf>,
     pub(crate) output: PathBuf,
     pub(crate) format: TileFormat,
     pub(crate) mlt_shared_dict: bool,
@@ -190,11 +201,15 @@ pub(crate) trait Geometry {
     fn build(&self, kind: GeomKind) -> Option<WorldGeom>;
 }
 
+type Selection = BTreeMap<(u8, u8), BTreeSet<(u32, u32)>>;
+
 /// Runs the profile on source features and renders what it emits into sortable entries.
 pub(crate) struct Renderer<'p, P> {
     pub(crate) profile: &'p P,
     min_zoom: u8,
     max_zoom: u8,
+    /// Dirty tile coordinates keyed by (zoom, layer).
+    selected: Option<&'p Selection>,
     /// Takes the features of the indoor layers instead of the writer.
     interiors: Option<&'p Interiors>,
 }
@@ -243,6 +258,15 @@ impl<'p, P: Profile> Renderer<'p, P> {
             let mut attrs: Option<(usize, Attrs)> = None;
             let level = self.interiors.and_then(|_| Interiors::holds(feature.layer));
             for z in feature.min_zoom.max(self.min_zoom)..=feature.max_zoom.min(self.max_zoom) {
+                let selected = match self.selected {
+                    Some(selection) => {
+                        let Some(tiles) = selection.get(&(z, feature.layer.0)) else {
+                            continue;
+                        };
+                        Some(tiles)
+                    }
+                    None => None,
+                };
                 let count = feature.attrs.iter().filter(|a| a.min_zoom <= z).count();
                 let z_attrs = match &attrs {
                     Some((n, a)) if *n == count => a.clone(),
@@ -278,7 +302,7 @@ impl<'p, P: Profile> Renderer<'p, P> {
                     pieces.add_level(&z_attrs, level);
                     pieces
                 });
-                render(geom, z, &opts, |tile, geom| {
+                render_in(geom, z, &opts, selected, |tile, geom| {
                     let key = reroute_tile_sort::pack_key(
                         tile.tile_id(),
                         feature.layer.0,
@@ -531,6 +555,7 @@ pub(crate) fn build(profile: &impl Profile, config: &BuildConfig) -> Result<()> 
         min_zoom: config.min_zoom,
         max_zoom,
         interiors: None,
+        selected: None,
     };
 
     let work = work_dir(config);
@@ -599,7 +624,8 @@ pub(crate) fn build(profile: &impl Profile, config: &BuildConfig) -> Result<()> 
         &coverage,
         &store,
         &encoder,
-        |tile, data| sink.add(tile, data),
+        whole_tile,
+        |tile, data, _| sink.add(tile, data),
     )?;
     sink.finish()?;
     store.remove();
@@ -991,6 +1017,12 @@ fn node_store_kind(config: &BuildConfig, tmp: &Path) -> Result<NodeStoreKind> {
     })
 }
 
+struct Encoded {
+    coord: TileCoord,
+    data: Vec<u8>,
+    sources: Vec<u8>,
+}
+
 /// Merges (see `Profile::merge`) and encodes every tile of `store` into `sink`. Returns the tile
 /// count and encoded bytes.
 ///
@@ -1002,14 +1034,22 @@ fn encode_tiles(
     coverage: &Coverage,
     store: &FeatureStore,
     encoder: &TileEncoder<'_>,
-    mut write: impl FnMut(TileCoord, &[u8]) -> Result<()>,
+    assemble: Assemble,
+    mut write: impl FnMut(TileCoord, &[u8], &[u8]) -> Result<()>,
 ) -> Result<(usize, usize)> {
     let progress = Progress::new(store.len());
-    let encode_part = |part: Part| -> Result<Vec<(TileCoord, Vec<u8>)>> {
+    let encode_part = |part: Part| -> Result<Vec<Encoded>> {
         let batch = part.load()?;
         let mut encoded = Vec::new();
         for tile in batch.tiles() {
-            encoded.extend(encode_tile(profile, max_zoom, coverage, encoder, &tile)?);
+            if let Some((coord, features)) = merged(profile, max_zoom, coverage, &tile)? {
+                let (data, sources) = assemble(encoder, &tile, &features)?;
+                encoded.push(Encoded {
+                    coord,
+                    data,
+                    sources,
+                });
+            }
             progress.add(tile.features().len() as u64);
         }
         Ok(encoded)
@@ -1039,9 +1079,14 @@ fn encode_tiles(
                 };
                 let encoded = result.recv().context("encoding tiles panicked")??;
                 tile_count += encoded.len();
-                for (tile, data) in encoded {
+                for Encoded {
+                    coord,
+                    data,
+                    sources,
+                } in encoded
+                {
                     bytes += data.len();
-                    write(tile, &data)?;
+                    write(coord, &data, &sources)?;
                 }
             }
         })
@@ -1049,15 +1094,24 @@ fn encode_tiles(
     Ok((tile_count, bytes))
 }
 
-/// Merges (see `Profile::merge`) and encodes the features of one tile. `None` when the tile is
+type Assemble = fn(&TileEncoder<'_>, &Tile<'_>, &[RenderedFeature]) -> Result<(Vec<u8>, Vec<u8>)>;
+
+fn whole_tile(
+    encoder: &TileEncoder<'_>,
+    _: &Tile<'_>,
+    features: &[RenderedFeature],
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    Ok((encoder.encode(features)?, Vec::new()))
+}
+
+/// Merges (see `Profile::merge`) the features of one tile. `None` when the tile is
 /// empty or outside `coverage`.
-fn encode_tile(
+fn merged(
     profile: &impl Profile,
     max_zoom: u8,
     coverage: &Coverage,
-    encoder: &TileEncoder<'_>,
     tile: &Tile<'_>,
-) -> Result<Option<(TileCoord, Vec<u8>)>> {
+) -> Result<Option<(TileCoord, Vec<RenderedFeature>)>> {
     let features = tile
         .features()
         .map(reroute_tile_core::decode_feature)
@@ -1081,7 +1135,7 @@ fn encode_tile(
             .merge(l, coord.z)
             .map(|px| px.min(max_tolerance_px) * PX)
     });
-    Ok(Some((coord, encoder.encode(&features)?)))
+    Ok(Some((coord, features)))
 }
 
 #[cfg(test)]
@@ -1147,6 +1201,7 @@ mod tests {
         BuildConfig {
             osm: PathBuf::new(),
             changes: reroute_tile_osm::Changes::default(),
+            index: None,
             output,
             format: TileFormat::Mvt,
             mlt_shared_dict: false,
@@ -1169,14 +1224,20 @@ mod tests {
         }
     }
 
-    fn contents(path: &Path) -> std::collections::BTreeMap<TileCoord, Vec<u8>> {
-        let mut tiles = std::collections::BTreeMap::new();
+    fn contents(path: &Path) -> BTreeMap<TileCoord, Vec<u8>> {
+        let mut tiles = BTreeMap::new();
         reroute_tile_archive::for_each_tile(path, |_, tile, bytes| {
             assert!(tiles.insert(tile, bytes.to_vec()).is_none());
             Ok(())
         })
         .unwrap();
         tiles
+    }
+
+    fn test_index(dir: &Path, pbf: &Path) -> PathBuf {
+        let path = dir.join("shared.idx");
+        reroute_osm::Index::build(pbf, &path, 1 << 20, 16, "test", |_| false).unwrap();
+        path
     }
 
     #[test]
@@ -1188,6 +1249,7 @@ mod tests {
         // Put the point well outside the fixture so its group will have no replacements.
         config.bounds = Some([6., 43., 9., 45.]);
         config.min_zoom = 14;
+        config.index = Some(test_index(dir.path(), &config.osm));
         config.nodes = Some(NodeLayout::Packed);
         let path = dir.path().join("point.osc");
         std::fs::write(
@@ -1205,6 +1267,73 @@ mod tests {
         config.changes = reroute_tile_osm::Changes::default();
         update(&profile, &config).unwrap();
         assert!(contents(&config.output).is_empty());
+    }
+
+    #[test]
+    fn indexed_node_moves_and_relation_edits_match_complete_renders() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config(dir.path().join("live.mbtiles"));
+        config.osm = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../reroute-cli/tests/fixtures/streets.osm.pbf");
+        config.index = Some(test_index(dir.path(), &config.osm));
+        config.bounds = Some([-0.1, -0.1, 0.1, 0.1]);
+        let path = dir.path().join("area.osc");
+        std::fs::write(
+            &path,
+            r#"<osmChange version="0.6"><create>
+            <node id="9001" lat="0.001" lon="0.001"/>
+            <node id="9002" lat="0.001" lon="0.015"/>
+            <node id="9003" lat="0.017" lon="0.015"/>
+            <node id="9004" lat="0.017" lon="0.001"/>
+            <way id="9005"><nd ref="9001"/><nd ref="9002"/><nd ref="9003"/>
+              <nd ref="9004"/><nd ref="9001"/></way>
+            <relation id="9006"><member type="way" ref="9005" role="outer"/>
+              <tag k="type" v="multipolygon"/><tag k="natural" v="water"/>
+            </relation></create></osmChange>"#,
+        )
+        .unwrap();
+        config.changes = reroute_tile_osm::Changes::read(&path).unwrap();
+        let profile = Shortbread::default();
+        let mut previous = BTreeMap::new();
+        for step in 0..4 {
+            match step {
+                1 => {
+                    config
+                        .changes
+                        .nodes
+                        .get_mut(&9002)
+                        .unwrap()
+                        .as_mut()
+                        .unwrap()
+                        .lon = 600_000;
+                }
+                2 => {
+                    config
+                        .changes
+                        .relations
+                        .get_mut(&9006)
+                        .unwrap()
+                        .as_mut()
+                        .unwrap()
+                        .tags
+                        .insert("natural".into(), "wood".into());
+                }
+                3 => {
+                    config.changes.relations.insert(9006, None);
+                }
+                _ => {}
+            }
+            update(&profile, &config).unwrap();
+            let current = contents(&config.output);
+            assert_ne!(current, previous, "step {step}");
+            let mut reference = test_config(dir.path().join("reference.mbtiles"));
+            reference.osm = config.osm.clone();
+            reference.bounds = config.bounds;
+            reference.changes = config.changes.clone();
+            build(&profile, &reference).unwrap();
+            assert_eq!(current, contents(&reference.output), "step {step}");
+            previous = current;
+        }
     }
 
     #[test]
@@ -1228,8 +1357,14 @@ mod tests {
         )
         .unwrap();
         let profile = Shortbread::default();
-        for format in [TileFormat::Mvt, TileFormat::Mlt(MltTarget::Web)] {
-            let mut config = test_config(dir.path().join(format!("{format:?}.mbtiles")));
+        let index = test_index(dir.path(), &fixture.join("streets.osm.pbf"));
+        for (i, (format, index)) in [TileFormat::Mvt, TileFormat::Mlt(MltTarget::Web)]
+            .into_iter()
+            .flat_map(|f| [(f, None), (f, Some(index.clone()))])
+            .enumerate()
+        {
+            let mut config = test_config(dir.path().join(format!("{i}.mbtiles")));
+            config.index = index;
             config.format = format;
             config.osm = fixture.join("streets.osm.pbf");
             config.bounds = Some([-0.1, -0.1, 0.1, 0.1]);
@@ -1285,7 +1420,7 @@ mod tests {
     /// A separate archive must reproduce the combined layers tile for tile, including
     /// building IDs, geometry, attributes and feature order.
     fn check_standalone(config: &BuildConfig) {
-        let mut expected = std::collections::BTreeMap::new();
+        let mut expected = BTreeMap::new();
         crate::inspect::for_each_tile(&config.output, |coord, _, _, layers| {
             let selected: Vec<_> = layers
                 .iter()

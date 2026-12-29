@@ -1,6 +1,8 @@
 //! Keep a multiset fingerprint per short Hilbert interval. The first pass of a refresh
 //! discards records immediately. Only changed intervals reach the external sorter.
 
+mod indexed;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -57,19 +59,17 @@ pub(crate) fn update<P: Profile>(profile: &P, config: &BuildConfig) -> Result<()
     );
     let initial = !config.output.try_exists()?;
     let inputs = fingerprint(profile, config)?;
-    let parent = work_dir(config);
-    let dir = parent
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(std::path::Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let work = tempfile::tempdir_in(dir)?;
+    let work = scratch(config)?;
     let renderer = Renderer {
         profile,
         min_zoom: config.min_zoom,
         max_zoom: config.max_zoom,
         interiors: None,
+        selected: None,
     };
+    if let Some(index) = &config.index {
+        return indexed::run(&renderer, config, index, work.path(), initial, &inputs);
+    }
     let scan = tempfile::tempdir_in(work.path())?;
     let (store, mut groups, bounds) = scan_groups(&renderer, config, scan.path(), initial)?;
     let attribution = attribution(config)?;
@@ -110,7 +110,8 @@ pub(crate) fn update<P: Profile>(profile: &P, config: &BuildConfig) -> Result<()
             &coverage,
             &store,
             &encoder,
-            |tile, data| sink.add(tile, data),
+            super::whole_tile,
+            |tile, data, _| sink.add(tile, data),
         )?;
         unchanged_inputs()?;
         sink.finish()?;
@@ -178,7 +179,8 @@ fn refresh<P: Profile>(
         coverage,
         &store,
         encoder,
-        |tile, data| {
+        super::whole_tile,
+        |tile, data, _| {
             let id = tile.tile_id();
             while let Some(old) = ids.next_if(|&old| old < id) {
                 db.set(TileCoord::from_tile_id(old), None)?;
@@ -229,4 +231,14 @@ fn settings<P: Profile>(
         config.max_zoom,
         config.whole_world()
     )
+}
+
+fn scratch(config: &BuildConfig) -> Result<tempfile::TempDir> {
+    let parent = work_dir(config);
+    let dir = parent
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    Ok(tempfile::tempdir_in(dir)?)
 }

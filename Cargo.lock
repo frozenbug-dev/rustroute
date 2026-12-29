@@ -1714,6 +1714,7 @@ dependencies = [
  "flate2",
  "libc",
  "rayon",
+ "reroute-osm",
  "reroute-tile-archive",
  "reroute-tile-core",
  "reroute-tile-geom",
