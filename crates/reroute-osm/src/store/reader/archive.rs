@@ -1,42 +1,24 @@
 //! Reuse complete gzip members when exporting a snapshot. A page is safe to
 //! reuse only if no other run can shadow any key in its inclusive range.
-use super::{Cursor, Page, Reader, RunFile, decode, merged, pages};
+use super::{Overlay, Page, Reader, RunFile, merged, pages};
 use crate::{Key, Keys};
-use anyhow::{Result, ensure};
-use std::io::{self, Read, Write};
+use anyhow::Result;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy)]
 struct Member<'a> {
     run: usize,
+    index: usize,
     file: &'a RunFile,
     page: &'a Page,
 }
 
 impl Member<'_> {
-    fn cursor(self) -> Cursor {
-        Cursor {
-            file: self.file.file.clone(),
-            current: self.page.offset..self.page.end(),
-            spans: Vec::new().into_iter(),
-        }
-    }
     fn same(self, other: Member<'_>) -> Result<bool> {
-        let mut a = self.cursor();
-        let mut b = other.cursor();
-        if a.current.end - a.current.start != b.current.end - b.current.start {
-            return Ok(false);
+        if !self.page.hash.is_empty() && !other.page.hash.is_empty() {
+            return Ok(self.page.hash == other.page.hash);
         }
-        let mut left = [0; 8192];
-        let mut right = [0; 8192];
-        while !a.current.is_empty() {
-            let n = a.read(&mut left)?;
-            ensure!(n > 0, "truncated change page");
-            b.read_exact(&mut right[..n])?;
-            if left[..n] != right[..n] {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        Ok(self.file.source.load(self.page)? == other.file.source.load(other.page)?)
     }
 }
 
@@ -73,7 +55,12 @@ impl Reader {
             if file.pages.is_empty() {
                 return None;
             }
-            members.extend(file.pages.iter().map(|page| Member { run, file, page }));
+            members.extend(file.pages.iter().enumerate().map(|(index, page)| Member {
+                run,
+                index,
+                file,
+                page,
+            }));
         }
         members.sort_unstable_by_key(|m| m.page.first);
         Some(Groups { members })
@@ -95,31 +82,52 @@ impl Reader {
         Ok(skip)
     }
 
-    pub(super) fn export(&self, mut writer: impl Write) -> Result<()> {
-        use super::Overlay;
-        let Some(groups) = self.groups().filter(|g| !g.members.is_empty()) else {
-            return pages::write(self.records()?, writer);
+    /// Consume retained hashes and emit only new members. Remaining hashes are obsolete.
+    pub fn publish(
+        overlay: &dyn Overlay,
+        retained: &mut BTreeSet<String>,
+        mut emit: impl FnMut(&Page, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let Some(groups) = overlay.indexed().and_then(Self::groups) else {
+            return pages::encode(overlay.records()?, |page, bytes| {
+                if !retained.remove(&page.hash) {
+                    emit(&page, bytes)?;
+                }
+                Ok(())
+            });
         };
         for group in groups.iter() {
             if let [member] = group {
-                let mut cursor = member.cursor();
-                io::copy(&mut cursor, &mut writer)?;
-                ensure!(cursor.current.is_empty(), "truncated change page");
+                if !member.page.hash.is_empty() && retained.remove(&member.page.hash) {
+                    continue;
+                }
+                let bytes = member.file.source.load(member.page)?;
+                let mut page = member.page.clone();
+                if page.hash.is_empty() {
+                    page.set_hash(&bytes);
+                }
+                if !retained.remove(&page.hash) {
+                    emit(&page, &bytes)?;
+                }
             } else {
-                // Restore oldest-first order for keys present in multiple runs.
-                let mut ranges = std::collections::BTreeMap::new();
+                let mut ranges = BTreeMap::new();
                 for m in group {
                     ranges
                         .entry(m.run)
-                        .or_insert_with(|| m.cursor())
-                        .current
-                        .end = m.page.end();
+                        .or_insert_with(|| (m.file, Vec::new()))
+                        .1
+                        .push(m.index);
                 }
                 let inputs = ranges
                     .into_values()
-                    .map(|c| decode(c, true))
-                    .collect::<Result<_>>()?;
-                pages::write(merged(inputs)?, &mut writer)?;
+                    .map(|(file, indices)| file.rows(indices))
+                    .collect();
+                pages::encode(merged(inputs)?, |page, bytes| {
+                    if !retained.remove(&page.hash) {
+                        emit(&page, bytes)?;
+                    }
+                    Ok(())
+                })?;
             }
         }
         Ok(())

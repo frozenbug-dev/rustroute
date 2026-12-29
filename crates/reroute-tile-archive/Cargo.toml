@@ -8,6 +8,9 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+reroute-osm.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
 flate2.workspace = true
 pmtiles = { workspace = true, features = ["iter"] }
 rusqlite.workspace = true

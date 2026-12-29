@@ -3,6 +3,7 @@
 use super::{Compression, File, GzEncoder, Key, Kind, Record, Result, Seek, Write, ensure};
 use crate::Keys;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::io::{Read, SeekFrom};
 
 /// Bound the raw page except when one object alone exceeds this size.
@@ -10,16 +11,26 @@ const PAGE_BYTES: usize = 256 * 1024;
 /// Limit the number of tombstones decoded by a point query.
 const PAGE_ROWS: usize = 2048;
 
-#[derive(Debug, Serialize, Deserialize)]
-pub(super) struct Page {
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Page {
     pub(super) first: Key,
     pub(super) last: Key,
     children: [Option<(i64, i64)>; 3],
-    bytes: u64,
+    pub(super) bytes: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(super) hash: String,
     #[serde(skip)]
     pub(super) offset: u64,
 }
 impl Page {
+    pub fn checksum(&self) -> &str {
+        &self.hash
+    }
+    pub(super) fn set_hash(&mut self, bytes: &[u8]) {
+        self.hash = format!("{:x}", Sha256::digest(bytes));
+        self.bytes = bytes.len() as u64;
+    }
+
     pub(super) fn matches(&self, keys: &Keys) -> bool {
         keys.range(self.first..=self.last).next().is_some()
     }
@@ -36,15 +47,12 @@ impl Page {
     }
 }
 
-pub(super) fn write(
+pub(super) fn encode(
     mut rows: impl Iterator<Item = Result<Record>>,
-    mut writer: impl Write,
+    mut emit: impl FnMut(Page, &[u8]) -> Result<()>,
 ) -> Result<()> {
     let mut next = rows.next().transpose()?;
-    if next.is_none() {
-        GzEncoder::new(writer, Compression::fast()).finish()?;
-        return Ok(());
-    }
+
     let mut raw = Vec::new();
     while let Some((first, _)) = &next {
         let mut page = Page {
@@ -53,6 +61,7 @@ pub(super) fn write(
             children: [None; 3],
             bytes: 0,
             offset: 0,
+            hash: String::new(),
         };
         raw.clear();
         for _ in 0..PAGE_ROWS {
@@ -77,6 +86,7 @@ pub(super) fn write(
         page.bytes = member.len() as u64;
         let meta = serde_json::to_vec(&page)?;
         let size = u16::try_from(meta.len() + 4)?;
+        let mut writer = Vec::with_capacity(member.len() + meta.len() + 10);
         member[3] = 4; // RFC 1952 FEXTRA
         writer.write_all(&member[..10])?;
         writer.write_all(&(size + 4).to_le_bytes())?;
@@ -85,6 +95,8 @@ pub(super) fn write(
         writer.write_all(&crc32fast::hash(&meta).to_le_bytes())?;
         writer.write_all(&meta)?;
         writer.write_all(&member[10..])?;
+        page.set_hash(&writer);
+        emit(page, &writer)?;
     }
     Ok(())
 }
@@ -134,4 +146,26 @@ pub(super) fn directory(file: &mut File) -> Result<Vec<Page>> {
     }
     file.rewind()?;
     Ok(pages)
+}
+
+pub(super) fn validate(pages: &mut [Page]) -> Result<u64> {
+    let mut end = 0u64;
+    let mut last = None;
+    for page in pages {
+        ensure!(
+            page.first <= page.last
+                && last.is_none_or(|k| k < page.first)
+                && page.children.iter().flatten().all(|(lo, hi)| lo <= hi)
+                && page.bytes >= 20
+                && page.hash.len() == 64
+                && page.hash.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid change directory"
+        );
+        last = Some(page.last);
+        page.offset = end;
+        end = end
+            .checked_add(page.bytes)
+            .ok_or_else(|| std::io::Error::other("change directory overflow"))?;
+    }
+    Ok(end)
 }

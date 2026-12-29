@@ -3,7 +3,7 @@ mod impact;
 pub mod pbf;
 pub use impact::{Geometry, Impact};
 mod store;
-pub use store::{Overlay, Reader, Record, Revision, Store};
+pub use store::{Overlay, Page, Reader, Record, Revision, Store};
 mod changes;
 mod index;
 pub mod spill;

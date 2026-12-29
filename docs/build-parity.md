@@ -162,3 +162,11 @@ With a fresh indexed MBTiles archive at sequence 32, an unchanged refresh took 0
 We repeated the way deletion together with a tombstone for node 20000030000 inside an existing page. The edit took 0.11 s and restoring just that node took 0.07 s with zero base blocks read. Both tile comparisons passed and the saved record changed from a tombstone back to the original node. Updating an older unindexed record archive took 3.29 s for the first changed revision, then 0.10 s to roll back using the new index.
 
 A separate Monaco graph update from a reindexed store reproduced the previous RR file byte for byte. The Monaco, Romania and Europe impact reports also matched the earlier unindexed reports before and after compaction.
+
+### Per-page verification and archive writes
+
+On the same 932,768-node Monaco history, the 8,297,712-byte run gained a 34,665-byte compressed directory (0.42%). Upgrading an existing single paged run succeeded under an 8 MiB total run budget and preserved the original run bytes. The parent probe took 2.75 ms inside the CLI, down from 6.5 ms. A corruption test changed the last page and confirmed that an unrelated lookup still succeeded while reading the damaged page or compacting the run failed.
+
+SQLite triggers recorded one 140-byte payload insertion for the way deletion and one 140-byte payload deletion on rollback. All 456 previous payloads stayed in place. These figures exclude tile writes, directory rows, SQLite bookkeeping and the journal. Both operations took 0.04 s, down from 0.10 s, with peak RSS of 84,108 KiB and 88,160 KiB respectively. The archive with audit triggers after rollback occupied 8,937,472 bytes versus 8,712,192 bytes for the earlier chunked archive. Adding a node deletion inside an existing page also replaced one 18,187-byte payload with an 18,190-byte payload. Restoring that node took 0.01 s and read zero base blocks.
+
+The edited and restored tile payloads, including those from an upgraded chunked archive, matched the reference results. The updated Monaco graph and the Monaco, Romania and Europe impact reports also matched the earlier versions byte for byte.

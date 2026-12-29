@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, ensure};
-use reroute_osm::{Index, Keys, Overlay, Reader, Snapshot};
+use reroute_osm::{Index, Keys, Overlay, Snapshot};
 use reroute_tile_archive::MbTilesSink;
 use reroute_tile_archive::mbtiles::update::{Groups, Update};
 use reroute_tile_core::{Profile, TileCoord};
@@ -87,7 +87,7 @@ pub(super) fn run<P: Profile>(
         );
         let mut sink =
             MbTilesSink::create_indexed(&config.output, &metadata, &settings, &Groups::new())?;
-        sink.start_sources(save(config, work)?)?;
+        sink.start_sources(config.overlay())?;
         let (tiles, _) = encode_tiles(
             renderer.profile,
             config.max_zoom,
@@ -119,7 +119,7 @@ pub(super) fn run<P: Profile>(
         return Ok(());
     };
     check()?;
-    let changed = db.commit_overlay(save(config, work)?)?;
+    let changed = db.commit_overlay(config.overlay())?;
     info!(
         tiles = count,
         changed,
@@ -132,14 +132,6 @@ pub(super) fn run<P: Profile>(
     Ok(())
 }
 
-fn save(config: &BuildConfig, work: &Path) -> Result<std::fs::File> {
-    use std::io::Seek;
-    let mut file = tempfile::tempfile_in(work)?;
-    Reader::save(config.overlay(), &mut file)?;
-    file.rewind()?;
-    Ok(file)
-}
-
 fn apply<P: Profile>(
     renderer: &Renderer<'_, P>,
     config: &BuildConfig,
@@ -149,9 +141,7 @@ fn apply<P: Profile>(
     encoder: &TileEncoder<'_>,
     db: &mut Update,
 ) -> Result<Option<(usize, usize)>> {
-    let mut file = tempfile::tempfile_in(work)?;
-    db.copy_overlay(&mut file)?;
-    let before = Reader::from_records(file)?;
+    let before = db.overlay(work)?;
     let after = config.overlay();
     let edits = before.differences(after)?;
     if edits.is_empty() {
@@ -166,6 +156,7 @@ fn apply<P: Profile>(
         )?);
     }
     let dirty = footprints(renderer, config, work, index, &before, &roots, coverage)?;
+    drop(before);
     let mut cached = Vec::new();
     for (&id, affected) in &dirty {
         let tile = TileCoord::from_tile_id(id);

@@ -9,6 +9,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use twox_hash::XxHash3_128;
 
+mod overlay;
 use super::{DEDUP_MAX, MbTilesSink, stored_bytes, tms_row};
 
 /// Group number to fingerprint. A missing fingerprint deletes a previously populated group.
@@ -184,31 +185,9 @@ fn retire(conn: &Connection, id: i64) -> Result<()> {
 }
 
 impl MbTilesSink {
-    /// Enable object lookup for selective updates before accepting the first tile.
-    pub fn start_sources(&self, overlay: impl std::io::Read) -> Result<()> {
-        self.conn.execute_batch(
-            "CREATE TABLE reroute_sources (tile INTEGER PRIMARY KEY, ids BLOB NOT NULL);
-             CREATE TABLE reroute_overlay (changes BLOB NOT NULL);",
-        )?;
-        put_overlay(&self.conn, overlay)
-    }
-
     /// Keep contributors even when all pieces disappear during merging.
     pub fn add_sources(&self, tile: TileCoord, ids: &[u8]) -> Result<()> {
         put_sources(&self.conn, tile, ids)
-    }
-}
-
-// Limit SQLite allocations even when the cumulative history exceeds its single-blob limit.
-fn put_overlay(conn: &Connection, mut input: impl std::io::Read) -> Result<()> {
-    let mut insert = conn.prepare("INSERT INTO reroute_overlay VALUES (?)")?;
-    let mut chunk = vec![0; 64 * 1024];
-    loop {
-        let n = input.read(&mut chunk)?;
-        if n == 0 {
-            return Ok(());
-        }
-        insert.execute([&chunk[..n]])?;
     }
 }
 
@@ -225,17 +204,6 @@ fn put_sources(conn: &Connection, tile: TileCoord, ids: &[u8]) -> Result<()> {
 }
 
 impl Update {
-    pub fn copy_overlay(&self, mut out: impl std::io::Write) -> Result<()> {
-        let mut query = self
-            .conn
-            .prepare("SELECT changes FROM reroute_overlay ORDER BY rowid")?;
-        let mut rows = query.query([])?;
-        while let Some(row) = rows.next()? {
-            out.write_all(row.get_ref(0)?.as_blob()?)?;
-        }
-        Ok(())
-    }
-
     pub fn sources(&self, tile: TileCoord) -> Result<Option<Vec<u8>>> {
         Ok(self
             .conn
@@ -251,12 +219,6 @@ impl Update {
             put_sources(&self.conn, tile, ids)?;
         }
         Ok(())
-    }
-
-    pub fn commit_overlay(self, overlay: impl std::io::Read) -> Result<usize> {
-        self.conn.execute("DELETE FROM reroute_overlay", [])?;
-        put_overlay(&self.conn, overlay)?;
-        self.finish(&Groups::new())
     }
 }
 

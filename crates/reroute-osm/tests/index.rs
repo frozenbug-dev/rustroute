@@ -407,3 +407,40 @@ fn archived_records_preserve_tombstones_and_read_legacy_maps() {
         );
     }
 }
+
+#[test]
+fn selective_reads_verify_the_directory_and_only_the_pages_they_use() {
+    use reroute_osm::{Overlay, Store};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let source = dir.join("base");
+    Index::ingest(Path::new(FIXTURE), &source, 1024, 16).unwrap();
+    let index = Index::bundle(&source).unwrap();
+    Store::init(dir, &index, "local".into(), 0).unwrap();
+    let edit = dir.join("edit.osc");
+    fs::write(
+        &edit,
+        r#"<osmChange version="0.6"><delete><node id="3"/><way id="10"/></delete></osmChange>"#,
+    )
+    .unwrap();
+    Store::apply(dir, "local", 1, &edit).unwrap();
+    let find = |prefix: &str| {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with(prefix))
+            .unwrap()
+            .path()
+    };
+    let run = find("run-");
+    let mut bytes = fs::read(&run).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(run, bytes).unwrap();
+    let reader = Store::reader(dir, &index, 1).unwrap();
+    let select = |key| reader.select(&mut Keys::from([key]), &mut |_, _| unreachable!());
+    select((Node, 3)).unwrap();
+    assert!(select((Way, 10)).is_err());
+    assert!(Store::compact(dir, u64::MAX).is_err());
+    fs::write(find("reroute-pages-"), "damaged").unwrap();
+    assert!(Store::reader(dir, &index, 1).is_err());
+}

@@ -95,34 +95,63 @@ impl Overlay for Changes {
 #[derive(Debug)]
 struct Cursor {
     file: Arc<Mutex<File>>,
-    spans: std::vec::IntoIter<std::ops::Range<u64>>,
-    current: std::ops::Range<u64>,
+    offset: u64,
 }
 impl Read for Cursor {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.current.is_empty() {
-            let Some(span) = self.spans.next() else {
-                return Ok(0);
-            };
-            self.current = span;
-        }
-        let limit = (self.current.end - self.current.start).min(buf.len() as u64) as usize;
         let mut f = self
             .file
             .lock()
             .map_err(|_| io::Error::other("source cursor poisoned"))?;
-        f.seek(SeekFrom::Start(self.current.start))?;
-        let n = f.read(&mut buf[..limit])?;
-        self.current.start += n as u64;
+        f.seek(SeekFrom::Start(self.offset))?;
+        let n = f.read(buf)?;
+        self.offset += n as u64;
         Ok(n)
+    }
+}
+
+type Fetch = dyn Fn(&str) -> Result<Vec<u8>> + Send + Sync;
+#[derive(Clone)]
+enum Source {
+    File(Arc<Mutex<File>>),
+    Archive(Arc<Fetch>),
+}
+impl std::fmt::Debug for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::File(_) => "File",
+            Self::Archive(_) => "Archive",
+        })
+    }
+}
+impl Source {
+    fn load(&self, page: &Page) -> Result<Vec<u8>> {
+        let bytes = match self {
+            Self::Archive(fetch) => fetch(&page.hash)?,
+            Self::File(file) => {
+                let mut bytes = vec![0; usize::try_from(page.bytes)?];
+                Cursor {
+                    file: file.clone(),
+                    offset: page.offset,
+                }
+                .read_exact(&mut bytes)?;
+                bytes
+            }
+        };
+        ensure!(
+            bytes.len() as u64 == page.bytes
+                && (page.hash.is_empty() || format!("{:x}", Sha256::digest(&bytes)) == page.hash),
+            "damaged change page"
+        );
+        Ok(bytes)
     }
 }
 
 #[derive(Debug)]
 struct RunFile {
-    file: Arc<Mutex<File>>,
+    source: Source,
     records: bool,
-    pages: Vec<Page>,
+    pages: Arc<[Page]>,
 }
 impl RunFile {
     fn new(mut file: File, records: bool) -> Result<Self> {
@@ -132,37 +161,72 @@ impl RunFile {
             Vec::new()
         };
         Ok(Self {
-            file: Arc::new(Mutex::new(file)),
+            source: Source::File(Arc::new(Mutex::new(file))),
             records,
-            pages,
+            pages: pages.into(),
+        })
+    }
+    fn pin(dir: &Path, run: &super::Run) -> Result<Self> {
+        let mut file = File::open(run_path(dir, &run.checksum)?)?;
+        let Some(sum) = &run.directory else {
+            ensure!(digest(&mut file)? == run.checksum, "damaged source run");
+            return Self::new(file, run.records);
+        };
+        let mut index = File::open(super::directory_path(dir, sum)?)?;
+        ensure!(digest(&mut index)? == *sum, "damaged source directory");
+        let (checksum, mut pages): (String, Vec<Page>) =
+            serde_json::from_reader(super::BufReader::new(super::MultiGzDecoder::new(index)))?;
+        ensure!(
+            checksum == run.checksum
+                && !pages.is_empty()
+                && pages::validate(&mut pages)? == file.metadata()?.len(),
+            "source directory mismatch"
+        );
+        Ok(Self {
+            source: Source::File(Arc::new(Mutex::new(file))),
+            records: true,
+            pages: pages.into(),
         })
     }
     fn scan(&self, keep: impl Fn(&Page) -> bool) -> Result<Records> {
-        let mut spans = Vec::<std::ops::Range<u64>>::new();
         if self.pages.is_empty() {
-            spans.push(0..u64::MAX);
+            let Source::File(file) = &self.source else {
+                return Ok(Box::new(std::iter::empty()));
+            };
+            return decode(
+                Cursor {
+                    file: file.clone(),
+                    offset: 0,
+                },
+                self.records,
+            );
         }
-        for page in self.pages.iter().filter(|p| keep(p)) {
-            if let Some(last) = spans.last_mut()
-                && last.end == page.offset
-            {
-                last.end = page.end();
-            } else {
-                spans.push(page.offset..page.end());
-            }
-        }
-        if spans.is_empty() {
-            return Ok(Box::new(std::iter::empty()));
-        }
-        decode(
-            Cursor {
-                file: self.file.clone(),
-                spans: spans.into_iter(),
-                current: 0..0,
-            },
-            self.records,
-        )
+        let indices = self
+            .pages
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| keep(p))
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>();
+        Ok(self.rows(indices))
     }
+    fn rows(&self, indices: Vec<usize>) -> Records {
+        let pages = self.pages.clone();
+        let source = self.source.clone();
+        Box::new(indices.into_iter().flat_map(move |i| {
+            match source
+                .load(&pages[i])
+                .and_then(|b| decode(io::Cursor::new(b), true))
+            {
+                Ok(rows) => rows,
+                Err(e) => Box::new(std::iter::once(Err(e))) as Records,
+            }
+        }))
+    }
+}
+
+pub(super) fn open(run: &super::Run, dir: &Path) -> Result<Records> {
+    RunFile::pin(dir, run)?.scan(|_| true)
 }
 
 #[derive(Debug, Default)]
@@ -174,9 +238,7 @@ impl Reader {
     fn pin(dir: &Path, revision: &Revision) -> Result<Self> {
         let mut files = Vec::new();
         for run in &revision.runs {
-            let mut f = File::open(run_path(dir, &run.checksum)?)?;
-            ensure!(digest(&mut f)? == run.checksum, "damaged source run");
-            files.push(RunFile::new(f, run.records)?);
+            files.push(RunFile::pin(dir, run)?);
         }
         Ok(Self { files })
     }
@@ -190,12 +252,35 @@ impl Reader {
             files: vec![RunFile::new(file, first[0] != b'{')?],
         })
     }
-    pub fn save(overlay: &dyn Overlay, writer: impl Write) -> Result<()> {
-        if let Some(reader) = overlay.indexed() {
-            reader.export(writer)
-        } else {
-            pages::write(overlay.records()?, writer)
+    pub fn from_pages(
+        mut pages: Vec<Page>,
+        fetch: impl Fn(&str) -> Result<Vec<u8>> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        pages.sort_unstable_by_key(|p| p.first);
+        pages::validate(&mut pages)?;
+        Ok(Self {
+            files: vec![RunFile {
+                source: Source::Archive(Arc::new(fetch)),
+                pages: pages.into(),
+                records: true,
+            }],
+        })
+    }
+    pub fn save(overlay: &dyn Overlay, mut writer: impl Write) -> Result<()> {
+        let mut empty = true;
+        Self::publish(
+            overlay,
+            &mut std::collections::BTreeSet::new(),
+            |_, bytes| {
+                empty = false;
+                writer.write_all(bytes)?;
+                Ok(())
+            },
+        )?;
+        if empty {
+            super::GzEncoder::new(writer, super::Compression::fast()).finish()?;
         }
+        Ok(())
     }
     /// Keep only IDs that differ, including absent versus explicitly deleted.
     pub fn differences(&self, after: &dyn Overlay) -> Result<Keys> {

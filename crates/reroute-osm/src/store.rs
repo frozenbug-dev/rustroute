@@ -2,6 +2,7 @@
 //! Readers pin immutable files under a shared lock and stream them after release.
 use crate::{Changes, Index, Key, Kind, Object};
 mod pages;
+pub use pages::Page;
 mod reader;
 use anyhow::{Context, Result, ensure};
 use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
@@ -23,6 +24,8 @@ struct Run {
     records: bool,
     #[serde(default)]
     indexed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    directory: Option<String>,
     checksum: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -143,38 +146,105 @@ fn decode(file: impl io::Read + 'static, records: bool) -> Result<Records> {
     ))
 }
 
+fn directory_path(dir: &Path, checksum: &str) -> Result<PathBuf> {
+    run_path(dir, checksum)?;
+    Ok(dir.join(format!("reroute-pages-{checksum}.gz")))
+}
+
+fn install(tmp: NamedTempFile, path: &Path, checksum: &str) -> Result<()> {
+    tmp.as_file().sync_all()?;
+    if path.try_exists()? {
+        ensure!(
+            digest(&mut File::open(path)?)? == checksum,
+            "damaged source file"
+        );
+    } else {
+        tmp.persist_noclobber(path)?;
+    }
+    Ok(())
+}
+
+fn write_directory(dir: &Path, checksum: &str, pages: &[Page], remaining: u64) -> Result<String> {
+    let mut index = stage(dir)?;
+    let mut gzip = GzEncoder::new(
+        BudgetWriter {
+            file: index.as_file_mut(),
+            remaining,
+        },
+        Compression::fast(),
+    );
+    serde_json::to_writer(&mut gzip, &(checksum, pages))?;
+    gzip.finish()?;
+    index.as_file_mut().rewind()?;
+    let sum = digest(index.as_file_mut())?;
+    install(index, &directory_path(dir, &sum)?, &sum)?;
+    Ok(sum)
+}
+
 impl Run {
-    fn open(&self, dir: &Path) -> Result<Records> {
+    // Existing indexed members already have the desired layout. Upgrade only
+    // their directory, without staging another copy of a potentially large run.
+    fn attach_directory(&mut self, dir: &Path, remaining: u64) -> Result<()> {
+        use io::Read;
         let mut file = File::open(run_path(dir, &self.checksum)?)?;
-        ensure!(digest(&mut file)? == self.checksum, "damaged source run");
-        decode(file, self.records)
+        let mut pages = pages::directory(&mut file)?;
+        let mut hash = Sha256::new();
+        let mut bytes = Vec::new();
+        if pages.is_empty() {
+            ensure!(digest(&mut file)? == self.checksum, "damaged source run");
+            return Ok(());
+        }
+        for page in &mut pages {
+            bytes.resize(usize::try_from(page.bytes)?, 0);
+            file.read_exact(&mut bytes)?;
+            hash.update(&bytes);
+            page.set_hash(&bytes);
+        }
+        ensure!(
+            format!("{:x}", hash.finalize()) == self.checksum,
+            "damaged source run"
+        );
+        self.directory = Some(write_directory(dir, &self.checksum, &pages, remaining)?);
+        Ok(())
+    }
+    fn open(&self, dir: &Path) -> Result<Records> {
+        reader::open(self, dir)
     }
     fn write(dir: &Path, inputs: Vec<Records>, level: u32, remaining: u64) -> Result<Self> {
         let mut tmp = stage(dir)?;
-        pages::write(
-            merged(inputs)?,
-            BudgetWriter {
-                file: tmp.as_file_mut(),
-                remaining,
-            },
-        )?;
-        tmp.as_file().sync_all()?;
-        tmp.as_file_mut().rewind()?;
-        let checksum = digest(tmp.as_file_mut())?;
-        let path = run_path(dir, &checksum)?;
-        if path.try_exists()? {
-            ensure!(
-                digest(&mut File::open(path)?)? == checksum,
-                "damaged source run"
-            );
+        let mut out = BudgetWriter {
+            file: tmp.as_file_mut(),
+            remaining,
+        };
+        let mut hash = Sha256::new();
+        let mut directory = Vec::new();
+        pages::encode(merged(inputs)?, |page, bytes| {
+            out.write_all(bytes)?;
+            hash.update(bytes);
+            directory.push(page);
+            Ok(())
+        })?;
+        let directory = if directory.is_empty() {
+            let bytes = GzEncoder::new(Vec::new(), Compression::fast()).finish()?;
+            out.write_all(&bytes)?;
+            hash.update(bytes);
+            None
         } else {
-            tmp.persist_noclobber(path)?;
-        }
+            Some(write_directory(
+                dir,
+                &format!("{:x}", hash.clone().finalize()),
+                &directory,
+                out.remaining,
+            )?)
+        };
+        let checksum = format!("{:x}", hash.finalize());
+        install(tmp, &run_path(dir, &checksum)?, &checksum)?;
         Ok(Self {
             level,
             checksum,
             records: true,
             indexed: true,
+            directory,
         })
     }
 }
@@ -374,7 +444,12 @@ impl Store {
             return Ok(store);
         };
         if first.indexed && store.current.runs.len() == 1 {
-            first.open(dir)?.try_for_each(|row| row.map(drop))?;
+            if first.directory.is_some() {
+                first.open(dir)?.try_for_each(|row| row.map(drop))?;
+            } else {
+                store.current.runs[0].attach_directory(dir, max_bytes.saturating_sub(retained))?;
+                store.publish(dir)?;
+            }
             return Ok(store);
         }
         let run = Run::write(
@@ -390,11 +465,16 @@ impl Store {
         Ok(store)
     }
     fn collect(&self, dir: &Path) -> Result<u64> {
-        let keep = std::iter::once(&self.current)
+        let mut keep = BTreeSet::new();
+        for run in std::iter::once(&self.current)
             .chain(&self.previous)
             .flat_map(|r| &r.runs)
-            .map(|r| run_path(dir, &r.checksum))
-            .collect::<Result<BTreeSet<_>>>()?;
+        {
+            keep.insert(run_path(dir, &run.checksum)?);
+            if let Some(sum) = &run.directory {
+                keep.insert(directory_path(dir, sum)?);
+            }
+        }
         for entry in fs::read_dir(dir)? {
             let path = entry?.path();
             if path
@@ -407,7 +487,10 @@ impl Store {
             if let Some(name) = path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .and_then(|n| n.strip_prefix("run-"))
+                .and_then(|n| {
+                    n.strip_prefix("run-")
+                        .or_else(|| n.strip_prefix("reroute-pages-"))
+                })
                 .and_then(|n| n.strip_suffix(".gz"))
                 && run_path(dir, name).is_ok()
                 && !keep.contains(&path)
