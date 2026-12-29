@@ -45,8 +45,8 @@ pub(super) fn run<P: Profile>(
     );
     let mut index = Index::open(&config.osm, path)?;
     ensure!(
-        !initial || !index.packed(),
-        "initialize tiles with the original PBF before using packed objects"
+        !initial || !index.packed() || config.osm.is_dir(),
+        "initialize tiles with an ingested directory or original PBF"
     );
     let bounds = config
         .bounds

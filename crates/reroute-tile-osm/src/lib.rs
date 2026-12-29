@@ -14,6 +14,7 @@ pub use osmpbf::Error;
 use osmpbf::{Element, PrimitiveBlock};
 
 pub use reroute_osm::Changes;
+use reroute_osm::{Index, Key, Kind, Object};
 use reroute_tile_core::Progress;
 
 /// Immutable extract and all replacements since that extract, shared by every pass.
@@ -67,14 +68,64 @@ pub enum OsmGeometry<'a> {
 ///
 /// # Errors
 /// When the file cannot be read or its header block cannot be decoded.
-pub use reroute_osm::pbf::header_bounds;
+pub fn header_bounds(path: &Path) -> Result<Option<[f64; 4]>, Error> {
+    if path.is_dir() {
+        return Ok(Index::bundle(path)
+            .map_err(std::io::Error::other)?
+            .packed_bounds());
+    }
+    reroute_osm::pbf::header_bounds(path)
+}
+
+enum Page<'a> {
+    Pbf(&'a PrimitiveBlock),
+    Packed(Vec<(Key, Object)>),
+}
+enum Item<'a> {
+    Pbf(Element<'a>),
+    Packed(Key, &'a Object),
+}
+impl Page<'_> {
+    fn for_each_element(&self, mut visit: impl FnMut(Item<'_>)) {
+        match self {
+            Self::Pbf(block) => block.for_each_element(|e| visit(Item::Pbf(e))),
+            Self::Packed(items) => {
+                for (k, o) in items {
+                    visit(Item::Packed(*k, o));
+                }
+            }
+        }
+    }
+}
+
 /// Decodes the data blocks of `path` in parallel and collects what `f` returns for each block.
 /// `progress` reaches the file offset of each block read, out of the file size.
 fn par_blocks<R: Send>(
     path: &Path,
     progress: &Progress,
-    f: impl Fn(&PrimitiveBlock) -> R + Sync,
+    kinds: &[Kind],
+    f: impl Fn(Page<'_>) -> R + Sync,
 ) -> Result<Vec<R>, Error> {
+    if path.is_dir() {
+        progress.set_total(std::fs::metadata(Index::data_path(path))?.len());
+        let mut index = Index::bundle(path).map_err(std::io::Error::other)?;
+        let mut results = Vec::new();
+        index
+            .scan_objects(
+                kinds,
+                |end, page| {
+                    progress.reach(end);
+                    Ok(f(Page::Packed(page)))
+                },
+                |r| {
+                    results.push(r);
+                    Ok(())
+                },
+            )
+            .map_err(std::io::Error::other)?;
+        progress.reach(progress.get().1);
+        return Ok(results);
+    }
     progress.set_total(std::fs::metadata(path)?.len());
     let reader = std::io::BufReader::new(DropBehind::new(std::fs::File::open(path)?));
     let result = reroute_osm::pbf::parallel(
@@ -82,7 +133,7 @@ fn par_blocks<R: Send>(
         |offset| {
             progress.reach(offset);
         },
-        f,
+        |block| f(Page::Pbf(block)),
     );
     let (_, total) = progress.get();
     progress.reach(total);
@@ -206,62 +257,64 @@ pub fn read_nodes_and_relations<S, R: Send>(
 ) -> Result<Pass1<R>, Error> {
     let sink = NodeSink::create(store)?;
     let changes = source.changes;
-    let blocks = par_blocks(source.path, progress, |block| {
-        let mut state = init();
-        let mut nodes = NodeChunk::default();
-        let mut count = 0usize;
-        let mut bounds: Option<[i32; 4]> = None;
-        let mut bad_id = None;
-        let mut relations = Vec::new();
-        block.for_each_element(|element| {
-            let (id, lon, lat, tags): (i64, i32, i32, Vec<(&str, &str)>) = match element {
-                Element::DenseNode(n) => (
-                    n.id(),
-                    n.decimicro_lon(),
-                    n.decimicro_lat(),
-                    n.tags().collect(),
-                ),
-                Element::Node(n) => (
-                    n.id(),
-                    n.decimicro_lon(),
-                    n.decimicro_lat(),
-                    n.tags().collect(),
-                ),
-                Element::Relation(r) => {
-                    let tags: Vec<(&str, &str)> = r.tags().collect();
-                    if !changes.relations.contains_key(&r.id()) && keep_relation(&tags) {
-                        relations.push(owned_relation(&r, &tags));
+    let blocks = par_blocks(
+        source.path,
+        progress,
+        &[Kind::Node, Kind::Relation],
+        |block| {
+            let mut state = init();
+            let mut nodes = NodeChunk::default();
+            let mut count = 0usize;
+            let mut bounds: Option<[i32; 4]> = None;
+            let mut bad_id = None;
+            let mut relations = Vec::new();
+            block.for_each_element(|element| {
+                let (id, lon, lat, tags): (i64, i32, i32, Vec<(&str, &str)>) = match element {
+                    Item::Pbf(Element::DenseNode(n)) => (
+                        n.id(),
+                        n.decimicro_lon(),
+                        n.decimicro_lat(),
+                        n.tags().collect(),
+                    ),
+                    Item::Pbf(Element::Node(n)) => (
+                        n.id(),
+                        n.decimicro_lon(),
+                        n.decimicro_lat(),
+                        n.tags().collect(),
+                    ),
+                    Item::Pbf(Element::Relation(r)) => {
+                        let tags: Vec<(&str, &str)> = r.tags().collect();
+                        if !changes.relations.contains_key(&r.id()) && keep_relation(&tags) {
+                            relations.push(owned_relation(&r, &tags));
+                        }
+                        return;
                     }
+                    Item::Packed((Kind::Node, id), o) => (id, o.lon, o.lat, o.tags()),
+                    Item::Packed((Kind::Relation, id), o) => {
+                        if !changes.relations.contains_key(&id) && keep_relation(&o.tags()) {
+                            relations.push(replacement_relation(id, o));
+                        }
+                        return;
+                    }
+                    Item::Pbf(Element::Way(_)) | Item::Packed((Kind::Way, _), _) => return,
+                };
+                if changes.nodes.contains_key(&id) {
                     return;
                 }
-                Element::Way(_) => return,
-            };
-            if changes.nodes.contains_key(&id) {
-                return;
-            }
-            count += 1;
-            bounds = merge_bounds(bounds, Some([lon, lat, lon, lat]));
-            if let Err(id) = sink.add(&mut nodes, id, [lon, lat]) {
-                bad_id.get_or_insert(id);
-            }
-            if !tags.is_empty() {
-                let element = OsmElement::node(id, &tags, lon, lat);
-                f(&element, &mut state);
-            }
-        });
-        let (chunk, write_error) = match sink.end_block(nodes) {
-            Ok(chunk) => (chunk, None),
-            Err(e) => (NodeChunk::default(), Some(e)),
-        };
-        let block_nodes = BlockNodes {
-            chunk,
-            write_error,
-            count,
-            bounds,
-            bad_id,
-        };
-        (block_nodes, relations, finish(state))
-    })?;
+                count += 1;
+                bounds = merge_bounds(bounds, Some([lon, lat, lon, lat]));
+                if let Err(id) = sink.add(&mut nodes, id, [lon, lat]) {
+                    bad_id.get_or_insert(id);
+                }
+                if !tags.is_empty() {
+                    let element = OsmElement::node(id, &tags, lon, lat);
+                    f(&element, &mut state);
+                }
+            });
+            let block_nodes = finish_nodes(&sink, nodes, count, bounds, bad_id);
+            (block_nodes, relations, finish(state))
+        },
+    )?;
 
     let mut chunks = Vec::with_capacity(blocks.len());
     let mut count = 0;
@@ -305,7 +358,7 @@ pub fn read_nodes_and_relations<S, R: Send>(
     })
 }
 
-pub fn replacement_relation(id: i64, obj: &reroute_osm::Object) -> OsmRelation {
+pub fn replacement_relation(id: i64, obj: &Object) -> OsmRelation {
     OsmRelation {
         id,
         tags: obj
@@ -409,6 +462,26 @@ struct BlockNodes {
     bad_id: Option<i64>,
 }
 
+fn finish_nodes(
+    sink: &NodeSink,
+    nodes: NodeChunk,
+    count: usize,
+    bounds: Option<[i32; 4]>,
+    bad_id: Option<i64>,
+) -> BlockNodes {
+    let (chunk, write_error) = match sink.end_block(nodes) {
+        Ok(chunk) => (chunk, None),
+        Err(e) => (NodeChunk::default(), Some(e)),
+    };
+    BlockNodes {
+        chunk,
+        write_error,
+        count,
+        bounds,
+        bad_id,
+    }
+}
+
 /// Pass 2: calls `f` for every way, tagged or not (untagged ways may be relation members).
 ///
 /// Per-block state works as in [`read_nodes_and_relations`].
@@ -419,11 +492,23 @@ pub fn read_ways<S, R: Send>(
     f: impl Fn(&OsmElement<'_>, &mut S) + Sync,
     finish: impl Fn(S) -> R + Sync,
 ) -> Result<Vec<R>, Error> {
-    let mut results = par_blocks(source.path, progress, |block| {
+    let mut results = par_blocks(source.path, progress, &[Kind::Way], |block| {
         let mut state = init();
         let mut refs: Vec<i64> = Vec::new();
         block.for_each_element(|element| {
-            let Element::Way(way) = element else {
+            if let Item::Packed((Kind::Way, id), o) = element
+                && !source.changes.ways.contains_key(&id)
+            {
+                f(
+                    &OsmElement {
+                        id,
+                        tags: &o.tags(),
+                        geometry: OsmGeometry::Way { refs: &o.refs },
+                    },
+                    &mut state,
+                );
+            }
+            let Item::Pbf(Element::Way(way)) = element else {
                 return;
             };
             if source.changes.ways.contains_key(&way.id()) {

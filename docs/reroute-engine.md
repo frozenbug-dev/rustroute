@@ -2,6 +2,23 @@
 
 The experimental Rust library and CLI in [crates/reroute-osm](../crates/reroute-osm) let several consumers use one immutable OSM source (PBF or packed objects), a compressed lookup index and an optional shared replication store. Ordinary rustroute builds and queries need none of these extra files.
 
+## Ingest once for both engines
+
+Use a new directory on a filesystem with room for compressed sort runs. The importer hashes the PBF, collects reverse references and routing context, and writes compressed object pages in one pass. It publishes the directory when both files are durable. Keep the files together and immutable.
+
+```sh
+base=data/out/romania-base
+idx="$base/base.idx"
+reroute osm ingest data/in/romania.osm.pbf "$base" --sort-mib 256 --group 16
+reroute osm verify "$base" "$idx"
+reroute build "$base" -o data/out/romania.rr --sort-mib 512
+reroute tile update --osm "$base" --index "$idx" -o data/out/romania.mbtiles
+```
+
+The graph and tile builds are independent. Run them sequentially to reuse scratch space. Each scans packed pages and runs its own build stages. The tile reader skips pages outside the requested object kinds. For a static archive use `reroute tile build --osm "$base" -o data/out/romania.pmtiles`. Keep the original PBF elsewhere if you need to reindex or recover from corruption. The directory cannot reproduce an original PBF or its editing history.
+
+Existing `osm pack` output can also be used for full builds. Put the matching files in one directory named `base.objects` and `base.idx` respectively. The directory is separate from the writable replication state below.
+
 ## Automatic graph indexing
 
 Run `reroute graph --store DIR update` with the usual base PBF, change file, source and sequence. The first update for an extract builds a compact index with groups of 16 node IDs. That update pays the one-time indexing cost. On Romania the index used about 35.5 MB for a 336 MB PBF. The updater keeps one `source-<sha256>.idx` per base in the graph store and reuses it across restarts and rollbacks. Collection removes it once both the active graph and rollback graph use other extracts. The server does not need the index to answer queries.
@@ -80,9 +97,12 @@ Use this workflow from the initial publication when several consumers need the s
 src=data/out/romania-source
 reroute osm init "$base" "$idx" "$src" --source romania --sequence 100
 reroute osm checkpoint "$src" routing 100
+reroute osm checkpoint "$src" tiles 100
 reroute osm apply "$src" 101.osc.gz --source romania --sequence 101
 reroute graph --store "$graphs" update 101.osc.gz --base "$base" --index "$idx" --source-store "$src" --source romania --sequence 101
 reroute osm checkpoint "$src" routing 101
+reroute tile update --osm "$base" --index "$idx" -o data/out/romania.mbtiles --source-store "$src" --sequence 101
+reroute osm checkpoint "$src" tiles 101
 reroute osm status "$src"
 ```
 
@@ -90,7 +110,13 @@ Use the same file bytes for both commands. The source cursor and output publicat
 
 Only the current and previous source revisions are retained. Register each consumer with `checkpoint` before advancing the feed and acknowledge only durable output. A lagging checkpoint blocks the next source publication. After a graph rollback, move its checkpoint back too before advancing the feed. Reapply the current batch to catch up. Use `release "$src" NAME` to remove a retired consumer. A consumer that loses its required history needs a fresh matching publication.
 
-The writer merges equal-sized runs of batches, syncs new immutable files, atomically replaces the manifest and collects obsolete runs. Readers materialize a snapshot under a shared lock. Pass `--max-mib N` on each `reroute osm apply` to cap the logical bytes of retained and staged compressed runs together. A merge that would exceed that limit leaves the previous cursor active. Budget separately for the manifest, original extract, index, temporary sort files and graph store. Reserve the source directory for the engine, which removes abandoned staging files and unreferenced runs on subsequent updates. Source compaction and queries currently materialize changes in RAM. Watch unique modified object count and memory as the feed ages. To rebase, build a fresh index, source directory and graph from a matching newer extract and publish the verified graph. Keep the old source available until rollback is no longer needed.
+## Compact replication changes
+
+Each apply merges runs of the same level. To combine all current runs ahead of time, run `reroute osm compact "$src" --max-mib 4096`. The writer reads sorted records, keeps one pending record per run and emits the most recent version of each typed ID, including deletions. Compaction leaves the base objects and index untouched. The sequence, last batch digest, previous revision and consumer checkpoints stay valid.
+
+Pass `--max-mib N` to `apply` or `compact` to limit retained plus staged compressed run bytes. The writer syncs the new run before replacing the manifest and collects files that neither retained revision needs. A failed merge leaves the old cursor active. A rollback revision can keep old files alive until the next publication, so explicit compaction can temporarily increase disk usage. Budget separately for the manifest, immutable source, sort files and output archives.
+
+New runs use version 2 of the replication store. Existing version 1 runs remain readable and are loaded into memory when converted. Upgrade all consumers before the first write because older binaries cannot read the new manifest. Applying a change still holds the incoming batch in memory. Consumers materialize the requested cumulative overlay under a shared lock. Periodically rebase on a fresh extract to limit the number of distinct modified objects. Keep the old source available until rollback is no longer needed.
 
 ## Geometry for downstream consumers
 

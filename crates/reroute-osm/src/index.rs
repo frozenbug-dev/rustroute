@@ -247,7 +247,72 @@ fn retain_object(context: &mut super::Changes, e: &Element<'_>) -> Result<()> {
     Ok(())
 }
 
+fn add_parents(
+    e: Element<'_>,
+    code: i64,
+    group: i64,
+    sort: &mut Sort<'_, 2, true>,
+    stats: &mut SpillStats,
+) -> Result<()> {
+    match e {
+        Element::Way(w) => {
+            for n in w.refs() {
+                sort.push([bucket((Kind::Node, n), group)?, code], stats)?;
+            }
+        }
+        Element::Relation(r) => {
+            for m in r.members() {
+                sort.push(
+                    [
+                        bucket((Kind::member(&m.member_type), m.member_id), group)?,
+                        code,
+                    ],
+                    stats,
+                )?;
+            }
+        }
+        _ => (),
+    }
+    Ok(())
+}
 impl Index {
+    pub fn data_path(path: &Path) -> std::path::PathBuf {
+        if path.is_dir() {
+            path.join("base.objects")
+        } else {
+            path.to_owned()
+        }
+    }
+    pub fn bundle(path: &Path) -> Result<Self> {
+        let idx = Self::open(path, &path.join("base.idx"))?;
+        ensure!(idx.packed(), "expected a packed source directory");
+        Ok(idx)
+    }
+    /// Publish the index and object pages together after a single source pass.
+    pub fn ingest(path: &Path, target: &Path, budget: usize, group: i64) -> Result<Report> {
+        ensure!(!target.try_exists()?, "source directory already exists");
+        let parent = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let stage = tempfile::tempdir_in(parent)?;
+        let mut writer =
+            objects::Writer::new(File::create_new(stage.path().join("base.objects"))?)?;
+        let mut report = Self::build_inner(
+            path,
+            &stage.path().join("base.idx"),
+            None,
+            (budget, group),
+            super::RULES,
+            super::rules,
+            Some(&mut writer),
+        )?;
+        report.bytes += writer.finish(&report.source)?;
+        File::open(stage.path())?.sync_all()?;
+        std::fs::rename(stage.path(), target)?;
+        File::open(parent)?.sync_all()?;
+        Ok(report)
+    }
     pub fn build(
         path: &Path,
         target: &Path,
@@ -267,7 +332,26 @@ impl Index {
         budget: usize,
         group: i64,
         profile: &str,
+        retain: impl FnMut(&Element<'_>) -> bool,
+    ) -> Result<Report> {
+        Self::build_inner(
+            path,
+            target,
+            scratch,
+            (budget, group),
+            profile,
+            retain,
+            None,
+        )
+    }
+    fn build_inner(
+        path: &Path,
+        target: &Path,
+        scratch: Option<&Path>,
+        (budget, group): (usize, i64),
+        profile: &str,
         mut retain: impl FnMut(&Element<'_>) -> bool,
+        mut writer: Option<&mut objects::Writer>,
     ) -> Result<Report> {
         ensure!(budget >= 1024 && group > 0, "invalid index options");
         let parent = target
@@ -295,7 +379,11 @@ impl Index {
                 crc: std::mem::take(&mut meter.crc).finalize(),
             };
             if offset == 0 {
-                validate_header(&blob.to_headerblock()?)?;
+                let header = blob.to_headerblock()?;
+                validate_header(&header)?;
+                if let Some(w) = writer.as_mut() {
+                    w.bounds = header.bbox().map(|b| [b.left, b.bottom, b.right, b.top]);
+                }
                 continue;
             }
             let data = blob.to_primitiveblock()?;
@@ -309,25 +397,10 @@ impl Index {
                 if retain(&e) {
                     retain_object(&mut context, &e)?;
                 }
-                match e {
-                    Element::Way(w) => {
-                        for n in w.refs() {
-                            sort.push([bucket((Kind::Node, n), group)?, code], &mut stats)?;
-                        }
-                    }
-                    Element::Relation(r) => {
-                        for m in r.members() {
-                            sort.push(
-                                [
-                                    bucket((Kind::member(&m.member_type), m.member_id), group)?,
-                                    code,
-                                ],
-                                &mut stats,
-                            )?;
-                        }
-                    }
-                    _ => (),
-                }
+                add_parents(e, code, group, &mut sort, &mut stats)?;
+            }
+            if let Some(w) = writer.as_mut() {
+                w.push(data)?;
             }
             blocks.push(Block { span, ranges });
         }
@@ -371,7 +444,7 @@ impl Index {
     }
 
     pub fn open(path: &Path, target: &Path) -> Result<Self> {
-        let mut base = File::open(path)?;
+        let mut base = File::open(Self::data_path(path))?;
         let mut file = File::open(target)?;
         let end = file.seek(SeekFrom::End(-20))?;
         let mut b = [0; 20];
@@ -478,7 +551,7 @@ impl Index {
                     .into_par_iter()
                     .map(|(block, bytes)| {
                         if self.packed() {
-                            objects::select(&bytes, keys)
+                            objects::select(&bytes, Some(keys))
                         } else {
                             block.select(keys, &bytes)
                         }

@@ -272,3 +272,96 @@ fn packed_source_survives_removal_of_the_pbf_and_detects_damage() {
     fs::write(&objects, bytes).unwrap();
     assert!(Index::open(&objects, &path).is_err());
 }
+
+#[test]
+fn compact_preserves_tombstones_checkpoints_and_rollback() {
+    use reroute_osm::Store;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let base = dir.join("source");
+    let edit = dir.join("changes.osc");
+    Index::ingest(Path::new(FIXTURE), &base, 1024, 16).unwrap();
+    assert!(Index::ingest(Path::new(FIXTURE), &base, 1024, 16).is_err());
+    let index = Index::bundle(&base).unwrap();
+    Store::init(dir, &index, "local".into(), 0).unwrap();
+    let mut expected = Changes::default();
+    let mut previous = Changes::default();
+    for (i, body) in [
+        r#"<modify><node id="3" lat="1" lon="2"/><way id="5"><nd ref="3"/><nd ref="7"/></way></modify>"#,
+        r#"<delete><way id="5"/><relation id="3"/></delete>"#,
+        r#"<delete><node id="3"/></delete><modify><way id="5"><nd ref="4"/><nd ref="7"/></way></modify>"#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        fs::write(
+            &edit,
+            format!("<osmChange version=\"0.6\">{body}</osmChange>"),
+        )
+        .unwrap();
+        previous = expected.clone();
+        expected.merge(Changes::read(&edit).unwrap());
+        Store::apply(dir, "local", i as u64 + 1, &edit).unwrap();
+    }
+    Store::checkpoint(dir, "tiles".into(), Some(2)).unwrap();
+    let manifest = dir.join("source.json");
+    let before = fs::read(&manifest).unwrap();
+    assert!(Store::compact(dir, 1).is_err());
+    assert_eq!(before, fs::read(&manifest).unwrap());
+    let result = Store::compact(dir, u64::MAX).unwrap();
+    assert_eq!(result.consumers["tiles"], 2);
+    assert_eq!(
+        serde_json::to_value(result).unwrap()["current"]["runs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(Store::snapshot(dir, &index, 2).unwrap(), previous);
+    assert_eq!(Store::snapshot(dir, &index, 3).unwrap(), expected);
+    assert_eq!(Store::edit(dir, &index, &edit).unwrap().0, previous);
+    Store::apply(dir, "local", 3, &edit).unwrap();
+    Store::compact(dir, u64::MAX).unwrap();
+    assert!(Store::apply(dir, "local", 4, &edit).is_err());
+    Store::checkpoint(dir, "tiles".into(), Some(3)).unwrap();
+    Store::apply(dir, "local", 4, &edit).unwrap();
+    assert_eq!(Store::snapshot(dir, &index, 4).unwrap(), expected);
+}
+
+#[test]
+fn legacy_overlay_is_readable_before_and_after_compaction() {
+    use reroute_osm::Store;
+    use sha2::{Digest, Sha256};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let base = dir.join("base");
+    Index::ingest(Path::new(FIXTURE), &base, 1024, 16).unwrap();
+    let index = Index::bundle(&base).unwrap();
+    let mut changes = Changes::default();
+    changes.nodes.insert(1, None);
+    changes.ways.insert(
+        1,
+        Some(Object {
+            refs: vec![2, 3],
+            ..Object::default()
+        }),
+    );
+    let mut compressed = Vec::new();
+    changes.save(&mut compressed).unwrap();
+    let checksum = format!("{:x}", Sha256::digest(&compressed));
+    fs::write(dir.join(format!("run-{checksum}.gz")), compressed).unwrap();
+    let manifest = serde_json::json!({
+        "version":1,"base":index.source(),"source":"fixture",
+        "current":{"sequence":9,"digest":null,"runs":[{"checksum":checksum,"level":0}]},
+        "previous":null
+    });
+    fs::write(
+        dir.join("source.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(Store::snapshot(dir, &index, 9).unwrap(), changes);
+    Store::compact(dir, u64::MAX).unwrap();
+    assert_eq!(Store::snapshot(dir, &index, 9).unwrap(), changes);
+    assert!(!dir.join(format!("run-{checksum}.gz")).exists());
+}

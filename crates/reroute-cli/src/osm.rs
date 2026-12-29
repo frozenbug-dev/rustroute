@@ -48,6 +48,13 @@ pub(super) enum Command {
         #[arg(long)]
         sequence: u64,
     },
+    /// Merge current replication runs without moving the sequence or checkpoints.
+    Compact {
+        store: PathBuf,
+        /// Maximum retained plus staged compressed run bytes in MiB.
+        #[arg(long)]
+        max_mib: Option<u64>,
+    },
     /// Register or advance a consumer after its output is durable.
     Checkpoint {
         store: PathBuf,
@@ -58,6 +65,15 @@ pub(super) enum Command {
     Release { store: PathBuf, name: String },
     /// Inspect retained source revisions.
     Status { store: PathBuf },
+    /// Read a PBF once and publish packed objects and the shared index together.
+    Ingest {
+        pbf: PathBuf,
+        directory: PathBuf,
+        #[arg(long, default_value_t = 256)]
+        sort_mib: usize,
+        #[arg(long, default_value_t = 16)]
+        group: i64,
+    },
     /// Build a compressed reverse index. Grouping trades reads for disk space.
     Index {
         pbf: PathBuf,
@@ -86,6 +102,10 @@ pub(super) enum Command {
         #[arg(required = true)]
         nodes: Vec<i64>,
     },
+}
+fn budget(mib: usize) -> Result<usize> {
+    mib.checked_mul(1 << 20)
+        .ok_or_else(|| anyhow::anyhow!("sort budget overflow"))
 }
 pub(super) fn run(command: Command) -> Result<()> {
     let start = Instant::now();
@@ -126,6 +146,10 @@ pub(super) fn run(command: Command) -> Result<()> {
             &change,
             max_mib.map_or(u64::MAX, |m| m.saturating_mul(1 << 20)),
         )?)?,
+        Command::Compact { store, max_mib } => serde_json::to_value(Store::compact(
+            &store,
+            max_mib.map_or(u64::MAX, |m| m.saturating_mul(1 << 20)),
+        )?)?,
         Command::Checkpoint {
             store,
             name,
@@ -135,6 +159,12 @@ pub(super) fn run(command: Command) -> Result<()> {
             serde_json::to_value(Store::checkpoint(&store, name, None)?)?
         }
         Command::Status { store } => serde_json::to_value(Store::status(&store)?)?,
+        Command::Ingest {
+            pbf,
+            directory,
+            sort_mib,
+            group,
+        } => serde_json::to_value(Index::ingest(&pbf, &directory, budget(sort_mib)?, group)?)?,
         Command::Index {
             pbf,
             index,
@@ -143,9 +173,7 @@ pub(super) fn run(command: Command) -> Result<()> {
         } => serde_json::to_value(Index::build(
             &pbf,
             &index,
-            sort_mib
-                .checked_mul(1 << 20)
-                .ok_or_else(|| anyhow::anyhow!("sort budget overflow"))?,
+            budget(sort_mib)?,
             group,
             reroute_osm::RULES,
             reroute_osm::rules,
@@ -164,28 +192,38 @@ pub(super) fn run(command: Command) -> Result<()> {
             nodes,
             store,
             sequence,
-        } => {
-            let mut idx = Index::open(&pbf, &index)?;
-            let ids = nodes.into_iter().map(|n| (Kind::Node, n)).collect::<Keys>();
-            let changes = if let (Some(store), Some(seq)) = (store, sequence) {
-                Store::snapshot(&store, &idx, seq)?
-            } else {
-                Changes::default()
-            };
-            let mut snapshot = Snapshot {
-                index: &mut idx,
-                changes: &changes,
-            };
-            let parents = snapshot.parents(&ids)?;
-            let objects = snapshot.objects(&parents)?;
-            serde_json::json!({"parents":objects.len(),"pbf_bytes":if idx.packed(){0}else{idx.bytes_read},"object_bytes":if idx.packed(){idx.bytes_read}else{0},"blocks":idx.blocks_read})
-        }
+        } => probe(&pbf, &index, nodes, store, sequence)?,
     };
     serde_json::to_writer(
         io::stdout().lock(),
         &serde_json::json!({"seconds":start.elapsed().as_secs_f64(),"result":result}),
     )?;
     Ok(())
+}
+
+fn probe(
+    pbf: &Path,
+    index: &Path,
+    nodes: Vec<i64>,
+    store: Option<PathBuf>,
+    sequence: Option<u64>,
+) -> Result<serde_json::Value> {
+    let mut idx = Index::open(pbf, index)?;
+    let ids = nodes.into_iter().map(|n| (Kind::Node, n)).collect::<Keys>();
+    let changes = if let (Some(store), Some(seq)) = (store, sequence) {
+        Store::snapshot(&store, &idx, seq)?
+    } else {
+        Changes::default()
+    };
+    let mut snapshot = Snapshot {
+        index: &mut idx,
+        changes: &changes,
+    };
+    let parents = snapshot.parents(&ids)?;
+    let objects = snapshot.objects(&parents)?;
+    Ok(
+        serde_json::json!({"parents":objects.len(),"pbf_bytes":if idx.packed(){0}else{idx.bytes_read},"object_bytes":if idx.packed(){idx.bytes_read}else{0},"blocks":idx.blocks_read}),
+    )
 }
 
 fn export_impact(

@@ -475,6 +475,9 @@ impl Update {
         if let Some(index) = &self.index {
             return Ok(Some(index.clone()));
         }
+        if self.base.is_dir() {
+            return Ok(Some(self.base.join("base.idx")));
+        }
         ensure!(
             base.len() == 64 && base.bytes().all(|b| b.is_ascii_hexdigit()),
             "invalid base digest"

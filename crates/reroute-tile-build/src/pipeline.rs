@@ -821,7 +821,7 @@ fn fingerprint(profile: &impl Profile, config: &BuildConfig) -> Result<String> {
     let mut lines = vec![
         format!("version {}", env!("CARGO_PKG_VERSION")),
         format!("exe {}", file(&std::env::current_exe()?)?),
-        format!("osm {}", file(&config.osm)?),
+        format!("osm {}", file(&reroute_osm::Index::data_path(&config.osm))?),
         format!("profile {}", profile.name()),
         format!(
             "streets {}",
@@ -836,6 +836,9 @@ fn fingerprint(profile: &impl Profile, config: &BuildConfig) -> Result<String> {
         format!("zooms {} {}", config.min_zoom, config.max_zoom),
         format!("bounds {:?}", config.bounds),
     ];
+    if config.osm.is_dir() {
+        lines.push(format!("index {}", file(&config.osm.join("base.idx"))?));
+    }
     for (name, path) in [
         ("water", &config.water_polygons),
         ("simplified_water", &config.simplified_water_polygons),
@@ -923,7 +926,7 @@ fn validate_zooms(config: &BuildConfig, problems: &mut Vec<String>) {
 /// Checks the inputs and settings before the long read, and reports every problem at once.
 pub(crate) fn validate(config: &BuildConfig) -> Result<()> {
     let mut problems = Vec::new();
-    if !config.osm.is_file() {
+    if !reroute_osm::Index::data_path(&config.osm).is_file() {
         problems.push(format!("--osm {}: no such file", config.osm.display()));
     }
     if let Err(e) = ArchiveFormat::of(&config.output) {
@@ -1006,7 +1009,11 @@ pub(crate) fn validate(config: &BuildConfig) -> Result<()> {
 fn node_store_kind(config: &BuildConfig, tmp: &Path) -> Result<NodeStoreKind> {
     let layout = match config.nodes {
         Some(layout) => layout,
-        None if std::fs::metadata(&config.osm)?.len() > PACKED_NODES_ABOVE => NodeLayout::Packed,
+        None if std::fs::metadata(reroute_osm::Index::data_path(&config.osm))?.len()
+            > PACKED_NODES_ABOVE =>
+        {
+            NodeLayout::Packed
+        }
         None => NodeLayout::Sorted,
     };
     info!(?layout, "node store");

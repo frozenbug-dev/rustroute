@@ -1,13 +1,14 @@
 //! An atomic source cursor. Runs of equal age merge like carries in a binary counter.
 //! Readers materialize a snapshot under a shared lock, then release the files.
-use crate::{Changes, Index};
+use crate::{Changes, Index, Key, Kind, Object};
 use anyhow::{Context, Result, ensure};
+use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io::{self, Seek, Write},
+    io::{self, BufReader, BufWriter, Seek, Write},
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -15,6 +16,8 @@ use tempfile::NamedTempFile;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Run {
     level: u32,
+    #[serde(default)]
+    records: bool,
     checksum: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -84,21 +87,74 @@ fn stage(dir: &Path) -> Result<NamedTempFile> {
         .prefix(".reroute-pending-")
         .tempfile_in(dir)?)
 }
-impl Run {
-    fn load(&self, dir: &Path) -> Result<Changes> {
-        let path = run_path(dir, &self.checksum)?;
-        ensure!(
-            digest(&mut File::open(&path)?)? == self.checksum,
-            "damaged source run"
-        );
-        Changes::load(&path)
+type Record = (Key, Option<Object>);
+type Records = Box<dyn Iterator<Item = Result<Record>>>;
+
+fn entries(changes: Changes) -> Records {
+    let rows = [
+        (Kind::Node, changes.nodes),
+        (Kind::Way, changes.ways),
+        (Kind::Relation, changes.relations),
+    ];
+    Box::new(
+        rows.into_iter()
+            .flat_map(|(kind, map)| map.into_iter().map(move |(id, o)| Ok(((kind, id), o)))),
+    )
+}
+
+// Inputs are oldest first. Hold one head per run and consume every matching
+// key together, including tombstones. An older value must never reappear.
+fn merge(inputs: Vec<Records>, mut emit: impl FnMut(Record) -> Result<()>) -> Result<()> {
+    let mut streams = inputs;
+    let mut heads = streams
+        .iter_mut()
+        .map(|stream| stream.next().transpose())
+        .collect::<Result<Vec<_>>>()?;
+    while let Some(key) = heads.iter().flatten().map(|record| record.0).min() {
+        let mut latest = None;
+        for (stream, head) in streams.iter_mut().zip(&mut heads) {
+            if head.as_ref().is_some_and(|r| r.0 == key) {
+                latest = head.take();
+                *head = stream.next().transpose()?;
+            }
+        }
+        emit(latest.context("missing merge record")?)?;
     }
-    fn write(dir: &Path, changes: &Changes, level: u32, remaining: u64) -> Result<Self> {
+    Ok(())
+}
+
+impl Run {
+    fn open(&self, dir: &Path) -> Result<Records> {
+        let mut file = File::open(run_path(dir, &self.checksum)?)?;
+        ensure!(digest(&mut file)? == self.checksum, "damaged source run");
+        if !self.records {
+            // Version 1 stored one JSON map. Convert each legacy run when first merged.
+            return Ok(entries(Changes::from_saved(file)?));
+        }
+        let input = BufReader::new(MultiGzDecoder::new(file));
+        Ok(Box::new(
+            serde_json::Deserializer::from_reader(input)
+                .into_iter::<Record>()
+                .map(|r| r.map_err(Into::into)),
+        ))
+    }
+    fn write(dir: &Path, inputs: Vec<Records>, level: u32, remaining: u64) -> Result<Self> {
         let mut tmp = stage(dir)?;
-        changes.save(BudgetWriter {
-            file: tmp.as_file_mut(),
-            remaining,
+        let mut out = BufWriter::new(GzEncoder::new(
+            BudgetWriter {
+                file: tmp.as_file_mut(),
+                remaining,
+            },
+            Compression::fast(),
+        ));
+        merge(inputs, |record| {
+            serde_json::to_writer(&mut out, &record)?;
+            out.write_all(b"\n")?;
+            Ok(())
         })?;
+        out.into_inner()
+            .map_err(io::IntoInnerError::into_error)?
+            .finish()?;
         tmp.as_file().sync_all()?;
         tmp.as_file_mut().rewind()?;
         let checksum = digest(tmp.as_file_mut())?;
@@ -111,15 +167,28 @@ impl Run {
         } else {
             tmp.persist_noclobber(path)?;
         }
-        Ok(Self { level, checksum })
+        Ok(Self {
+            level,
+            checksum,
+            records: true,
+        })
     }
 }
 impl Revision {
+    fn inputs(&self, dir: &Path) -> Result<Vec<Records>> {
+        self.runs.iter().map(|run| run.open(dir)).collect()
+    }
     fn load(&self, dir: &Path) -> Result<Changes> {
         let mut changes = Changes::default();
-        for run in &self.runs {
-            changes.merge(run.load(dir)?);
-        }
+        merge(self.inputs(dir)?, |((kind, id), o)| {
+            let map = match kind {
+                Kind::Node => &mut changes.nodes,
+                Kind::Way => &mut changes.ways,
+                Kind::Relation => &mut changes.relations,
+            };
+            map.insert(id, o);
+            Ok(())
+        })?;
         Ok(changes)
     }
 }
@@ -149,7 +218,7 @@ impl Store {
     }
     fn read(dir: &Path) -> Result<Self> {
         let store: Self = serde_json::from_reader(File::open(dir.join("source.json"))?)?;
-        ensure!(store.version == 1, "unsupported source store");
+        ensure!(matches!(store.version, 1 | 2), "unsupported source store");
         Ok(store)
     }
     fn publish(&self, dir: &Path) -> Result<()> {
@@ -263,27 +332,54 @@ impl Store {
                 "consumer {name} is still at {checkpoint}"
             );
         }
-        let mut changes = Changes::from_file(file)?;
+        let changes = Changes::from_file(file)?;
         let mut runs = store.current.runs.clone();
         let mut level = 0;
+        let mut inputs = Vec::new();
         while runs.last().is_some_and(|r| r.level == level) {
-            let mut older = runs.pop().context("missing source run")?.load(dir)?;
-            older.merge(changes);
-            changes = older;
+            inputs.push(runs.pop().context("missing source run")?.open(dir)?);
             level += 1;
         }
+        inputs.reverse();
+        inputs.push(entries(changes));
         runs.push(Run::write(
             dir,
-            &changes,
+            inputs,
             level,
             max_bytes.saturating_sub(retained),
         )?);
+        store.version = 2;
         store.previous = Some(store.current);
         store.current = Revision {
             sequence,
             digest: Some(checksum),
             runs,
         };
+        store.publish(dir)?;
+        store.collect(dir)?;
+        Ok(store)
+    }
+    /// Collapse the current overlay without advancing its sequence or displacing
+    /// the previous revision. Both revisions remain readable until publication.
+    pub fn compact(dir: &Path, max_bytes: u64) -> Result<Self> {
+        let _lock = lock(dir, true)?;
+        let mut store = Self::read(dir)?;
+        let retained = store.collect(dir)?;
+        let Some(first) = store.current.runs.first() else {
+            return Ok(store);
+        };
+        if first.records && store.current.runs.len() == 1 {
+            first.open(dir)?.try_for_each(|row| row.map(drop))?;
+            return Ok(store);
+        }
+        let run = Run::write(
+            dir,
+            store.current.inputs(dir)?,
+            first.level,
+            max_bytes.saturating_sub(retained),
+        )?;
+        store.current.runs = vec![run];
+        store.version = 2;
         store.publish(dir)?;
         store.collect(dir)?;
         Ok(store)

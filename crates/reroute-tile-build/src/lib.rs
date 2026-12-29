@@ -41,6 +41,11 @@ pub enum Command {
         /// Shared OSM index for selective basemap updates. Supply on the first run and each refresh.
         #[arg(long)]
         index: Option<PathBuf>,
+        /// Read cumulative changes from a retained source revision.
+        #[arg(long, requires_all=["sequence","index"],conflicts_with="changes")]
+        source_store: Option<PathBuf>,
+        #[arg(long, requires = "source_store")]
+        sequence: Option<u64>,
     },
     /// Decode every tile of a .pmtiles or .mbtiles archive (MLT or MVT) and print statistics.
     Inspect {
@@ -72,7 +77,7 @@ pub enum Command {
     "natural_earth", "land_cover", "timezones", "importance",
 ]))]
 pub struct BuildArgs {
-    /// Input PBF, or packed objects for an existing indexed archive.
+    /// Input PBF, ingested source directory or packed objects for indexed refreshes.
     #[arg(long)]
     osm: PathBuf,
     /// Output archive: .pmtiles (one static file) or .mbtiles (SQLite).
@@ -306,7 +311,8 @@ fn build(
     let sort_budget = sort_budget.map_or_else(
         || {
             // A missing input is reported by the build itself.
-            let input = std::fs::metadata(&osm).map_or(0, |m| m.len());
+            let input =
+                std::fs::metadata(reroute_osm::Index::data_path(&osm)).map_or(0, |m| m.len());
             let budget = default_sort_budget(input, physical_memory());
             tracing::info!(mib = budget >> 20, "sort budget");
             budget
@@ -386,8 +392,16 @@ pub fn run(command: Command) -> anyhow::Result<()> {
             args,
             changes,
             index,
+            source_store,
+            sequence,
         } => {
-            let mut overlay = reroute_tile_osm::Changes::default();
+            let mut overlay =
+                if let (Some(store), Some(seq), Some(path)) = (source_store, sequence, &index) {
+                    let source = reroute_osm::Index::open(&args.osm, path)?;
+                    reroute_osm::Store::snapshot(&store, &source, seq)?
+                } else {
+                    reroute_tile_osm::Changes::default()
+                };
             for path in changes {
                 overlay.merge(reroute_tile_osm::Changes::read(&path)?);
             }

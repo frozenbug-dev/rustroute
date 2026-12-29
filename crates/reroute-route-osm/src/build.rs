@@ -145,7 +145,33 @@ impl Import<'_> {
         Ok(())
     }
 
+    fn read_bundle(&mut self, path: &Path) -> Result<()> {
+        use reroute_osm::Kind::{Node, Relation, Way};
+        let mut index = reroute_osm::Index::bundle(path)?;
+        index.scan_objects(
+            &[Node, Way, Relation],
+            |_, page| Ok(page),
+            |page| {
+                for ((kind, id), o) in page {
+                    let tags = o.tags();
+                    match kind {
+                        Node => self.node(id, o.lat, o.lon, Tags(&tags), true)?,
+                        Way => self.way(id, o.refs.iter().copied(), Tags(&tags))?,
+                        Relation => self.relation(id, o.members(), Tags(&tags)),
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        for (i, b) in self.builder.source_sha256.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&index.source()[2 * i..2 * i + 2], 16)?;
+        }
+        Ok(())
+    }
     fn read(&mut self, path: &Path) -> Result<()> {
+        if path.is_dir() {
+            return self.read_bundle(path);
+        }
         let file = BufReader::new(
             File::open(path).with_context(|| format!("opening {}", path.display()))?,
         );

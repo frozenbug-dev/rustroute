@@ -41,8 +41,10 @@ fn encode(bytes: &[u8]) -> Result<Vec<u8>> {
         .next()
         .context("missing block")??
         .to_primitiveblock()?;
-    // Group coordinate and reference deltas separately so repeated ID and tag
-    // patterns stay adjacent even when the geometry is noisy.
+    encode_block(&block)
+}
+
+fn encode_block(block: &osmpbf::PrimitiveBlock) -> Result<Vec<u8>> {
     let mut geometry = Vec::new();
     let mut raw = Vec::new();
     let (mut id, mut lat, mut lon, mut node) = (0, 0, 0, 0);
@@ -95,7 +97,7 @@ fn encode(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(out.finish()?)
 }
 
-pub(super) fn select(bytes: &[u8], keys: &Keys) -> Result<Vec<(Key, Object)>> {
+pub(super) fn select(bytes: &[u8], keys: Option<&Keys>) -> Result<Vec<(Key, Object)>> {
     let mut raw = Vec::new();
     DeflateDecoder::new(bytes)
         .take(PAGE_LIMIT + 1)
@@ -109,7 +111,7 @@ pub(super) fn select(bytes: &[u8], keys: &Keys) -> Result<Vec<(Key, Object)>> {
     let (mut id, mut lat, mut lon, mut node) = (0, 0, 0, 0);
     while !buf.is_empty() {
         let k = unpack(advance(&mut buf, &mut id)?);
-        let wanted = keys.contains(&k);
+        let wanted = keys.is_none_or(|keys| keys.contains(&k));
         let mut o = Object {
             version: number(&mut buf)?.checked_sub(1).map(|v| v as i32),
             ..Object::default()
@@ -156,7 +158,94 @@ pub(super) fn select(bytes: &[u8], keys: &Keys) -> Result<Vec<(Key, Object)>> {
     Ok(result)
 }
 
+pub(super) struct Writer {
+    file: File,
+    rows: Vec<u8>,
+    pub(super) bounds: Option<[f64; 4]>,
+    pending: Vec<osmpbf::PrimitiveBlock>,
+}
+
+impl Writer {
+    pub(super) fn new(mut file: File) -> Result<Self> {
+        file.write_all(MAGIC)?;
+        Ok(Self {
+            file,
+            rows: Vec::new(),
+            bounds: None,
+            pending: Vec::new(),
+        })
+    }
+    pub(super) fn push(&mut self, block: osmpbf::PrimitiveBlock) -> Result<()> {
+        self.pending.push(block);
+        if self.pending.len() >= 8 {
+            self.flush()?;
+        }
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<()> {
+        let pages: Vec<_> = self.pending.par_iter().map(encode_block).collect();
+        self.pending.clear();
+        for page in pages {
+            self.append(&page?)?;
+        }
+        Ok(())
+    }
+    fn append(&mut self, page: &[u8]) -> Result<()> {
+        let span = append(&mut self.file, page)?;
+        self.rows
+            .extend_from_slice(&u32::try_from(span.len)?.to_le_bytes());
+        self.rows.extend_from_slice(&span.crc.to_le_bytes());
+        Ok(())
+    }
+    pub(super) fn finish(mut self, source: &str) -> Result<u64> {
+        self.flush()?;
+        let mut directory = source.as_bytes().to_vec();
+        directory.extend_from_slice(&serde_json::to_vec(
+            &self.bounds.map(|b| b.map(f64::to_bits)),
+        )?);
+        directory.extend_from_slice(&self.rows);
+        let footer = append(&mut self.file, &directory)?;
+        self.file.write_all(&footer.len.to_le_bytes())?;
+        self.file.write_all(&footer.crc.to_le_bytes())?;
+        self.file.sync_all()?;
+        Ok(self.file.metadata()?.len())
+    }
+}
+
 impl Index {
+    /// Stream packed pages in source order. Decode a bounded batch in parallel and
+    /// skip entire pages outside the requested kinds (especially the tile way pass).
+    pub fn scan_objects<R: Send>(
+        &mut self,
+        kinds: &[Kind],
+        map: impl Fn(u64, Vec<(Key, Object)>) -> Result<R> + Sync,
+        mut visit: impl FnMut(R) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(self.packed(), "expected packed objects");
+        let mut blocks = self.dir.blocks.iter().filter(|b| {
+            kinds.iter().any(|&kind| {
+                let (lo, hi) = b.ranges[kind as usize];
+                lo <= hi
+            })
+        });
+        loop {
+            let input = blocks
+                .by_ref()
+                .take(16)
+                .map(|b| Ok((b.span.offset + b.span.len, b.span.read(&mut self.base)?)))
+                .collect::<Result<Vec<_>>>()?;
+            if input.is_empty() {
+                return Ok(());
+            }
+            let output: Vec<_> = input
+                .into_par_iter()
+                .map(|(end, bytes)| map(end, select(&bytes, None)?))
+                .collect();
+            for page in output {
+                visit(page?)?;
+            }
+        }
+    }
     /// Convert a verified base to compressed object pages, retaining the existing index.
     pub fn pack_objects(pbf: &Path, index: &Path, target: &Path) -> Result<u64> {
         let mut idx = Self::open(pbf, index)?;
@@ -165,12 +254,9 @@ impl Index {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        let mut tmp = NamedTempFile::new_in(parent)?;
-        let out = tmp.as_file_mut();
-        out.write_all(MAGIC)?;
-        let mut directory = idx.dir.source.as_bytes().to_vec();
-        let bounds = crate::pbf::header_bounds(pbf)?;
-        directory.extend_from_slice(&serde_json::to_vec(&bounds.map(|b| b.map(f64::to_bits)))?);
+        let tmp = NamedTempFile::new_in(parent)?;
+        let mut writer = Writer::new(tmp.as_file().try_clone()?)?;
+        writer.bounds = crate::pbf::header_bounds(pbf)?;
         let mut digest = Sha256::new();
         let header = idx
             .dir
@@ -188,20 +274,14 @@ impl Index {
             }
             let pages: Vec<_> = input.into_par_iter().map(|bytes| encode(&bytes)).collect();
             for page in pages {
-                let span = append(out, &page?)?;
-                directory.extend_from_slice(&u32::try_from(span.len)?.to_le_bytes());
-                directory.extend_from_slice(&span.crc.to_le_bytes());
+                writer.append(&page?)?;
             }
         }
         ensure!(
             format!("{:x}", digest.finalize()) == idx.dir.source,
             "source checksum mismatch"
         );
-        let footer = append(out, &directory)?;
-        out.write_all(&footer.len.to_le_bytes())?;
-        out.write_all(&footer.crc.to_le_bytes())?;
-        out.sync_all()?;
-        let size = out.metadata()?.len();
+        let size = writer.finish(idx.source())?;
         tmp.persist_noclobber(target)?;
         File::open(parent)?.sync_all()?;
         Ok(size)
