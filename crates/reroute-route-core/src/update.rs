@@ -33,7 +33,7 @@ impl GraphBuilder {
         let parts = std::mem::take(&mut self.segments);
         let shapes = std::mem::take(&mut self.points);
         self.segments = Table::new_in(self.dir.as_deref())?;
-        self.segments.seed(&old.data.segments)?;
+
         self.points = Table::new_in(self.dir.as_deref())?;
         let mut replacements = HashMap::new();
         for (i, s) in parts.iter().enumerate() {
@@ -52,9 +52,28 @@ impl GraphBuilder {
             .count()
             == parts.len();
         let keep = self.retain_shapes(old, recut, shapes.len(), fixed)?;
+        let local = keep
+            && fixed
+            && classes
+                .iter()
+                .enumerate()
+                .all(|(i, &new)| new == 0 || new as usize == i);
+        if local {
+            self.segments.copy_prefix(&old.data.segments)?;
+        } else {
+            self.segments.seed(&old.data.segments)?;
+        }
+        // Only replacements that fit existing shapes and preserve class numbers
+        // can skip every unrelated segment. The fallback handles reordering.
+        let rows: Box<dyn Iterator<Item = usize>> = if local {
+            Box::new(recut.iter().flat_map(|&way| old.way_rows(way)))
+        } else {
+            Box::new(0..old.segments().len())
+        };
         // Preserve the slot of every surviving source span. Never recycle a
         // retired pair of arc IDs for another road within this update chain.
-        for s in old.segments() {
+        for i in rows {
+            let s = &old.segments()[i];
             if s.retired() {
                 self.segments.push_checked(*s)?;
                 continue;
@@ -62,12 +81,19 @@ impl GraphBuilder {
             if recut.contains(&s.span.way) {
                 if let Some(j) = replacements.remove(&(s.span.way, s.span.first)) {
                     let slot = (keep && parts[j].span.last <= s.span.last).then_some(s.offset);
-                    self.append_part(parts[j], Some(&shapes), Some(&after), &fresh_classes, slot)?;
+                    self.append_part(
+                        parts[j],
+                        Some(&shapes),
+                        Some(&after),
+                        &fresh_classes,
+                        slot,
+                        local.then_some(i),
+                    )?;
                 } else {
                     self.format = Some(crate::storage::INCREMENTAL);
                     let mut retired = Segment::zeroed();
                     retired.span.way = s.span.way;
-                    self.segments.push_checked(retired)?;
+                    self.put_segment(retired, local.then_some(i))?;
                 }
                 continue;
             }
@@ -77,11 +103,12 @@ impl GraphBuilder {
                 None,
                 &classes,
                 keep.then_some(s.offset),
+                None,
             )?;
         }
         for s in parts.iter() {
             if replacements.contains_key(&(s.span.way, s.span.first)) {
-                self.append_part(*s, Some(&shapes), Some(&after), &fresh_classes, None)?;
+                self.append_part(*s, Some(&shapes), Some(&after), &fresh_classes, None, None)?;
             }
         }
         ensure!(
@@ -99,16 +126,7 @@ impl GraphBuilder {
         graph.set_diagnostics(diagnostics);
         graph.set_restrictions(rules)?;
         graph.reuse_components(old, &slots)?;
-        // Surviving segments carry their old flags. Remove only obsolete ones.
-        for (i, s) in graph.data.segments.make_mut().iter_mut().enumerate() {
-            for reverse in [false, true] {
-                if s.starts_restriction(reverse)
-                    && !graph.turns.starts(crate::SegmentId(i as u32).arc(reverse))
-                {
-                    s.set_restriction_start(reverse, false);
-                }
-            }
-        }
+        graph.clear_old_starts(old);
         Ok(graph)
     }
 
@@ -116,8 +134,7 @@ impl GraphBuilder {
     // node order, then source way order. An isolated new component needs repartitioning.
     fn merge_vertices(&mut self, old: &Graph, changed: &HashSet<i64>) -> Result<Vec<VertexId>> {
         let fresh = std::mem::take(&mut self.vertices);
-        let mut pending: HashMap<_, _> =
-            fresh.iter().enumerate().map(|(i, v)| (v.node, i)).collect();
+        let pending: HashMap<_, _> = fresh.iter().enumerate().map(|(i, v)| (v.node, i)).collect();
         ensure!(pending.len() == fresh.len(), "duplicate updated junction");
         let mut cells = vec![u32::MAX; fresh.len()];
         for (i, v) in fresh.iter().enumerate() {
@@ -152,22 +169,35 @@ impl GraphBuilder {
             extra.sort_unstable_by_key(|&i| (cells[i], i));
         }
         self.vertices = Table::new_in(self.dir.as_deref())?;
-        self.vertices.seed(&old.data.vertices)?;
+        // A vertex that is already indexed keeps its slot. Only touching affected
+        // IDs avoids walking and comparing every junction during a local update.
+        if extra.is_empty()
+            && let Some(mapped) = old.data.vertices.share_mapping()
+        {
+            self.vertices = mapped;
+        } else {
+            self.vertices.copy_prefix(&old.data.vertices)?;
+        }
         let mut after = vec![VertexId(0); fresh.len()];
-        for v in old.vertices() {
-            if v.retired() {
-                self.vertices.push_checked(*v)?;
-            } else if let Some(i) = pending.remove(&v.node) {
-                after[i] = self.placed(fresh[i], v.cell)?;
-            } else if changed.contains(&v.node) {
+        for &node in changed {
+            if !pending.contains_key(&node)
+                && let Some(id) = old.junction(node)
+            {
                 self.format = Some(crate::storage::INCREMENTAL);
-                self.vertices.push_checked(crate::Vertex {
-                    node: v.node,
+                self.vertices.edit()?[id.0 as usize] = crate::Vertex {
+                    node,
                     pass: 128,
                     ..crate::Vertex::zeroed()
-                })?;
-            } else {
-                self.vertices.push_checked(*v)?;
+                };
+            }
+        }
+        for (i, &v) in fresh.iter().enumerate() {
+            if let Some(id) = old.junction(v.node) {
+                after[i] = id;
+                self.vertices.edit()?[id.0 as usize] = crate::Vertex {
+                    cell: old.vertices()[id.0 as usize].cell,
+                    ..v
+                };
             }
         }
         for i in extra {
@@ -301,6 +331,7 @@ impl GraphBuilder {
         ids: Option<&[VertexId]>,
         classes: &[u32],
         slot: Option<u32>,
+        replace: Option<usize>,
     ) -> Result<()> {
         s.class = classes[s.class as usize];
         if let Some(ids) = ids {
@@ -314,7 +345,7 @@ impl GraphBuilder {
         );
         let start = s.offset as usize;
         let end = start + (s.span.last - s.span.first) as usize;
-        crate::capacity("segment", self.segments.len(), self.limits.segments)?;
+
         if let Some(slot) = slot {
             let at = slot as usize;
             // The retained table already holds every unaffected segment.
@@ -336,11 +367,34 @@ impl GraphBuilder {
         if let Some(shapes) = shapes {
             s.set_headings(&shapes[start..=end]);
         }
-        self.segments.push_checked(s)
+        self.put_segment(s, replace)
+    }
+
+    fn put_segment(&mut self, s: Segment, replace: Option<usize>) -> Result<()> {
+        if let Some(i) = replace {
+            self.segments.make_mut()[i] = s;
+            Ok(())
+        } else {
+            crate::capacity("segment", self.segments.len(), self.limits.segments)?;
+            self.segments.push_checked(s)
+        }
     }
 }
 
 impl Graph {
+    fn clear_old_starts(&mut self, old: &Graph) {
+        // Surviving segments carry their old flags. Remove only obsolete ones.
+        for rule in &old.rules {
+            let arc = rule.arcs[0];
+            if !self.turns.starts(arc) {
+                let slot = arc.segment().0 as usize;
+                if self.segments()[slot].starts_restriction(arc.reverse()) {
+                    self.data.segments.make_mut()[slot].set_restriction_start(arc.reverse(), false);
+                }
+            }
+        }
+    }
+
     /// Apply replacements whose source node lists have already been checked by
     /// the importer. Return false without modifying the graph for other edits.
     pub fn patch_speed_limits(

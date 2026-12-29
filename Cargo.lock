@@ -1727,6 +1727,7 @@ dependencies = [
  "reroute-tile-sort",
  "reroute-tile-sources",
  "reroute-tile-streets",
+ "serde_json",
  "tempfile",
  "tracing",
  "twox-hash",

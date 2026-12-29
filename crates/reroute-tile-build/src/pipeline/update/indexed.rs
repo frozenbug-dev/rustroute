@@ -74,7 +74,7 @@ pub(super) fn run<P: Profile>(
     };
     if initial {
         let store = FeatureStore::create(&work.join("features"), config.store)?;
-        read_sources(renderer, config, &store, work)?;
+        read_sources(renderer, config, &store, work, super::Network::All)?;
         let metadata = archive_info(
             renderer.profile.name(),
             layers,

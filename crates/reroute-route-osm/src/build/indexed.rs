@@ -50,7 +50,8 @@ impl Patch {
         .objects(&edits)?;
         // Rejoin incomplete extracts so a missing reference on an edited road
         // still fails before publication.
-        if previous.diagnostics().missing_refs == 0
+        if self.dirty.is_empty()
+            && previous.diagnostics().missing_refs == 0
             && let Some(edits) = speed_edits(&old, &batch)
             && previous.patch_speed_limits(&edits)?
         {
@@ -78,29 +79,78 @@ impl Patch {
             .filter(|(k, _)| *k == Kind::Way)
             .collect();
         candidates.extend(self.recut.iter().map(|&id| (Kind::Way, id)));
-        let roads = snapshot.objects(&candidates)?;
-        for (&(_, id), w) in &roads {
-            self.way(import, id, w.refs.iter().copied(), Tags(&w.tags()))?;
+        let mut roads = Keys::new();
+        // Keep way order stable across page layouts and bound decoded payloads.
+        while !candidates.is_empty() {
+            let keys = std::iter::from_fn(|| candidates.pop_first())
+                .take(4096)
+                .collect();
+            for (key @ (_, id), w) in snapshot.objects(&keys)? {
+                roads.insert(key);
+                self.way(import, id, w.refs.iter().copied(), Tags(&w.tags()))?;
+            }
         }
-        let needed = self.needed.iter().map(|&id| (Kind::Node, id)).collect();
-        for ((_, id), n) in snapshot.objects(&needed)? {
-            import.node(id, n.lat, n.lon, Tags(&n.tags()), true)?;
+        let mut needed: Keys = self.needed.iter().map(|&id| (Kind::Node, id)).collect();
+        while !needed.is_empty() {
+            let keys = std::iter::from_fn(|| needed.pop_first())
+                .take(16384)
+                .collect();
+            for ((_, id), n) in snapshot.objects(&keys)? {
+                import.node(id, n.lat, n.lon, Tags(&n.tags()), true)?;
+            }
         }
+        self.rules(idx, changes, &roads, import)?;
+        tracing::info!(
+            blocks = idx.blocks_read,
+            bytes = idx.bytes_read,
+            "read indexed source"
+        );
+        Ok(false)
+    }
+    fn rules(
+        &self,
+        idx: &mut Index,
+        changes: &dyn reroute_osm::Overlay,
+        roads: &Keys,
+        import: &mut Import<'_>,
+    ) -> Result<()> {
         // These rules are re-resolved against the spliced graph, including unchanged roads.
         let mut context = idx.context(RULES)?;
-        for row in changes.records()? {
-            let ((kind, id), _) = row?;
+        let mut extras = Vec::new();
+        let mut collect = |(key @ (kind, id), object): reroute_osm::Record| {
             match kind {
                 Kind::Node => context.nodes.remove(&id),
                 Kind::Way => context.ways.remove(&id),
                 Kind::Relation => context.relations.remove(&id),
             };
+            if let Some(o) = object {
+                let relevant = match kind {
+                    Kind::Node => o
+                        .tags
+                        .iter()
+                        .any(|(k, v)| k.ends_with(":conditional") || v == "delivery"),
+                    Kind::Way => o.tags.keys().any(|k| k.ends_with(":conditional")),
+                    Kind::Relation => o.tags.get("type").is_some_and(|v| {
+                        matches!(v.as_str(), "restriction" | "connectivity")
+                            || v.starts_with("restriction:")
+                    }),
+                };
+                if relevant {
+                    extras.push((key, o));
+                }
+            }
+        };
+        if let Some(reader) = changes.indexed() {
+            reader.fingerprint_with(idx.source(), collect)?;
+        } else {
+            for row in changes.records()? {
+                collect(row?);
+            }
         }
-        let base = context.entries().map(|(key, o)| Ok((key, o.cloned())));
-        for row in base.chain(changes.records()?) {
-            let ((kind, id), Some(o)) = row? else {
-                continue;
-            };
+        let base = context
+            .entries()
+            .filter_map(|(key, o)| o.map(|obj| (key, obj)));
+        for ((kind, id), o) in base.chain(extras.iter().map(|(key, obj)| (*key, obj))) {
             let pairs = o.tags();
             let tags = Tags(&pairs);
             match kind {
@@ -108,7 +158,7 @@ impl Patch {
                     import.node(id, o.lat, o.lon, tags, false)?;
                 }
                 Kind::Way
-                    if !roads.contains_key(&(kind, id))
+                    if !roads.contains(&(kind, id))
                         && (tags.get("highway").is_some() || tags.ferry())
                         && tags.conditional() =>
                 {
@@ -118,12 +168,7 @@ impl Patch {
                 _ => {}
             }
         }
-        tracing::info!(
-            blocks = idx.blocks_read,
-            bytes = idx.bytes_read,
-            "read indexed source"
-        );
-        Ok(false)
+        Ok(())
     }
 }
 

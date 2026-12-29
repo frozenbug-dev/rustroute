@@ -68,8 +68,7 @@ pub(crate) fn read<P: Profile>(
         },
     )
     .with_context(|| format!("reading nodes from {}", source.path.display()))?;
-    let nodes = pass1.nodes;
-    let mut relations = pass1.relations;
+    let (nodes, mut relations) = (pass1.nodes, pass1.relations);
     let mut connectivity = reroute_tile_streets::Connectivity::default();
     if let Some(ext) = ext {
         ext.nodes_read(pass1.results);
@@ -108,6 +107,8 @@ pub(crate) fn read<P: Profile>(
         .into_iter()
         .collect::<std::io::Result<Vec<_>>>()
         .context("writing member ways")?;
+    // Membership lookups end with the way pass. Reclaim the flat index before joining polygons.
+    drop(index);
     let members = member_writer.finish().context("mapping member ways")?;
     info!(features = store.len() - before, member_ways = members.len(), elapsed = ?t.elapsed(), "pass 2: ways");
 
@@ -142,7 +143,7 @@ pub(crate) fn read<P: Profile>(
     let bounds = nodes.bounds();
     if let Some(ext) = streets {
         // The street stage needs neither: free their memory and page cache first.
-        drop((areas, index));
+        drop(areas);
         drop((members, nodes, relations));
         ext.finish(blocks, store, &connectivity)?;
     }

@@ -276,7 +276,7 @@ pub fn update_with_index(
         base,
         previous,
         History::Local(changes),
-        batch,
+        (batch, HashSet::new()),
         options,
     )
 }
@@ -297,7 +297,57 @@ pub fn update_shared(
         base,
         previous,
         History::Shared(&readers.0, &readers.1),
-        batch,
+        (batch, HashSet::new()),
+        options,
+    )
+}
+
+/// Derive road dependencies from the exact batch already checked by the source store.
+/// Node payloads come from the pinned reader, so even a mass move needs only node IDs.
+pub fn update_shared_file(
+    path: &Path,
+    index: &Path,
+    base: &str,
+    previous: Graph,
+    readers: &(reroute_osm::Reader, reroute_osm::Reader),
+    file: File,
+    options: &BuildOptions<'_>,
+) -> Result<Graph> {
+    use reroute_osm::Kind;
+    let mut dirty = HashSet::new();
+    let mut batch = Changes::default();
+    Changes::stream(file, |((kind, id), mut object), _| {
+        match kind {
+            Kind::Node => {
+                dirty.insert(id);
+            }
+            Kind::Way => {
+                if (!dirty.is_empty() || !batch.relations.is_empty())
+                    && let Some(o) = &mut object
+                {
+                    o.tags.clear();
+                }
+                batch.ways.insert(id, object);
+            }
+            Kind::Relation => {
+                if let Some(o) = &mut object {
+                    o.tags.clear();
+                    o.members
+                        .retain(|(role, kind, _)| role == "via" && kind == "node");
+                    o.members.shrink_to_fit();
+                }
+                batch.relations.insert(id, object);
+            }
+        }
+        Ok(())
+    })?;
+    update_history(
+        path,
+        Some(index),
+        base,
+        previous,
+        History::Shared(&readers.0, &readers.1),
+        (batch, dirty),
         options,
     )
 }
@@ -308,7 +358,7 @@ fn update_history(
     base: &str,
     mut previous: Graph,
     mut changes: History<'_>,
-    batch: Changes,
+    (batch, dirty): (Changes, HashSet<i64>),
     options: &BuildOptions<'_>,
 ) -> Result<Graph> {
     ensure!(
@@ -317,7 +367,7 @@ fn update_history(
     );
     changes.verify(base, &previous.source_sha256())?;
     let mut patch = Patch {
-        dirty: HashSet::new(),
+        dirty,
         blocks: Blocks::default(),
         recut: batch.ways.keys().copied().collect(),
         needed: HashSet::new(),

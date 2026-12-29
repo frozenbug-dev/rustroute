@@ -65,9 +65,21 @@ When you pass change files directly with `--changes`, the reader keeps the lates
 reroute tile update --osm data/in/monaco-new.osm.pbf -o data/out/live.mbtiles
 ```
 
+## Follow a shared snapshot with street and indoor layers
+
+Initialize the archive with the same ingested directory and source store as routing. Repeat with the next retained sequence after applying a change.
+
+```sh
+reroute tile update --osm data/out/monaco-base --index data/out/monaco-base/base.idx \
+  --source-store data/out/monaco-state --sequence 100 --streets --indoor \
+  -o data/out/detail.mbtiles
+```
+
+With either extension, the index identifies the base and the renderer uses group fingerprints. An identical shared snapshot with unchanged settings and inputs skips the scan. When the snapshot changes, the renderer still scans the packed source, joins indoor features to nearby buildings and assembles the street network. It hashes the buffered road segments, crossings, signals, bridge heights, carriageway shifts and lane connections before drawing lanes. Only changed groups need detailed street geometry on the second pass. Indoor features outside the changed tiles can still contribute floors to a building inside one.
+
 ## Plan for disk and memory
 
-In fingerprint mode, the first pass renders all sources and hashes the features going into each group of 64 consecutive tile IDs. This catches changes to neighboring tiles, including features that moved or disappeared. If all groups match, the database stays untouched. The fingerprints are 128-bit non-cryptographic checksums. As with other hash-based comparisons, a collision could hide a change.
+In fingerprint mode, the first pass renders all sources and hashes the features going into each group of 64 consecutive tile IDs. This catches changes to neighboring tiles, including features that moved or disappeared. If all groups match, tile payloads stay untouched. A new source revision can still advance the saved snapshot. The fingerprints are 128-bit non-cryptographic checksums. As with other hash-based comparisons, a collision could hide a change.
 
 When groups differ, the renderer runs again. Only features for changed groups enter the final sort and encoder. The writer compares stored bytes, deletes empty tiles and updates only changed payloads and index rows in one SQLite transaction. SQLite reuses freed pages. You can compare the actual tile bytes with a fresh build even though the two database files have different page layouts.
 

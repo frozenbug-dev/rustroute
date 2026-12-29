@@ -232,6 +232,8 @@ pub(super) fn open(run: &super::Run, dir: &Path) -> Result<Records> {
 #[derive(Debug, Default)]
 pub struct Reader {
     files: Vec<RunFile>,
+    identity: Option<[u8; 32]>,
+    cached: std::sync::OnceLock<(String, [u8; 32])>,
 }
 
 impl Reader {
@@ -240,7 +242,16 @@ impl Reader {
         for run in &revision.runs {
             files.push(RunFile::pin(dir, run)?);
         }
-        Ok(Self { files })
+        let mut hash = Sha256::new();
+        for run in &revision.runs {
+            hash.update(run.checksum.as_bytes());
+            hash.update([u8::from(run.records)]);
+        }
+        Ok(Self {
+            files,
+            identity: Some(hash.finalize().into()),
+            ..Self::default()
+        })
     }
     /// Read a compressed, ordered record stream saved by the tile updater.
     pub fn from_records(mut file: File) -> Result<Self> {
@@ -250,6 +261,7 @@ impl Reader {
         let _ = super::MultiGzDecoder::new(&mut file).read(&mut first)?;
         Ok(Self {
             files: vec![RunFile::new(file, first[0] != b'{')?],
+            ..Self::default()
         })
     }
     pub fn from_pages(
@@ -264,6 +276,7 @@ impl Reader {
                 pages: pages.into(),
                 records: true,
             }],
+            ..Self::default()
         })
     }
     pub fn save(overlay: &dyn Overlay, mut writer: impl Write) -> Result<()> {
@@ -309,8 +322,45 @@ impl Reader {
         }
         Ok(edits)
     }
+    /// Bind an already computed graph fingerprint to this exact ordered set of immutable runs.
+    pub fn proof(&self, base: &str, graph: &str) -> Option<String> {
+        let mut h = Sha256::new();
+        h.update(self.identity?);
+        h.update(base);
+        h.update(graph);
+        Some(format!("{:x}", h.finalize()))
+    }
+    /// A compacted or replaced run invalidates the shortcut and falls back to canonical hashing.
+    pub fn reuse(&self, base: &str, graph: &str, proof: &str) -> Result<()> {
+        if self.proof(base, graph).as_deref() == Some(proof) {
+            ensure!(
+                graph.len() == 64 && graph.is_ascii(),
+                "invalid source fingerprint"
+            );
+            let mut hash = [0; 32];
+            for (i, b) in hash.iter_mut().enumerate() {
+                *b = u8::from_str_radix(&graph[2 * i..2 * i + 2], 16)?;
+            }
+            let _ = self.cached.set((base.to_owned(), hash));
+        }
+        Ok(())
+    }
     /// Reproduce the canonical Changes JSON hashed by graph publication.
     pub fn fingerprint(&self, base: &str) -> Result<[u8; 32]> {
+        if let Some((source, hash)) = self.cached.get()
+            && source == base
+        {
+            return Ok(*hash);
+        }
+        self.fingerprint_with(base, |_| {})
+    }
+
+    /// Collect global routing rules during the canonical fingerprint pass.
+    pub fn fingerprint_with(
+        &self,
+        base: &str,
+        mut visit: impl FnMut(super::Record),
+    ) -> Result<[u8; 32]> {
         let mut hash = Sha256::new();
         hash.update(base);
         let mut rows = self.records()?;
@@ -330,12 +380,15 @@ impl Reader {
                 comma = true;
                 write!(hash, "\"{id}\":")?;
                 serde_json::to_writer(&mut hash, &o)?;
+                visit(((kind, id), o));
                 head = rows.next().transpose()?;
             }
         }
         ensure!(head.is_none(), "unordered source records");
         hash.update(b"}}");
-        Ok(hash.finalize().into())
+        let result = hash.finalize().into();
+        let _ = self.cached.set((base.to_owned(), result));
+        Ok(result)
     }
 }
 impl Reader {

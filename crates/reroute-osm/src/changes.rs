@@ -153,19 +153,46 @@ impl Changes {
     }
 
     pub fn from_file(input: File) -> Result<Self> {
+        let mut changes = Self::default();
+        Self::stream(input, |((kind, id), object), version| {
+            let map = match kind {
+                crate::Kind::Node => &mut changes.nodes,
+                crate::Kind::Way => &mut changes.ways,
+                crate::Kind::Relation => &mut changes.relations,
+            };
+            if let (Some(next), Some(Some(last))) = (version, map.get(&id)) {
+                ensure!(
+                    last.version.is_none_or(|v| v < next),
+                    "stale object version"
+                );
+            }
+            map.insert(id, object);
+            Ok(())
+        })?;
+        Ok(changes)
+    }
+
+    /// Stream a verified batch to consumers that only need its dependency keys.
+    pub fn stream(
+        input: File,
+        emit: impl FnMut(crate::Record, Option<i32>) -> Result<()>,
+    ) -> Result<()> {
         let mut file = BufReader::new(input);
         if file.fill_buf()?.starts_with(&[31, 139]) {
-            Self::parse(BufReader::new(MultiGzDecoder::new(file)))
+            Self::parse(BufReader::new(MultiGzDecoder::new(file)), emit)
         } else {
-            Self::parse(file)
+            Self::parse(file, emit)
         }
     }
 
-    fn parse(input: impl BufRead) -> Result<Self> {
+    fn parse(
+        input: impl BufRead,
+        mut emit: impl FnMut(crate::Record, Option<i32>) -> Result<()>,
+    ) -> Result<()> {
         let mut xml = Reader::from_reader(input);
         xml.config_mut().expand_empty_elements = true;
         xml.config_mut().trim_text(true);
-        let mut changes = Self::default();
+
         let mut stack = Vec::<String>::new();
         let mut buf = Vec::new();
         let mut seen = false;
@@ -207,25 +234,23 @@ impl Changes {
                 }
                 Event::End(e) => {
                     if stack.len() == 3 {
-                        let map = match e.name().as_ref() {
-                            "node" => &mut changes.nodes,
-                            "way" => &mut changes.ways,
-                            _ => &mut changes.relations,
+                        let kind = match e.name().as_ref() {
+                            "node" => crate::Kind::Node,
+                            "way" => crate::Kind::Way,
+                            _ => crate::Kind::Relation,
                         };
                         ensure!(
                             stack[1] == "delete" || stack[2] != "way" || object.refs.len() >= 2,
                             "way {id} needs its complete node list"
                         );
-                        if let (Some(next), Some(Some(last))) = (object.version, map.get(&id)) {
-                            ensure!(
-                                last.version.is_none_or(|v| v < next),
-                                "stale object version"
-                            );
-                        }
-                        map.insert(
-                            id,
-                            (stack[1] != "delete").then(|| std::mem::take(&mut object)),
-                        );
+                        let version = object.version;
+                        emit(
+                            (
+                                (kind, id),
+                                (stack[1] != "delete").then(|| std::mem::take(&mut object)),
+                            ),
+                            version,
+                        )?;
                     }
                     stack.pop().context("unexpected closing tag")?;
                 }
@@ -236,7 +261,7 @@ impl Changes {
             buf.clear();
         }
         ensure!(seen && stack.is_empty(), "incomplete osmChange document");
-        Ok(changes)
+        Ok(())
     }
 
     pub fn merge(&mut self, next: Self) {

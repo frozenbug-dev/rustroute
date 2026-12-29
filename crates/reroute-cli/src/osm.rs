@@ -51,6 +51,9 @@ pub(super) enum Command {
     /// Merge current replication runs without moving the sequence or checkpoints.
     Compact {
         store: PathBuf,
+        /// Checkpoint only this bucket from osm status, keeping it outside future automatic merges.
+        #[arg(long)]
+        bucket: Option<i64>,
         /// Maximum retained plus staged compressed run bytes in MiB.
         #[arg(long)]
         max_mib: Option<u64>,
@@ -146,9 +149,14 @@ pub(super) fn run(command: Command) -> Result<()> {
             &change,
             max_mib.map_or(u64::MAX, |m| m.saturating_mul(1 << 20)),
         )?)?,
-        Command::Compact { store, max_mib } => serde_json::to_value(Store::compact(
+        Command::Compact {
+            store,
+            max_mib,
+            bucket,
+        } => serde_json::to_value(Store::compact_partition(
             &store,
             max_mib.map_or(u64::MAX, |m| m.saturating_mul(1 << 20)),
+            bucket,
         )?)?,
         Command::Checkpoint {
             store,

@@ -22,7 +22,28 @@ use super::{
 
 /// Grouping amortizes each 16-byte digest over up to 64 neighboring tiles.
 const WIDTH: u64 = 64;
-type Shards = [Mutex<HashMap<u32, u128>>; 256];
+pub(crate) type Shards = [Mutex<HashMap<u32, u128>>; 256];
+
+/// Hash the complete network input before deriving expensive lane geometry.
+pub(crate) enum Network {
+    All,
+    Scan(Arc<Shards>, bool),
+    Changed(Arc<Groups>),
+}
+
+impl Network {
+    pub(crate) fn wants(&self, tile: TileCoord, digest: impl FnOnce() -> u128) -> bool {
+        let key = reroute_tile_sort::pack_key(tile.tile_id(), 255, 0);
+        match self {
+            Self::All => true,
+            Self::Scan(shards, initial) => {
+                collect(shards, key, 1 << 63, &digest().to_le_bytes());
+                *initial
+            }
+            Self::Changed(groups) => groups.contains_key(&group(key)),
+        }
+    }
+}
 
 fn group(key: u64) -> u32 {
     (key_tile_id(key) / WIDTH) as u32
@@ -68,10 +89,43 @@ pub(crate) fn update<P: Profile>(profile: &P, config: &BuildConfig) -> Result<()
         selected: None,
     };
     if let Some(index) = &config.index {
-        return indexed::run(&renderer, config, index, work.path(), initial, &inputs);
+        if config.layers.streets() || config.layers.indoor() {
+            let base = reroute_osm::Index::open(&config.osm, index)?;
+            ensure!(
+                !base.packed()
+                    || config.osm.is_dir()
+                        && (index == &config.osm.join("base.idx")
+                            || base.source() == reroute_osm::Index::bundle(&config.osm)?.source()),
+                "detailed updates need the ingested directory or original PBF"
+            );
+        } else {
+            return indexed::run(&renderer, config, index, work.path(), initial, &inputs);
+        }
+    }
+    update_groups(&renderer, config, &work, initial, &inputs)
+}
+
+fn update_groups<P: Profile>(
+    renderer: &Renderer<'_, P>,
+    config: &BuildConfig,
+    work: &tempfile::TempDir,
+    initial: bool,
+    inputs: &str,
+) -> Result<()> {
+    let profile = renderer.profile;
+    let proof = config
+        .reader
+        .as_ref()
+        .and_then(|reader| reader.proof(inputs, &settings::<P>(config, [0.; 4], None)));
+    if !initial
+        && let Some(token) = &proof
+        && Update::matches_revision(&config.output, token)?
+    {
+        info!("unchanged detailed source revision");
+        return Ok(());
     }
     let scan = tempfile::tempdir_in(work.path())?;
-    let (store, mut groups, bounds) = scan_groups(&renderer, config, scan.path(), initial)?;
+    let (store, mut groups, bounds) = scan_groups(renderer, config, scan.path(), initial)?;
     let attribution = attribution(config)?;
     let settings = settings::<P>(config, bounds, attribution.as_deref());
     let coverage = Coverage::for_build(bounds, config.whole_world());
@@ -114,6 +168,9 @@ pub(crate) fn update<P: Profile>(profile: &P, config: &BuildConfig) -> Result<()
             |tile, data, _| sink.add(tile, data),
         )?;
         unchanged_inputs()?;
+        if let Some(token) = &proof {
+            sink.set_revision(token)?;
+        }
         sink.finish()?;
         info!(
             tiles,
@@ -132,11 +189,16 @@ pub(crate) fn update<P: Profile>(profile: &P, config: &BuildConfig) -> Result<()
     )?;
     info!(groups = groups.len(), "changed tile groups");
     if groups.is_empty() {
-        return unchanged_inputs();
+        unchanged_inputs()?;
+        if proof.is_some() {
+            db.set_revision(proof.as_deref())?;
+            db.finish(&groups)?;
+        }
+        return Ok(());
     }
     let groups = Arc::new(groups);
     let encoded = refresh(
-        &renderer,
+        renderer,
         config,
         &encoder,
         &coverage,
@@ -145,6 +207,7 @@ pub(crate) fn update<P: Profile>(profile: &P, config: &BuildConfig) -> Result<()
         &groups,
     )?;
     unchanged_inputs()?;
+    db.set_revision(proof.as_deref())?;
     let changed = db.finish(&groups)?;
     info!(encoded, changed, "committed tile update");
     Ok(())
@@ -163,7 +226,38 @@ fn refresh<P: Profile>(
     let store = FeatureStore::create(&work.join("features"), config.store)?
         .filter(move |key, _, _| dirty.contains_key(&group(key)));
     if groups.values().any(Option::is_some) {
-        read_sources(renderer, config, &store, work)?;
+        // Share one coordinate set across layers. Fall back to the streaming
+        // writer filter for large edits to bound the expanded coordinate set.
+        let mut selection = super::Selection::new();
+        let selected = if groups.len() <= 4096 {
+            for (&id, hash) in groups.iter() {
+                if hash.is_none() {
+                    continue;
+                }
+                let start = u64::from(id) * WIDTH;
+                for i in start..start + WIDTH {
+                    let tile = TileCoord::from_tile_id(i);
+                    selection
+                        .entry((tile.z, u8::MAX))
+                        .or_default()
+                        .insert((tile.x, tile.y));
+                }
+            }
+            Some(&selection)
+        } else {
+            None
+        };
+        let local = Renderer {
+            selected,
+            ..*renderer
+        };
+        read_sources(
+            &local,
+            config,
+            &store,
+            work,
+            Network::Changed(groups.clone()),
+        )?;
     }
     let mut ids = groups
         .keys()
@@ -203,13 +297,27 @@ fn scan_groups<P: Profile>(
 ) -> Result<(FeatureStore, Groups, [f64; 4])> {
     let shards: Arc<Shards> = Arc::new(std::array::from_fn(|_| Mutex::default()));
     let hashes = shards.clone();
+    let first = renderer.profile.layers().len();
+    let streets = config.layers.streets();
     let store = FeatureStore::create(&dir.join("features"), config.store)?.filter(
         move |key, source, data| {
-            collect(&hashes, key, source, data);
+            // Derived records are already covered by the network input digest.
+            if !streets
+                || source < 1 << 63
+                || usize::from(reroute_tile_sort::key_layer(key)) < first
+            {
+                collect(&hashes, key, source, data);
+            }
             initial
         },
     );
-    let bounds = read_sources(renderer, config, &store, dir)?;
+    let bounds = read_sources(
+        renderer,
+        config,
+        &store,
+        dir,
+        Network::Scan(shards.clone(), initial),
+    )?;
     let groups = drain(&shards);
     Ok((store, groups, bounds))
 }

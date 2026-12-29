@@ -114,6 +114,36 @@ pub struct Index {
     pub bytes_read: u64,
     pub blocks_read: u64,
     cache: VecDeque<(u64, osmpbf::PrimitiveBlock)>,
+    decoded: Decoded,
+}
+
+/// Inflated object streams avoid re-reading shared geometry during dependency
+/// expansion. Keep serialized records rather than allocating all the tags.
+#[derive(Debug, Default)]
+struct Decoded {
+    entries: VecDeque<(u64, Vec<u8>)>,
+    bytes: usize,
+}
+impl Decoded {
+    fn take(&mut self, offset: u64) -> Option<Vec<u8>> {
+        let i = self.entries.iter().position(|(id, _)| *id == offset)?;
+        let (_, v) = self.entries.remove(i)?;
+        self.bytes -= v.capacity();
+        Some(v)
+    }
+    fn put(&mut self, offset: u64, v: Vec<u8>) {
+        const LIMIT: usize = 32 << 20;
+        if v.capacity() > LIMIT {
+            return;
+        }
+        while self.bytes + v.capacity() > LIMIT || self.entries.len() >= 256 {
+            if let Some((_, old)) = self.entries.pop_front() {
+                self.bytes -= old.capacity();
+            }
+        }
+        self.bytes += v.capacity();
+        self.entries.push_back((offset, v));
+    }
 }
 
 #[derive(Default)]
@@ -471,6 +501,7 @@ impl Index {
             bytes_read: 0,
             blocks_read: 0,
             cache: VecDeque::new(),
+            decoded: Decoded::default(),
         })
     }
     /// Whether reads use packed object pages instead of PBF blobs.
@@ -492,6 +523,7 @@ impl Index {
         ))?)
     }
     pub fn verify(&mut self) -> Result<()> {
+        self.decoded = Decoded::default();
         if self.packed() {
             for block in &self.dir.blocks {
                 block.span.read(&mut self.base)?;
@@ -518,6 +550,9 @@ impl Index {
         keys: &Keys,
         mut visit: impl FnMut(Key, super::Object) -> Result<()>,
     ) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
         // Preserve the decoded cache when the whole extract fits or the query is tiny.
         if self.use_cache(keys) {
             for (key, object) in self.cached_objects(keys)? {
@@ -530,6 +565,7 @@ impl Index {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(rayon::current_num_threads().min(4))
             .build()?;
+        let packed = self.packed();
         let mut blocks = self
             .dir
             .blocks
@@ -538,10 +574,14 @@ impl Index {
         loop {
             let mut batch = Vec::new();
             for block in blocks.by_ref().take(16) {
+                if packed && let Some(raw) = self.decoded.take(block.span.offset) {
+                    batch.push((block, raw, true));
+                    continue;
+                }
                 let bytes = block.span.read(&mut self.base)?;
                 self.bytes_read += block.span.len;
                 self.blocks_read += 1;
-                batch.push((block, bytes));
+                batch.push((block, bytes, false));
             }
             if batch.is_empty() {
                 return Ok(());
@@ -549,17 +589,30 @@ impl Index {
             let results: Vec<_> = pool.install(|| {
                 batch
                     .into_par_iter()
-                    .map(|(block, bytes)| {
-                        if self.packed() {
-                            objects::select(&bytes, Some(keys))
+                    .map(|(block, bytes, hit)| -> Result<_> {
+                        if packed {
+                            let raw = if hit {
+                                bytes
+                            } else {
+                                objects::inflate(&bytes)?
+                            };
+                            let rows = objects::select_raw(&raw, Some(keys))?;
+                            Ok((
+                                rows,
+                                (raw.capacity() <= 4 << 20).then_some((block.span.offset, raw)),
+                            ))
                         } else {
-                            block.select(keys, &bytes)
+                            Ok((block.select(keys, &bytes)?, None))
                         }
                     })
                     .collect()
             });
             for result in results {
-                for (key, object) in result? {
+                let (rows, cache) = result?;
+                if let Some((offset, raw)) = cache {
+                    self.decoded.put(offset, raw);
+                }
+                for (key, object) in rows {
                     visit(key, object)?;
                 }
             }

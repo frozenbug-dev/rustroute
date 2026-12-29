@@ -39,7 +39,22 @@ pub(super) fn share(conn: &Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
+fn revision(conn: &Connection, proof: Option<&str>) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS reroute_revision(proof TEXT); DELETE FROM reroute_revision;",
+    )?;
+    if let Some(proof) = proof {
+        conn.execute("INSERT INTO reroute_revision VALUES (?)", [proof])?;
+    }
+    Ok(())
+}
+
 impl MbTilesSink {
+    /// Record the source snapshot in the same transaction as the first tiles.
+    pub fn set_revision(&self, proof: &str) -> Result<()> {
+        revision(&self.conn, Some(proof))
+    }
+
     /// Install the initial index in the same transaction as the tiles.
     pub fn create_indexed(
         path: &Path,
@@ -72,6 +87,24 @@ pub struct Update {
 }
 
 impl Update {
+    /// An exact snapshot match lets detailed updates avoid the geometry scan.
+    pub fn matches_revision(path: &Path, proof: &str) -> Result<bool> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        if !conn.table_exists(None, "reroute_revision")? {
+            return Ok(false);
+        }
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM reroute_revision WHERE proof=?)",
+            [proof],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Replace or invalidate the source proof atomically with edited tiles.
+    pub fn set_revision(&self, proof: Option<&str>) -> Result<()> {
+        revision(&self.conn, proof)
+    }
+
     /// Lock the revision before reading the index and discard unchanged groups.
     pub fn open(path: &Path, settings: &str, gzip: bool, groups: &mut Groups) -> Result<Self> {
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;

@@ -1,7 +1,7 @@
 //! The build pipeline: read → profile → render → sort → encode → write.
 
 mod update;
-pub(crate) use update::update;
+pub(crate) use update::{Network, update};
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -269,8 +269,13 @@ impl<'p, P: Profile> Renderer<'p, P> {
             let level = self.interiors.and_then(|_| Interiors::holds(feature.layer));
             for z in feature.min_zoom.max(self.min_zoom)..=feature.max_zoom.min(self.max_zoom) {
                 let selected = match self.selected {
+                    // Even distant pieces contribute floors to the same building.
+                    Some(_) if level.is_some() => None,
                     Some(selection) => {
-                        let Some(tiles) = selection.get(&(z, feature.layer.0)) else {
+                        let Some(tiles) = selection
+                            .get(&(z, feature.layer.0))
+                            .or_else(|| selection.get(&(z, u8::MAX)))
+                        else {
                             continue;
                         };
                         Some(tiles)
@@ -587,7 +592,7 @@ pub(crate) fn build(profile: &impl Profile, config: &BuildConfig) -> Result<()> 
         }
         let store = FeatureStore::create(&features_dir, config.store)
             .with_context(|| format!("creating the feature store in {}", work.display()))?;
-        let bounds = read_sources(&renderer, config, &store, &work)?;
+        let bounds = read_sources(&renderer, config, &store, &work, Network::All)?;
         // Only worth it when rendering again would take a while: the checkpoint writes the
         // features still in memory.
         if started.elapsed() >= CHECKPOINT_AFTER {
@@ -722,6 +727,7 @@ fn read_sources<P: Profile>(
     config: &BuildConfig,
     store: &FeatureStore,
     work: &Path,
+    network: Network,
 ) -> Result<[f64; 4]> {
     let started = Instant::now();
     let header_bounds = reroute_tile_osm::header_bounds(&config.osm)
@@ -733,7 +739,7 @@ fn read_sources<P: Profile>(
             Backend::Spill { budget } => budget / 2,
             Backend::Fjall => 1 << 30,
         };
-        Some(streets::Extension::new(
+        let mut extension = streets::Extension::new(
             u8::try_from(renderer.profile.layers().len()).expect("below 256 layers"),
             config
                 .bounds
@@ -741,7 +747,9 @@ fn read_sources<P: Profile>(
                 .map(|b| Coverage::new(b, None)),
             &work.join("streets"),
             budget,
-        )?)
+        )?;
+        extension.network = network;
+        Some(extension)
     } else {
         None
     };
@@ -1427,40 +1435,56 @@ mod tests {
         let objects = dir.path().join("base.objects");
         reroute_osm::Index::pack_objects(&fixture.join("streets.osm.pbf"), &index, &objects)
             .unwrap();
-        for (i, (format, index, packed)) in [TileFormat::Mvt, TileFormat::Mlt(MltTarget::Web)]
-            .into_iter()
-            .flat_map(|f| {
-                [
-                    (f, None, false),
-                    (f, Some(index.clone()), false),
-                    (f, Some(index.clone()), true),
-                ]
-            })
-            .enumerate()
+        for (i, (format, index, packed, detailed)) in
+            [TileFormat::Mvt, TileFormat::Mlt(MltTarget::Web)]
+                .into_iter()
+                .flat_map(|f| {
+                    [
+                        (f, None, false, false),
+                        (f, Some(index.clone()), false, false),
+                        (f, Some(index.clone()), true, false),
+                        (f, Some(index.clone()), false, true),
+                    ]
+                })
+                .enumerate()
         {
             let mut config = test_config(dir.path().join(format!("{i}.mbtiles")));
+            let detailed_profile = Shortbread {
+                indoor: true,
+                ..Shortbread::default()
+            };
+            let profile = if detailed {
+                config.max_zoom = 15;
+                config.layers = Layers::Basemap {
+                    streets: true,
+                    indoor: true,
+                };
+                &detailed_profile
+            } else {
+                &profile
+            };
             config.index = index;
             config.format = format;
             config.osm = fixture.join("streets.osm.pbf");
             config.bounds = Some([-0.1, -0.1, 0.1, 0.1]);
-            update(&profile, &config).unwrap();
+            update(profile, &config).unwrap();
             let original = contents(&config.output);
             if packed {
                 config.osm.clone_from(&objects);
             }
             config.changes = reroute_tile_osm::Changes::read(&path).unwrap();
-            update(&profile, &config).unwrap();
+            update(profile, &config).unwrap();
             let edited = contents(&config.output);
             assert_ne!(original, edited);
             let unchanged = std::fs::read(&config.output).unwrap();
-            update(&profile, &config).unwrap();
+            update(profile, &config).unwrap();
             assert_eq!(unchanged, std::fs::read(&config.output).unwrap());
             config.changes = reroute_tile_osm::Changes::default();
-            update(&profile, &config).unwrap();
+            update(profile, &config).unwrap();
             assert_eq!(original, contents(&config.output));
             config.osm = fixture.join("updated.osm.pbf");
             config.output = dir.path().join("fresh.mbtiles");
-            build(&profile, &config).unwrap();
+            build(profile, &config).unwrap();
             assert_eq!(edited, contents(&config.output));
         }
     }

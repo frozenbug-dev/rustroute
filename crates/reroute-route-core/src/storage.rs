@@ -120,6 +120,7 @@ pub(crate) struct Writer<'a> {
     previous: Option<Arc<Mapping>>,
     limit: u64,
     shared: u64,
+    checks: Vec<(u64, usize, u32)>,
     version: u32,
 }
 
@@ -174,7 +175,15 @@ impl Writer<'_> {
             // In pieces, so that a big table's pages can be dropped again behind the writer.
             for bytes in bytemuck::cast_slice::<T, u8>(rows).chunks(1 << 20) {
                 hash.update(bytes);
+                let shared = self.shared;
+                let offset = self.at;
                 self.append(bytes)?;
+                // Unwritten bytes matched the immutable source before the reflink
+                // was published. Read back only chunks containing actual writes.
+                if self.previous.is_some() && self.shared - shared != bytes.len() as u64 {
+                    self.checks
+                        .push((offset, bytes.len(), crc32fast::hash(bytes)));
+                }
                 len += bytes.len() as u64;
             }
         }
@@ -189,7 +198,7 @@ impl Writer<'_> {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<()> {
+    fn finish(mut self) -> Result<Vec<(u64, usize, u32)>> {
         ensure!(
             LIST + self.entries.len() * ENTRY <= PAGE - 4,
             "too many graph sections"
@@ -220,7 +229,7 @@ impl Writer<'_> {
                 "saved graph using a private reflink"
             );
         }
-        Ok(())
+        Ok(self.checks)
     }
 }
 
@@ -403,6 +412,21 @@ impl Graph {
     /// Save a new immutable graph, sharing identical pages with a previous version when the
     /// filesystem supports it. The limit is logical output bytes even when blocks are shared.
     pub fn save_revision(&self, path: &Path, previous: Option<&Path>, limit: u64) -> Result<()> {
+        self.write_revision(path, previous, limit, false)
+    }
+
+    /// Check changed chunks after sync and validate all graph references before publication.
+    pub fn save_checked_revision(&self, path: &Path, previous: &Path, limit: u64) -> Result<()> {
+        self.write_revision(path, Some(previous), limit, true)
+    }
+
+    fn write_revision(
+        &self,
+        path: &Path,
+        previous: Option<&Path>,
+        limit: u64,
+        verify: bool,
+    ) -> Result<()> {
         ensure!(limit >= PAGE as u64, "graph store size limit exceeded");
         ensure!(
             self.data.format.is_none_or(|version| version > 2),
@@ -420,6 +444,7 @@ impl Graph {
             previous,
             limit,
             shared: 0,
+            checks: Vec::new(),
             version: self.format_version().max(VERSION),
         };
         let meta = Meta {
@@ -477,9 +502,43 @@ impl Graph {
         if !edits.is_empty() {
             w.section(Section::AdjacencyEdits, 0, &edits)?;
         }
-        w.finish()?;
+        let cloned = w.previous.is_some();
+        let checks = w.finish()?;
         file.as_file().sync_all()?;
+        if verify {
+            if cloned {
+                Self::check_revision(file.path(), &checks)?;
+            } else {
+                Self::verify(file.path())?;
+            }
+        }
         file.persist(path)?;
+        Ok(())
+    }
+
+    fn check_revision(path: &Path, checks: &[(u64, usize, u32)]) -> Result<()> {
+        let map = map_file(&File::open(path)?)?;
+        checks
+            .par_iter()
+            .try_for_each(|&(offset, len, crc)| -> Result<()> {
+                let chunk = map
+                    .get(offset as usize..)
+                    .and_then(|b| b.get(..len))
+                    .context("truncated graph revision")?;
+                ensure!(
+                    crc32fast::hash(chunk) == crc,
+                    "graph revision checksum mismatch"
+                );
+                Ok(())
+            })?;
+        let graph = Self::open(path)?;
+        graph.check_references()?;
+        crate::turns::check(&graph, &graph.rules)?;
+        tracing::info!(
+            chunks = checks.len(),
+            bytes = checks.iter().map(|c| c.1).sum::<usize>(),
+            "verified changed graph chunks"
+        );
         Ok(())
     }
 

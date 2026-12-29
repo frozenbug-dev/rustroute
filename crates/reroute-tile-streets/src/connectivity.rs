@@ -20,6 +20,11 @@ pub(super) struct Groups {
 }
 
 impl Connectivity {
+    /// Movement inputs that can affect the lane geometry at this junction.
+    pub fn movements(&self, node: i64) -> &[Movement] {
+        self.nodes.get(&node).map_or(&[], Vec::as_slice)
+    }
+
     /// Record a single via-node movement. Unsupported syntax (including shared
     /// centre lanes) leaves the junction to the geometric fallback.
     pub fn insert(&mut self, via: i64, from: i64, to: i64, text: &str) -> bool {

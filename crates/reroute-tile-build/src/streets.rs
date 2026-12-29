@@ -113,6 +113,7 @@ pub(crate) fn layers() -> [LayerSchema; 11] {
 }
 
 pub(crate) struct Extension {
+    pub(crate) network: crate::pipeline::Network,
     first_layer: u8,
     coverage: Option<Coverage>,
     shared: SharedNodes,
@@ -673,6 +674,7 @@ impl Extension {
         };
         Ok(Self {
             first_layer,
+            network: crate::pipeline::Network::All,
             coverage,
             shared: SharedNodes::new(),
             pass_one: OnceLock::new(),
@@ -1286,6 +1288,41 @@ fn file_arms(
 
 /// Stage 3: derives each tile's network from its segments, signals and crossings. Returns the
 /// number of tiles with roads.
+fn network_digest(
+    group: &Group<'_>,
+    heights: &BridgeHeights,
+    shifts: &Shifts,
+    connectivity: &Connectivity,
+) -> u128 {
+    use twox_hash::XxHash3_128;
+    let mut bytes = Vec::new();
+    for (_, source, data) in group.entries() {
+        bytes.extend(XxHash3_128::oneshot_with_seed(source, data).to_le_bytes());
+        if source < SIGNAL {
+            // These inputs can change through roads outside this tile's buffer.
+            let shift = shifts.get(&((source >> SEGMENT_BITS) as i64));
+            bytes.extend(shift.map_or(u64::MAX, |v| v.to_bits()).to_le_bytes());
+            let mut d = Decoder(data);
+            for node in [d.i64(), d.i64()] {
+                bytes.extend(
+                    heights
+                        .height(node)
+                        .map_or(u64::MAX, f64::to_bits)
+                        .to_le_bytes(),
+                );
+                let movements = connectivity.movements(node);
+                let hash = if movements.is_empty() {
+                    0
+                } else {
+                    XxHash3_128::oneshot(&serde_json::to_vec(movements).expect("integer movements"))
+                };
+                bytes.extend(hash.to_le_bytes());
+            }
+        }
+    }
+    XxHash3_128::oneshot(&bytes)
+}
+
 fn derive_tiles(
     tiles: &Sorter,
     store: &FeatureStore,
@@ -1293,6 +1330,7 @@ fn derive_tiles(
     heights: &BridgeHeights,
     shifts: &Shifts,
     connectivity: &Connectivity,
+    network: &crate::pipeline::Network,
 ) -> Result<u64> {
     let count = AtomicU64::new(0);
     par_groups(
@@ -1301,6 +1339,11 @@ fn derive_tiles(
         |out, group| {
             let id = group.tile_id;
             let tile = TileCoord::new(ZOOM, (id >> ZOOM) as u32, (id & ((1 << ZOOM) - 1)) as u32);
+            if !network.wants(tile, || {
+                network_digest(&group, heights, shifts, connectivity)
+            }) {
+                return;
+            }
             let mut roads = Vec::new();
             let mut signals = Vec::new();
             let mut crossings = Vec::new();
@@ -1375,6 +1418,7 @@ impl Extension {
     ) -> Result<()> {
         let Self {
             first_layer,
+            network,
             coverage,
             shared,
             pass_one,
@@ -1415,7 +1459,15 @@ impl Extension {
         drop(junctions);
 
         let t = Instant::now();
-        let count = derive_tiles(&tiles, store, first_layer, &heights, &shifts, connectivity)?;
+        let count = derive_tiles(
+            &tiles,
+            store,
+            first_layer,
+            &heights,
+            &shifts,
+            connectivity,
+            &network,
+        )?;
         info!(tiles = count, elapsed = ?t.elapsed(), "streets: tiles");
         Ok(())
     }

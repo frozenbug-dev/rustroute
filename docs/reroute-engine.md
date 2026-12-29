@@ -112,11 +112,19 @@ Only the current and previous source revisions are retained. Register each consu
 
 ## Compact replication changes
 
-Each apply merges runs of the same level. To combine all current runs ahead of time, run `reroute osm compact "$src" --max-mib 4096`. The writer reads sorted records, keeps one pending record per run and emits the most recent version of each typed ID, including deletions. Compaction leaves the base objects and index untouched. The sequence, last batch digest, previous revision and consumer checkpoints stay valid.
+Each apply groups edits by OSM ID divided by 268,435,456, regardless of object kind. Only partitions touched by the batch merge runs of the same level. Older runs without a bucket remain a separate tier underneath the partitioned changes. To combine current runs within each partition ahead of time, run `reroute osm compact "$src" --max-mib 4096`. The writer reads sorted records, keeps one pending record per run and emits the most recent version of each typed ID, including deletions. Compaction leaves the base objects and index untouched. The sequence, last batch digest, previous revision and consumer checkpoints stay valid.
 
 Pass `--max-mib N` to `apply` or `compact` to limit retained plus staged bytes for compressed runs and their page directories. The writer syncs the new run before replacing the manifest and collects files that neither retained revision needs. A failed merge leaves the old cursor active. A rollback revision can keep old files alive until the next publication, so explicit compaction can temporarily increase disk usage. Budget separately for the manifest, immutable source, sort files and output archives.
 
-New runs use version 2 of the replication store. Existing version 1 runs remain readable and are loaded into memory when converted. Upgrade all consumers before the first write because older binaries cannot read the new manifest. Applying a change still holds the incoming batch in memory.
+New runs use version 2 of the replication store. Existing version 1 runs remain readable and are loaded into memory when converted. Upgrade all consumers before the first write because older binaries cannot read the new manifest. The writer sorts incoming events in input order within each key, spilling compressed runs when estimated record storage reaches 32 MiB. The limit excludes a single oversized object, parser buffers, merge heads and indexes. The byte budget includes compressed spills. Graph reconstruction still holds affected IDs, changed ways and dependency sets. Direct OSC imports without a shared store retain the complete change set.
+
+To keep a large partition out of future automatic merges, find its bucket number in `reroute osm status "$src"` and run `reroute osm compact "$src" --bucket 0` for bucket zero. This writes a checkpoint for that partition and leaves other buckets alone. Later runs merge above the checkpoint until the next explicit compaction. The checkpoint remains an overlay, so this avoids rewriting the original packed source but retains tombstones and replacements for changed base objects.
+
+### Graph publication
+
+On Linux the graph store records the verified file’s device, inode, length and change timestamp. A matching immutable revision can reopen without reading every table. A changed identity or a missing stamp triggers full verification. Reflink publication checks the chunks it wrote after syncing and validates graph references. On filesystems without cloning the writer verifies the entire file. Use `reroute validate` for a full checksum scrub, including unchanged pages.
+
+A shared revision also records which ordered change runs produced its source fingerprint. Compaction invalidates this shortcut if it changes the run list. To preserve byte compatibility the updater still streams the new canonical overlay digest, gathering routing rules in the same pass. The packed reader retains up to 32 MiB of decoded page data between dependency lookups. The graph writer still compares sections against the mapped revision and computes their checksums, so bytes skipped during writing do not measure bytes read.
 
 ### Snapshot reads
 

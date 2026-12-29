@@ -98,11 +98,19 @@ fn encode_block(block: &osmpbf::PrimitiveBlock) -> Result<Vec<u8>> {
 }
 
 pub(super) fn select(bytes: &[u8], keys: Option<&Keys>) -> Result<Vec<(Key, Object)>> {
+    select_raw(&inflate(bytes)?, keys)
+}
+
+pub(super) fn inflate(bytes: &[u8]) -> Result<Vec<u8>> {
     let mut raw = Vec::new();
     DeflateDecoder::new(bytes)
         .take(PAGE_LIMIT + 1)
         .read_to_end(&mut raw)?;
     ensure!(raw.len() as u64 <= PAGE_LIMIT, "oversized object page");
+    Ok(raw)
+}
+
+pub(super) fn select_raw(raw: &[u8], keys: Option<&Keys>) -> Result<Vec<(Key, Object)>> {
     let (len, rest) = raw.split_at_checked(4).context("short object page")?;
     let (mut buf, mut geometry) = rest
         .split_at_checked(u32::from_le_bytes(len.try_into()?) as usize)

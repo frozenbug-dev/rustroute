@@ -88,6 +88,10 @@ struct Update {
 #[derive(Clone, Serialize, Deserialize)]
 struct Root {
     id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verified: Option<Verified>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    overlay_proof: Option<String>,
     base: String,
     batch: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -125,12 +129,46 @@ impl Manifest {
     }
 }
 
+// Cache validation only for the exact immutable inode published by this store.
+// Copies, metadata changes and older manifests go through full verification.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Verified {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    ctime: i64,
+    nsec: i64,
+}
+fn verified(file: &File) -> Result<Option<Verified>> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = file.metadata()?;
+        Ok(Some(Verified {
+            dev: m.dev(),
+            ino: m.ino(),
+            len: m.len(),
+            ctime: m.ctime(),
+            nsec: m.ctime_nsec(),
+        }))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        Ok(None)
+    }
+}
+
 impl Root {
     fn open(&self, dir: &Path, number: u64) -> Result<Revision> {
         let path = path(dir, self.id);
         let file = File::open(&path)?;
         file.lock_shared()?;
-        let graph = Graph::verify(&path)?;
+        let graph = if self.verified.is_some() && self.verified == verified(&file)? {
+            Graph::open(&path)?
+        } else {
+            Graph::verify(&path)?
+        };
         ensure!(
             graph.source_sha256() == self.hash,
             "graph fingerprint mismatch"
@@ -357,6 +395,17 @@ fn install(graph: &Path, dir: &Path, number: u64, budget: Budget) -> Result<Stri
     Ok(hash)
 }
 
+fn writer_lock(dir: &Path) -> Result<File> {
+    let writer = File::options()
+        .create(true)
+        .append(true)
+        .open(dir.join("LOCK"))?;
+    writer
+        .try_lock()
+        .context("another graph publisher is active")?;
+    Ok(writer)
+}
+
 pub(super) fn run(args: Args) -> Result<()> {
     match args.action {
         Action::Build(build) => return super::dispatch(super::Command::Build(build)),
@@ -372,13 +421,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         return super::write_json(io::stdout().lock(), &current(dir)?);
     }
     fs::create_dir_all(dir)?;
-    let writer = File::options()
-        .create(true)
-        .append(true)
-        .open(dir.join("LOCK"))?;
-    writer
-        .try_lock()
-        .context("another graph publisher is active")?;
+    let _writer = writer_lock(dir)?;
     let old = existing(dir)?;
     let number = old
         .as_ref()
@@ -433,6 +476,8 @@ pub(super) fn run(args: Args) -> Result<()> {
             let hash = install(&graph, dir, number, budget)?;
             Root {
                 id: number,
+                overlay_proof: None,
+                verified: verified(&File::open(path(dir, number))?)?,
                 base: hash.clone(),
                 batch: None,
                 shared: false,
@@ -539,7 +584,6 @@ impl Update {
             budget.remaining(dir)? >= 4096,
             "insufficient graph store budget"
         );
-        let batch = Changes::from_file(change)?;
         let revision = manifest.open(dir)?;
         let scratch = tempfile::Builder::new()
             .prefix(".rr-pending-")
@@ -553,6 +597,7 @@ impl Update {
             strict: self.strict,
         };
         let index = self.source_index(dir, &root.base, &options, budget)?;
+        let mut overlay_proof = None;
         let graph = if let Some(store) = &self.source_store {
             let readers = reroute_osm::Store::readers(
                 store,
@@ -561,7 +606,10 @@ impl Update {
                 self.sequence,
                 &digest,
             )?;
-            reroute_route_osm::update_shared(
+            if let Some(proof) = &root.overlay_proof {
+                readers.0.reuse(&root.base, &root.hash, proof)?;
+            }
+            let updated = reroute_route_osm::update_shared_file(
                 &self.base,
                 index
                     .as_deref()
@@ -569,9 +617,11 @@ impl Update {
                 &root.base,
                 revision.graph,
                 &readers,
-                batch,
+                change,
                 &options,
-            )?
+            )?;
+            overlay_proof = readers.1.proof(&root.base, &updated.source_sha256());
+            updated
         } else {
             reroute_route_osm::update_with_index(
                 &self.base,
@@ -579,7 +629,7 @@ impl Update {
                 &root.base,
                 revision.graph,
                 &mut changes,
-                batch,
+                Changes::from_file(change)?,
                 &options,
             )?
         };
@@ -597,14 +647,16 @@ impl Update {
         let output = path(dir, number);
         let limit = budget.remaining(dir)?;
         ensure!(!output.try_exists()?, "graph output already exists");
-        graph.save_revision(&output, Some(&path(dir, root.id)), limit)?;
+        let hash = graph.source_sha256();
+        graph.save_checked_revision(&output, &path(dir, root.id), limit)?;
         drop(graph);
-        let hash = Graph::verify(&output)?.source_sha256();
         if let Some(tmp) = journal_file {
             tmp.persist_noclobber(journal(dir, number))?;
         }
         Ok(Root {
             id: number,
+            verified: verified(&File::open(&output)?)?,
+            overlay_proof,
             hash,
             base: root.base.clone(),
             source: Some(self.source.clone()),

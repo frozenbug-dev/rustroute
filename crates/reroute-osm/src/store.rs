@@ -1,6 +1,7 @@
 //! An atomic source cursor. Runs of equal age merge like carries in a binary counter.
 //! Readers pin immutable files under a shared lock and stream them after release.
 use crate::{Changes, Index, Key, Kind, Object};
+mod batch;
 mod pages;
 pub use pages::Page;
 mod reader;
@@ -20,6 +21,8 @@ use tempfile::NamedTempFile;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Run {
     level: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bucket: Option<i64>,
     #[serde(default)]
     records: bool,
     #[serde(default)]
@@ -113,21 +116,32 @@ fn entries(changes: Changes) -> Records {
 
 // Inputs are oldest first. Hold one head per run and consume every matching
 // key together, including tombstones. An older value must never reappear.
-fn merged(mut streams: Vec<Records>) -> Result<Records> {
+fn merged(mut streams: Vec<Rows<'_>>) -> Result<Rows<'_>> {
+    use std::{cmp::Reverse, collections::BinaryHeap};
     let mut heads = streams
         .iter_mut()
         .map(|stream| stream.next().transpose())
         .collect::<Result<Vec<_>>>()?;
+    // A global batch may span hundreds of independent partition runs.
+    // Equal keys leave the heap in publication order, newest value last.
+    let mut keys: BinaryHeap<_> = heads
+        .iter()
+        .enumerate()
+        .filter_map(|(i, h)| h.as_ref().map(|r| Reverse((r.0, i))))
+        .collect();
     Ok(Box::new(std::iter::from_fn(move || {
-        let key = heads.iter().flatten().map(|record| record.0).min()?;
+        let key = keys.peek()?.0.0;
         let mut latest = None;
-        for (stream, head) in streams.iter_mut().zip(&mut heads) {
-            if head.as_ref().is_some_and(|r| r.0 == key) {
-                latest = head.take();
-                match stream.next().transpose() {
-                    Ok(row) => *head = row,
-                    Err(e) => return Some(Err(e)),
+        while let Some(Reverse((_, i))) = keys.peek().copied().filter(|r| r.0.0 == key) {
+            keys.pop();
+            latest = heads[i].take();
+            match streams[i].next().transpose() {
+                Ok(Some(row)) => {
+                    keys.push(Reverse((row.0, i)));
+                    heads[i] = Some(row);
                 }
+                Ok(None) => {}
+                Err(e) => return Some(Err(e)),
             }
         }
         latest.map(Ok)
@@ -210,7 +224,7 @@ impl Run {
     fn open(&self, dir: &Path) -> Result<Records> {
         reader::open(self, dir)
     }
-    fn write(dir: &Path, inputs: Vec<Records>, level: u32, remaining: u64) -> Result<Self> {
+    fn write(dir: &Path, inputs: Vec<Rows<'_>>, level: u32, remaining: u64) -> Result<Self> {
         let mut tmp = stage(dir)?;
         let mut out = BudgetWriter {
             file: tmp.as_file_mut(),
@@ -241,6 +255,7 @@ impl Run {
         install(tmp, &run_path(dir, &checksum)?, &checksum)?;
         Ok(Self {
             level,
+            bucket: None,
             checksum,
             records: true,
             indexed: true,
@@ -407,22 +422,12 @@ impl Store {
                 "consumer {name} is still at {checkpoint}"
             );
         }
-        let changes = Changes::from_file(file)?;
-        let mut runs = store.current.runs.clone();
-        let mut level = 0;
-        let mut inputs = Vec::new();
-        while runs.last().is_some_and(|r| r.level == level) {
-            inputs.push(runs.pop().context("missing source run")?.open(dir)?);
-            level += 1;
-        }
-        inputs.reverse();
-        inputs.push(entries(changes));
-        runs.push(Run::write(
+        let runs = batch::apply(
             dir,
-            inputs,
-            level,
+            file,
+            &store.current.runs,
             max_bytes.saturating_sub(retained),
-        )?);
+        )?;
         store.version = 2;
         store.previous = Some(store.current);
         store.current = Revision {
@@ -437,28 +442,21 @@ impl Store {
     /// Collapse the current overlay without advancing its sequence or displacing
     /// the previous revision. Both revisions remain readable until publication.
     pub fn compact(dir: &Path, max_bytes: u64) -> Result<Self> {
+        Self::compact_partition(dir, max_bytes, None)
+    }
+
+    /// Checkpoint one ID range as an immutable overlay underneath future carries.
+    /// No packed base objects, previous snapshots or unrelated partitions are rewritten.
+    pub fn compact_partition(dir: &Path, max_bytes: u64, bucket: Option<i64>) -> Result<Self> {
         let _lock = lock(dir, true)?;
         let mut store = Self::read(dir)?;
         let retained = store.collect(dir)?;
-        let Some(first) = store.current.runs.first() else {
-            return Ok(store);
-        };
-        if first.indexed && store.current.runs.len() == 1 {
-            if first.directory.is_some() {
-                first.open(dir)?.try_for_each(|row| row.map(drop))?;
-            } else {
-                store.current.runs[0].attach_directory(dir, max_bytes.saturating_sub(retained))?;
-                store.publish(dir)?;
-            }
-            return Ok(store);
-        }
-        let run = Run::write(
+        store.current.runs = batch::compact(
             dir,
-            store.current.inputs(dir)?,
-            first.level,
+            &store.current.runs,
             max_bytes.saturating_sub(retained),
+            bucket,
         )?;
-        store.current.runs = vec![run];
         store.version = 2;
         store.publish(dir)?;
         store.collect(dir)?;
