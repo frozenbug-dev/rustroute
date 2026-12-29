@@ -1,0 +1,16 @@
+[package]
+name = "rustile-sort"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+fjall.workspace = true
+libc.workspace = true
+rayon.workspace = true
+rustile-core.workspace = true
+
+[lints]
+workspace = true
