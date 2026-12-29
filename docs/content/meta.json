@@ -2,6 +2,7 @@
   "pages": [
     "index",
     "quick-start",
+    "tiles",
     "---Concepts---",
     "concepts", "conditions", "routing", "lanes", "scale",
     "---How-to guides---",

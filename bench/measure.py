@@ -101,7 +101,7 @@ if __name__ == "__main__":
     parser.add_argument("--compare", action="store_true")
     options = parser.parse_args()
     require(options.input.is_file(), f"Missing PBF extract: {options.input}")
-    binary = Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "release" / "rustroute"
+    binary = Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "release" / "reroute"
     subprocess.run(["cargo", "build", "--release", "--locked"], check=True)
     Path("data/out").mkdir(exist_ok=True, parents=True)
     with tempfile.TemporaryDirectory(dir="data/out") as directory:

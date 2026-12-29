@@ -28,5 +28,5 @@ export default createPress({
     },
   })
   .config({
-    site: { name: 'rustroute', baseUrl: process.env.DOCS_BASE_URL },
+    site: { name: 'Reroute Engine', baseUrl: process.env.DOCS_BASE_URL },
   })

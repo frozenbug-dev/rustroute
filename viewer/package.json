@@ -1,5 +1,5 @@
 {
-  "name": "rustroute-viewer",
+  "name": "reroute-viewer",
   "private": true,
   "type": "module",
   "scripts": {

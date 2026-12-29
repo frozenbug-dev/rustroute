@@ -35,7 +35,7 @@ def main():
     p.add_argument("graph")
     p.add_argument("--pairs", type=int, default=20)
     p.add_argument("--seed", type=int, default=1)
-    p.add_argument("--bin", default="target/release/rustroute")
+    p.add_argument("--bin", default="target/release/reroute")
     p.add_argument("--box", help="west,south,east,north: random pairs in this box only")
     args = p.parse_args()
     if args.box:

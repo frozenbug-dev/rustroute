@@ -1,5 +1,5 @@
 # Builds the route viewer image (linux/amd64 and linux/arm64), checks that it answers from a
-# rustroute server configured at runtime, and pushes it to quay.io/frozenbug/rustroute-viewer.
+# rustroute server configured at runtime, and pushes it to quay.io/frozenbug/reroute-viewer.
 #
 # Tags: `latest` and `sha-<commit>` from main; `1.2.3`, `1.2` and `1` from a `v1.2.3` tag.
 # Pull requests build and test the image but do not push it.
@@ -26,7 +26,7 @@ permissions:
   contents: read
 
 env:
-  IMAGE: quay.io/frozenbug/rustroute-viewer
+  IMAGE: quay.io/frozenbug/reroute-viewer
 
 jobs:
   image:
@@ -55,14 +55,14 @@ jobs:
           context: viewer
           platforms: linux/amd64
           load: true
-          tags: rustroute-viewer:test
+          tags: reroute-viewer:test
           cache-from: type=gha,scope=viewer
           cache-to: type=gha,mode=max,scope=viewer
 
       # The viewer finds the server only through its runtime environment.
       - name: Test the image
         run: |
-          docker image inspect rustroute-viewer:test --format 'size: {{.Size}} bytes'
+          docker image inspect reroute-viewer:test --format 'size: {{.Size}} bytes'
           mkdir -p smoke && sudo chmod 777 smoke
           curl -fsSL -o smoke/monaco.osm.pbf https://download.geofabrik.de/europe/monaco-latest.osm.pbf
           docker run --rm -v "$PWD/smoke:/data" quay.io/frozenbug/rustroute:latest \
@@ -72,7 +72,7 @@ jobs:
             quay.io/frozenbug/rustroute:latest serve monaco.rr --listen 0.0.0.0:8091
           docker run -d --name viewer --network smoke -p 127.0.0.1:8090:8090 \
             -e RUSTROUTE_SERVE=http://rustroute:8091 -e RUSTROUTE_PUBLIC_API=http://localhost:8091 \
-            rustroute-viewer:test
+            reroute-viewer:test
           for i in $(seq 1 30); do curl -fsS -o /dev/null localhost:8090/ && break; sleep 1; done
           curl -fsS localhost:8090/ | grep -q '<script'
           # /docs is rendered on the server from the OpenAPI document of rustroute:8091, listing

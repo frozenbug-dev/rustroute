@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "examples/export"))
 from shortest import Evaluated  # noqa: E402
 
-BIN = ROOT / "target/release/rustroute"
+BIN = ROOT / "target/release/reroute"
 
 
 def main():

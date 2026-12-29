@@ -1,0 +1,28 @@
+[package]
+name = "reroute-tile-build"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+flate2.workspace = true
+libc.workspace = true
+rayon.workspace = true
+tracing.workspace = true
+reroute-tile-core.workspace = true
+reroute-tile-geom.workspace = true
+reroute-tile-osm.workspace = true
+reroute-tile-sort.workspace = true
+reroute-tile-mlt.workspace = true
+reroute-tile-archive.workspace = true
+reroute-tile-shortbread.workspace = true
+reroute-tile-streets.workspace = true
+reroute-tile-sources.workspace = true
+
+[lints]
+workspace = true

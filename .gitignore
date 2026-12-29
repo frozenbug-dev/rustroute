@@ -11,3 +11,5 @@ __pycache__/
 # Playwright output from viewer checks.
 test-results/
 playwright-report/
+*.pmtiles
+*.mbtiles

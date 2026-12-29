@@ -23,7 +23,7 @@ from pathlib import Path
 from ortools.constraint_solver import pywrapcp, routing_enums_pb2
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-BIN = ROOT / "target/release/rustroute"
+BIN = ROOT / "target/release/reroute"
 SERVICE_MS = 120_000
 VEHICLES = 2
 

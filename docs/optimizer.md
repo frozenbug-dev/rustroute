@@ -14,7 +14,7 @@ rustroute exposes the routing graph to external solvers in three ways. All three
 ## Stop matrices
 
 ```sh
-target/release/rustroute matrix data/out/monaco.rr --request examples/monaco-stops.json -o matrix.json
+target/release/reroute matrix data/out/monaco.rr --request examples/monaco-stops.json -o matrix.json
 ```
 
 The [schema 1 request](../schemas/matrix-request-v1.json) lists stops with caller IDs. `sources` and `destinations` are optional index lists, so rectangular and repeated stops work. It takes the same `mode`, `profile`, `context` and `radius_m` as a route request.
@@ -49,7 +49,7 @@ mise run example:ortools
 ## Evaluated export
 
 ```sh
-target/release/rustroute export data/out/monaco.rr --view evaluated --mode bike -o data/out/monaco-bike-states
+target/release/reroute export data/out/monaco.rr --view evaluated --mode bike -o data/out/monaco-bike-states
 ```
 
 `--profile` and `--context` take the same files as `rustroute route`. The directory holds `manifest.json`, `states.csv` and `transitions.csv`.
@@ -66,7 +66,7 @@ The export covers trips between vertices. Mid-segment snaps and partial traversa
 ## Base export
 
 ```sh
-target/release/rustroute export data/out/monaco.rr --view base -o data/out/monaco-base
+target/release/reroute export data/out/monaco.rr --view base -o data/out/monaco-base
 ```
 
 | File | Contents |
@@ -83,7 +83,7 @@ target/release/rustroute export data/out/monaco.rr --view base -o data/out/monac
 ## Embedded Rust API
 
 ```rust
-let graph = rustroute_core::Graph::open(path)?;
+let graph = reroute_route_core::Graph::open(path)?;
 let policy = graph.policy(&profile, &context)?;
 policy.departures(start_vertex, |t| { /* t.to: State, t.weight, t.duration_ms, t.length_mm */ });
 policy.successors(state, |t| { /* legal continuations only */ });
@@ -91,7 +91,7 @@ let head = policy.head(state);
 let m = policy.matrix(&stops, &sources, &destinations, radius_m)?;
 ```
 
-`State` is `Copy + Hash + Ord`, so it can key your own labels. The `successor_walk_agrees_with_the_router` test in [the core tests](../crates/rustroute-core/src/tests.rs) is a complete Dijkstra over this API. To minimise an extra resource such as tolls or risk, keep it in your own label alongside `State` and still let `successors` decide legality.
+`State` is `Copy + Hash + Ord`, so it can key your own labels. The `successor_walk_agrees_with_the_router` test in [the core tests](../crates/reroute-route-core/src/tests.rs) is a complete Dijkstra over this API. To minimise an extra resource such as tolls or risk, keep it in your own label alongside `State` and still let `successors` decide legality.
 
 ## Data
 

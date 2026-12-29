@@ -13,7 +13,7 @@ flowchart TD
     accTitle: Routing API addresses for the viewer and browser
     accDescr: The viewer forwards route queries through RUSTROUTE_SERVE. Interactive requests from the browser use RUSTROUTE_PUBLIC_API to reach the same routing server.
     Browser -->|Route queries| Viewer["Viewer server"]
-    Viewer -->|RUSTROUTE_SERVE| API["rustroute serve"]
+    Viewer -->|RUSTROUTE_SERVE| API["reroute serve"]
     Browser -->|RUSTROUTE_PUBLIC_API| API
 ```
 

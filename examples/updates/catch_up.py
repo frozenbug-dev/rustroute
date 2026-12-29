@@ -15,7 +15,7 @@ def main():
     parser.add_argument("store", type=Path)
     parser.add_argument("base", type=Path, help="unchanged bootstrap PBF")
     parser.add_argument("source", help="replication root URL, as used with graph publish")
-    parser.add_argument("--bin", default="target/release/rustroute")
+    parser.add_argument("--bin", default="target/release/reroute")
     parser.add_argument("--limit", type=int, default=1, help="maximum sequences to apply")
     parser.add_argument("--max-mib", type=int, help="logical graph store budget")
     parser.add_argument("--tmp-dir", type=Path)

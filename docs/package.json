@@ -1,12 +1,12 @@
 {
-  "name": "rustroute-docs",
+  "name": "reroute-docs",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "fumapress dev --port 4321",
     "build": "fumapress build",
     "start": "fumapress start",
-    "check": "tsc --noEmit",
+    "check": "tsc --noEmit && node check-layers.mjs",
     "predev": "node generate.mjs",
     "prebuild": "node generate.mjs",
     "postbuild": "node check-site.mjs"
@@ -29,7 +29,8 @@
     "pele": "^1.13.0",
     "tailwindcss": "^4.3.5",
     "typescript": "^7.1.2",
-    "vite": "^8.4.6"
+    "vite": "^8.4.6",
+    "@maplibre/maplibre-gl-style-spec": "^27.6.0"
   },
   "engines": {
     "node": ">=24"

@@ -2,6 +2,7 @@ import type { StyleSpecification } from 'maplibre-gl'
 
 // Local bases use their Martin name. Remote bases point to a complete style URL.
 export const BASES: Record<string, string> = {
+  archives: 'archives',
   rustile: 'rustile', // positron plus rustile's z15 street detail, built below
   'reroute-light': 'reroute-light',
   'reroute-dark': 'reroute-dark',

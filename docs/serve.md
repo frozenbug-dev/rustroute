@@ -1,10 +1,10 @@
 # Serving and acceleration
 
-`rustroute serve` opens one graph and answers the same schema 1 route, matrix and trip requests as the CLI over HTTP. It runs on axum and tokio, and describes itself as an OpenAPI 3.1 document. Long routes and matrices leap over whole pieces of the map; see [acceleration](#acceleration).
+`reroute serve` opens one graph and answers the same schema 1 route, matrix and trip requests as the CLI over HTTP. It runs on axum and tokio, and describes itself as an OpenAPI 3.1 document. Long routes and matrices leap over whole pieces of the map; see [acceleration](#acceleration).
 
 ```sh
 export RUSTROUTE_API_KEY=$(openssl rand -hex 24)   # optional: enables publishing live feeds over HTTP
-target/release/rustroute serve data/out/romania.rr --listen 127.0.0.1:8091 \
+target/release/reroute serve data/out/romania.rr --listen 127.0.0.1:8091 \
   --live data/out/romania.live
 curl -s localhost:8091/route -d '{"schema":1,"mode":"car","locations":[[26.0963,44.4378],[26.1180,44.4268]]}'
 ```
@@ -19,8 +19,8 @@ Single-file serving keeps using the file it opened at startup. To let a server f
 
 ```sh
 store=data/out/romania-store
-rustroute graph --store "$store" publish data/out/romania.rr --source romania --sequence 100
-rustroute serve --graph-store "$store" --graph-refresh-ms 1000 --live data/out/romania.live
+reroute graph --store "$store" publish data/out/romania.rr --source romania --sequence 100
+reroute serve --graph-store "$store" --graph-refresh-ms 1000 --live data/out/romania.live
 ```
 
 For whole-file swaps, omit both `--source` and `--sequence` and repeat `publish` with a newly built file. A server needs the manifest and the graphs it names. Only the updater needs the base PBF and source journals. Run one writer per store. A writer takes an exclusive lock, verifies the candidate, syncs its files and atomically replaces `CURRENT`. A successful publication can precede activation on a server.
@@ -31,15 +31,15 @@ Start from an ordinary RR v4 build made with this version of rustroute. Keep the
 
 ```sh
 store=data/out/romania-store
-rustroute graph --store "$store" --max-mib 1600 --reserve-mib 512 update 101.osc.gz \
+reroute graph --store "$store" --max-mib 1600 --reserve-mib 512 update 101.osc.gz \
   --source romania --sequence 101 --base data/in/romania.osm.pbf --sort-mib 128
-rustroute graph --store "$store" status
+reroute graph --store "$store" status
 curl -s localhost:8091/health
 ```
 
 The updater accepts plain or gzip-compressed XML. It checks the source label, next sequence, original PBF digest and journal identity. Repeating the current sequence with identical input bytes does nothing. Gaps, conflicting duplicates, malformed documents and missing node references on recut roads fail before publication. `--strict` also rejects nonzero import diagnostics, including existing unresolved restrictions. A previously incomplete base can retain its original missing-reference count. Start with complete extracts where possible.
 
-For automatic catch-up, use the replication root URL itself as the source label at publication. [The catch-up example](../examples/updates/catch_up.py) reads a standard numbered HTTPS or local `file://` mirror, checks state files and downloads one batch at a time. It stops at the observed head or the requested limit. Run it again to resume. The first update builds a [reroute-engine index](reroute-engine.md) with groups of 16 node IDs. Later batches reuse it automatically. Both the CLI and the script accept `--index PATH` to use a prebuilt index or `--scan` to skip indexing. The same guide covers sharing replication state between consumers.
+For automatic catch-up, use the replication root URL itself as the source label at publication. [The catch-up example](../examples/updates/catch_up.py) reads a standard numbered HTTPS or local `file://` mirror, checks state files and downloads one batch at a time. It stops at the observed head or the requested limit. Run it again to resume. The first update builds a [reroute osm index](reroute-engine.md) with groups of 16 node IDs. Later batches reuse it automatically. Both the CLI and the script accept `--index PATH` to use a prebuilt index or `--scan` to skip indexing. The same guide covers sharing replication state between consumers.
 
 ```sh
 python3 examples/updates/catch_up.py "$store" data/in/romania.osm.pbf "$REPLICATION_URL" --limit 24
@@ -52,8 +52,8 @@ The server polls every second by default. It verifies all tables on the blocking
 Check `graph_revision`, `desired_graph_revision`, `source_sequence` and `graph_reload_error` on `/health`. Route, matrix, trip and read responses carry `X-Graph-Revision`. Single-file mode uses zero. A failed reload keeps the last snapshot. On restart with a readable manifest and a damaged active graph, the server tries the previous graph. If the manifest itself is lost, restore a consistent backup. Back up the entire store between writes and keep the original PBF.
 
 ```sh
-rustroute graph --store "$store" rollback
-rustroute graph --store "$store" gc
+reroute graph --store "$store" rollback
+reroute graph --store "$store" gc
 ```
 
 Rollback publishes the previous graph and its source checkpoint under a new publication number. The live feed remains current. Resume with the sequence after the restored checkpoint. Publication retains one rollback generation and removes obsolete files when no server has a shared lock on them. Run `gc` after old requests drain or after a failed update to reclaim remaining files. After a forced stop, the next writer removes abandoned staging files inside the store. Check a separately supplied scratch directory for leftover temporary files. For an interrupted first publication with no manifest, start in a fresh directory.
@@ -80,19 +80,19 @@ In the Rust library, `Graph::vertices()` and `Graph::segments()` expose physical
 
 ## API documentation
 
-`GET /openapi.json` returns the OpenAPI document, generated from the code with utoipa: every endpoint, its request and response schemas, status codes and the API key scheme. `rustroute openapi` prints the same document without starting a server. The viewer renders it with Scalar at <http://127.0.0.1:8090/docs>, where "Test" sends requests to the servers in `RUSTROUTE_SERVE` (or to `http://127.0.0.1:8091`). The JSON Schemas in `schemas/` remain the reference contracts for the request files.
+`GET /openapi.json` returns the OpenAPI document, generated from the code with utoipa: every endpoint, its request and response schemas, status codes and the API key scheme. `reroute openapi` prints the same document without starting a server. The viewer renders it with Scalar at <http://127.0.0.1:8090/docs>, where "Test" sends requests to the servers in `RUSTROUTE_SERVE` (or to `http://127.0.0.1:8091`). The JSON Schemas in `schemas/` remain the reference contracts for the request files.
 
 ## Endpoints
 
 | Request | Answer |
 |---|---|
 | `GET /health` | `status` (`ok` or `draining`), the graph's name (its file name without `.rr`), digest and format, the live report, requests in flight |
-| `POST /route` | The body and response of `rustroute route --request`, including `steps`, `lanes` and `explain`, in any mode: `car`, `bike` or `walk` |
-| `POST /matrix` | The body and response of `rustroute matrix --request`, in any mode |
-| `POST /trip` | The body and response of `rustroute trip --request`: drive or ride to a transfer point, then continue in a second mode, e.g. `["car", "walk"]` or `["bike", "walk"]` |
+| `POST /route` | The body and response of `reroute route --request`, including `steps`, `lanes` and `explain`, in any mode: `car`, `bike` or `walk` |
+| `POST /matrix` | The body and response of `reroute matrix --request`, in any mode |
+| `POST /trip` | The body and response of `reroute trip --request`: drive or ride to a transfer point, then continue in a second mode, e.g. `["car", "walk"]` or `["bike", "walk"]` |
 | `GET /live` | The live store's revisions and the snapshot in use |
-| `GET /live/features` | The arcs the snapshot closes or slows, as a GeoJSON `FeatureCollection` (the output of `rustroute live show`) |
-| `POST /live/feeds` | Publish a live feed (schema 1, as for `rustroute live publish`); needs the API key |
+| `GET /live/features` | The arcs the snapshot closes or slows, as a GeoJSON `FeatureCollection` (the output of `reroute live show`) |
+| `POST /live/feeds` | Publish a live feed (schema 1, as for `reroute live publish`); needs the API key |
 | `POST /live/rollback` | Make an earlier revision current: `{"revision": 3}`; needs the API key |
 | `GET /openapi.json` | The OpenAPI document |
 | `OPTIONS *` | 204, for CORS preflight. Every response allows any origin |
@@ -123,7 +123,7 @@ curl -s localhost:8091/live/feeds -H "Authorization: Bearer $RUSTROUTE_API_KEY" 
   --data-binary @examples/live/bucharest.json
 ```
 
-A published feed is merged into the current revision exactly as `rustroute live publish` does it, written to the store, and compiled before the call returns, so the next request already uses it. The server needs `--live DIR`; the directory may start empty. Publishing with the CLI into the same store still works: the background refresh picks those revisions up.
+A published feed is merged into the current revision exactly as `reroute live publish` does it, written to the store, and compiled before the call returns, so the next request already uses it. The server needs `--live DIR`; the directory may start empty. Publishing with the CLI into the same store still works: the background refresh picks those revisions up.
 
 ## Limits and shutdown
 
@@ -136,7 +136,7 @@ A published feed is merged into the current revision exactly as `rustroute live 
 
 ## Live data
 
-With `--live DIR` the server compiles the store's current revision for the present instant every `--live-refresh-ms` (5 s), and right after a feed is published or rolled back over HTTP. Each request pins one snapshot for its whole lifetime, so concurrent requests never mix revisions, and a new revision or an observation that starts or expires reaches requests that arrive after the next refresh. A failed refresh keeps the last snapshot and logs a warning. Publish revisions with `rustroute live publish` or `POST /live/feeds`.
+With `--live DIR` the server compiles the store's current revision for the present instant every `--live-refresh-ms` (5 s), and right after a feed is published or rolled back over HTTP. Each request pins one snapshot for its whole lifetime, so concurrent requests never mix revisions, and a new revision or an observation that starts or expires reaches requests that arrive after the next refresh. A failed refresh keeps the last snapshot and logs a warning. Publish revisions with `reroute live publish` or `POST /live/feeds`.
 
 Requests in the server cannot choose a revision or an instant. Use the CLI's `--live-revision` and `--live-at` for replays.
 
@@ -183,4 +183,4 @@ Routes search towards the destination with an admissible potential: the straight
 
 ## The viewer
 
-The viewer never runs the CLI: routes, the live layer and the API document all come from `rustroute serve`. It also ships as a Docker image, `quay.io/frozenbug/rustroute-viewer`, configured with environment variables when it starts (see the README). It asks `http://127.0.0.1:8091` by default; `RUSTROUTE_SERVE=URL,URL,... mise run viewer` uses other servers, one graph each, named by their `/health` (write `NAME=URL` to rename one). Routes always use the server's live snapshot; the viewer's live toggle only draws it. Departure times need a server started with `--typical`. A live Bucharest route with steps and lanes takes about 0.1 s.
+The viewer never runs the CLI: routes, the live layer and the API document all come from `reroute serve`. It also ships as a Docker image, `quay.io/frozenbug/reroute-viewer`, configured with environment variables when it starts (see the README). It asks `http://127.0.0.1:8091` by default; `RUSTROUTE_SERVE=URL,URL,... mise run viewer` uses other servers, one graph each, named by their `/health` (write `NAME=URL` to rename one). Routes always use the server's live snapshot; the viewer's live toggle only draws it. Departure times need a server started with `--typical`. A live Bucharest route with steps and lanes takes about 0.1 s.

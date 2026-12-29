@@ -1,5 +1,5 @@
 // Server-only side of the viewer. Routes, live layers and the API document come from running
-// `rustroute serve` instances over HTTP; the viewer never runs the binary. Only result files and
+// `reroute serve` instances over HTTP; the viewer never runs the binary. Only result files and
 // review reports are read and written here, under RUSTROUTE_OUT.
 //
 // Everything is configured with environment variables read when the server starts, so one
@@ -17,21 +17,21 @@ import { join, resolve } from 'node:path'
 
 import type { RouteParams } from '../lib/types'
 
-const GRAPHS = resolve(process.env.RUSTROUTE_OUT || join(process.cwd(), '../data/out'))
+const GRAPHS = resolve((process.env.REROUTE_OUT ?? process.env.RUSTROUTE_OUT) || join(process.cwd(), '../data/out'))
 const REPORTS = join(GRAPHS, 'reports')
 const list = (value: string | undefined) => (value ?? '').split(',').map((entry) => entry.trim()).filter(Boolean)
-const PUBLIC = list(process.env.RUSTROUTE_PUBLIC_API)
-const SERVE = list(process.env.RUSTROUTE_SERVE || 'http://127.0.0.1:8091').map((entry, i) => {
+const PUBLIC = list((process.env.REROUTE_PUBLIC_API ?? process.env.RUSTROUTE_PUBLIC_API))
+const SERVE = list((process.env.REROUTE_SERVE ?? process.env.RUSTROUTE_SERVE) ?? 'http://127.0.0.1:8091').map((entry, i) => {
   const named = entry.match(/^([\w.-]+)=(.+)$/)
   const url = (named?.[2] ?? entry).replace(/\/$/, '')
   return { name: named?.[1] ?? null, url, public: (PUBLIC[i] ?? url).replace(/\/$/, '') }
 })
 
-const SEARCH = (process.env.RUSTROUTE_SEARCH ?? 'https://search.frozenbug.dev').trim().replace(/\/$/, '')
+const SEARCH = ((process.env.REROUTE_SEARCH ?? process.env.RUSTROUTE_SEARCH) ?? 'https://search.frozenbug.dev').trim().replace(/\/$/, '')
 
 /** What the page needs to know at runtime: where the browser finds the tiles and the geocoder, and the default base. */
 export function config() {
-  return { tiles: process.env.RUSTROUTE_TILES?.replace(/\/$/, '') || null, base: process.env.RUSTROUTE_BASE || null, search: SEARCH || null }
+  return { tiles: (process.env.REROUTE_TILES ?? process.env.RUSTROUTE_TILES)?.replace(/\/$/, '') || null, base: (process.env.REROUTE_BASE ?? process.env.RUSTROUTE_BASE) || null, search: SEARCH || null }
 }
 const COORD = /^-?\d+(\.\d+)?,-?\d+(\.\d+)?$/
 const INSTANT = /^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d)?Z$/
@@ -80,7 +80,7 @@ async function backend(graph: string): Promise<Backend> {
   const found = (await backends()).backends.find((b) => b.name === graph)
   if (!found) {
     cached = null
-    throw new RouteError(`no running rustroute serve answers graph ${JSON.stringify(graph)}`)
+    throw new RouteError(`no running reroute serve answers graph ${JSON.stringify(graph)}`)
   }
   return found
 }
@@ -92,10 +92,10 @@ async function call(url: string, init?: RequestInit): Promise<unknown> {
     res = await fetch(url, { ...init, signal: AbortSignal.timeout(60000) })
   } catch (e) {
     cached = null
-    throw new RouteError(`rustroute serve at ${new URL(url).origin} did not answer: ${(e as Error).message}`)
+    throw new RouteError(`reroute serve at ${new URL(url).origin} did not answer: ${(e as Error).message}`)
   }
   const body = (await res.json().catch(() => null)) as { error?: { message?: string } } | null
-  if (!res.ok) throw new RouteError(body?.error?.message ?? `rustroute serve answered ${res.status}`)
+  if (!res.ok) throw new RouteError(body?.error?.message ?? `reroute serve answered ${res.status}`)
   return body
 }
 
@@ -159,7 +159,7 @@ export async function saveReport(report: string, mode: string, png: string | nul
 // reaches it, to try requests against.
 export async function openapi() {
   const { backends: found } = await backends()
-  const servers = found.map((b) => ({ url: b.public, description: `rustroute serve (${b.name})` }))
+  const servers = found.map((b) => ({ url: b.public, description: `reroute serve (${b.name})` }))
   for (const { url } of found) {
     try {
       const spec = (await call(`${url}/openapi.json`)) as Record<string, unknown>
@@ -168,5 +168,5 @@ export async function openapi() {
       // Gone since discovery: try the next one.
     }
   }
-  throw new RouteError(`no rustroute serve answers at ${SERVE.map((s) => s.url).join(', ')}`)
+  throw new RouteError(`no reroute serve answers at ${SERVE.map((s) => s.url).join(', ')}`)
 }

@@ -285,3 +285,15 @@ h1 { font-size: 16px; margin: 0; letter-spacing: -0.01em; }
 .docs-bar a { color: inherit; font-weight: 600; }
 .docs-loading { padding: 24px; color: var(--soft); }
 .docs-loading.err { color: #991B1B; }
+
+#floors {
+  position: absolute; bottom: 36px; right: 70px; z-index: 1; max-width: 120px; background: #fff; border-radius: 4px; box-shadow: 0 0 0 2px #0002;
+  max-height: calc(100% - 160px); overflow: auto;
+}
+#floors[hidden] { display: none; }
+#floors div:first-child { padding: 6px; font-weight: 600; border-bottom: 1px solid #ddd; }
+#floors button {
+  font: inherit; display: block; width: 100%; min-width: 29px; padding: 6px 4px; border: 0; background: none; cursor: pointer;
+}
+#floors button[aria-pressed=true] { background: #2b5d8a; color: #fff; }
+.archive-fields { display: grid; gap: 12px; padding: 14px 0; }

@@ -20,7 +20,7 @@ The container mounts the local `data/` directory at `/data`, so the output graph
 
 ```sh
 docker run --rm -v "$PWD/data:/data" --user "$(id -u):$(id -g)" \
-  quay.io/frozenbug/rustroute build in/monaco.osm.pbf -o out/monaco.rr
+  quay.io/frozenbug/reroute-engine build in/monaco.osm.pbf -o out/monaco.rr
 ```
 
 ## 3. Start the server
@@ -31,7 +31,7 @@ One graph supports all three travel modes and remains available across requests.
 docker run --rm --name monaco-router \
   -p 127.0.0.1:8091:8091 -p 127.0.0.1:8090:8090 \
   -v "$PWD/data:/data" \
-  quay.io/frozenbug/rustroute serve out/monaco.rr --listen 0.0.0.0:8091
+  quay.io/frozenbug/reroute-engine serve out/monaco.rr --listen 0.0.0.0:8091
 ```
 
 With the server running in the first terminal, check for `"status": "ok"` in the second.
@@ -72,7 +72,7 @@ In the second terminal, start the viewer on the router's Docker network using a 
 docker run --rm --network container:monaco-router \
   -e RUSTROUTE_SERVE=http://127.0.0.1:8091 \
   -e RUSTROUTE_PUBLIC_API=http://localhost:8091 \
-  -e RUSTROUTE_BASE=positron quay.io/frozenbug/rustroute-viewer
+  -e RUSTROUTE_BASE=positron quay.io/frozenbug/reroute-viewer
 ```
 
 Open [the Monaco walk](http://localhost:8090/?graph=monaco&mode=walk&a=7.4212,43.7379&b=7.4281,43.7412) to see the same coordinates on the map or switch modes to compare routes. When finished, stop the viewer before the router with Ctrl+C in each terminal.

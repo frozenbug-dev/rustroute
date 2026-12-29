@@ -1,4 +1,4 @@
-# rustroute documentation
+# Reroute documentation
 
 The [documentation site](https://frozenbug-dev.github.io/rustroute/) uses Fumapress on Fumadocs. With Node.js 24 or newer and Rust installed, run these commands from the repository root.
 
@@ -29,9 +29,9 @@ For relationships such as [turn history across a via point](content/concepts.mdx
 
 ## HTTP API Reference
 
-The dev and build commands run [generate.mjs](generate.mjs) to write the output of `rustroute openapi` to `public/openapi.json`. The [Fumapress OpenAPI plugin](https://press.fumadocs.dev/docs/plugins/api-docs) generates one searchable page per operation at `/http/{tag}/{operationId}`. The playground uses `http://127.0.0.1:8091` when the specification omits `servers`, leaving the downloadable JSON unchanged.
+The dev and build commands run [generate.mjs](generate.mjs) to write the output of `reroute openapi` to `public/openapi.json`. The [Fumapress OpenAPI plugin](https://press.fumadocs.dev/docs/plugins/api-docs) generates one searchable page per operation at `/http/{tag}/{operationId}`. The playground uses `http://127.0.0.1:8091` when the specification omits `servers`, leaving the downloadable JSON unchanged.
 
-Edit schemas and examples in [the Rust API](../crates/rustroute-cli/src/serve/api.rs). Link new operations from [the overview](content/http/index.mdx) and add new tag groups to [the sidebar](content/http/meta.json). Restart the dev server after changing the API or sidebar.
+Edit schemas and examples in [the Rust API](../crates/reroute-cli/src/serve/api.rs). Link new operations from [the overview](content/http/index.mdx) and add new tag groups to [the sidebar](content/http/meta.json). Restart the dev server after changing the API or sidebar.
 
 ## Verify changes
 

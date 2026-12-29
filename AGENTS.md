@@ -6,7 +6,7 @@ Open work is tracked in local, git-ignored plan files under `.agents/plans/`. Th
 
 ## What rustroute is
 
-rustroute is a routing engine written in Rust, in the same family as OSRM, GraphHopper or Valhalla. It works on OpenStreetMap (OSM) data and finds routes by car, by bike or on foot. It ships as one library (`rustroute-core`) and one binary (`rustroute`), and it is used like this:
+rustroute is a routing engine written in Rust, in the same family as OSRM, GraphHopper or Valhalla. It works on OpenStreetMap (OSM) data and finds routes by car, by bike or on foot. It ships as a routing library (`reroute-route-core`) and a shared binary (`reroute`), and it is used like this:
 
 1. You give it an OSM extract (a `.osm.pbf` file, e.g. Romania from Geofabrik).
 2. It **builds** a routing graph from it once and saves it as an `.rr` file.
@@ -14,7 +14,7 @@ rustroute is a routing engine written in Rust, in the same family as OSRM, Graph
 
 A route comes back as JSON: the line to draw, distance, time, turn-by-turn steps and, optionally, which lane to be in at every point.
 
-rustroute is the sister project of [rustile](https://github.com/frozenbug-dev/rustile), which turns the same OSM data into map tiles. rustile draws the map, including every lane of every street; rustroute finds the way and draws the route *inside the right lane* of that map. Both projects share the same workspace layout, lints and tooling, and they parse street lanes with the same code (`section.rs` here mirrors rustile's parser).
+The tile engine turns the same OSM data into map tiles. rustile draws the map, including every lane of every street; rustroute finds the way and draws the route *inside the right lane* of that map. Both projects share the same workspace layout, lints and tooling, and they parse street lanes with the same code (`section.rs` here mirrors rustile's parser).
 
 What matters most, in order:
 
@@ -32,8 +32,8 @@ mise run data:monaco              # download Monaco, a tiny extract that builds 
 cargo build --release --locked
 
 # build a graph, then ask for a route (coordinates are longitude,latitude)
-target/release/rustroute build data/in/monaco.osm.pbf -o data/out/monaco.rr
-target/release/rustroute route data/out/monaco.rr --mode walk \
+target/release/reroute build data/in/monaco.osm.pbf -o data/out/monaco.rr
+target/release/reroute route data/out/monaco.rr --mode walk \
   --from 7.4212,43.7379 --to 7.4281,43.7412 --connected -o data/out/route.json
 
 mise run check                    # what CI runs: formatting, lints, dependency audit, tests
@@ -43,7 +43,7 @@ For real work use Romania, which is big enough to show real problems and still b
 
 ```sh
 mise run data:romania
-target/release/rustroute build data/in/romania.osm.pbf -o data/out/romania.rr --sort-mib 512
+target/release/reroute build data/in/romania.osm.pbf -o data/out/romania.rr --sort-mib 512
 ```
 
 To **see** routes, run the server and the viewer, with the map from [reroute-styles](https://github.com/frozenbug-dev/reroute-styles) on `:3001` (in a checkout of it: `mise run data`, `mise run build`, `mise run serve`):
@@ -103,7 +103,7 @@ Then open e.g. `http://127.0.0.1:8090/?graph=romania&mode=car&a=21.2809,46.1691&
 
 ## How a route is made
 
-**1. Build (once per extract), in `rustroute-osm`.** The PBF is read in passes. Every road's node references are written out and sorted by node with an external sort: when the data does not fit the memory budget (`--sort-mib`), sorted chunks are spilled to disk and merged. Walking the sorted list shows where roads meet, which gives vertices and segments. Turn restriction relations are matched to the segments they mention. The result is saved atomically as an RR file (written to a temporary file, then renamed).
+**1. Build (once per extract), in `reroute-route-osm`.** The PBF is read in passes. Every road's node references are written out and sorted by node with an external sort: when the data does not fit the memory budget (`--sort-mib`), sorted chunks are spilled to disk and merged. Walking the sorted list shows where roads meet, which gives vertices and segments. Turn restriction relations are matched to the segments they mention. The result is saved atomically as an RR file (written to a temporary file, then renamed).
 
 The finished graph is then numbered by place and cut into nested **cells**, and the best ways through every cell are priced for each mode's built-in rules (`partition.rs`, `cells.rs`).
 
@@ -125,20 +125,20 @@ The finished graph is then numbered by place and cut into nested **cells**, and 
 
 - *A road is wrongly allowed or forbidden for a mode:* `access.rs` (tags, barriers), then `policy.rs`.
 - *Routes prefer the wrong kind of road:* `policy.rs` (`bias`, `walk_bias`) and the profile defaults in `profile.rs`.
-- *A wrong turn is allowed or a legal one refused:* `turns.rs`, `rustroute-osm/src/restriction.rs`, and the state handling in `search.rs`.
+- *A wrong turn is allowed or a legal one refused:* `turns.rs`, `reroute-route-osm/src/restriction.rs`, and the state handling in `search.rs`.
 - *The steps say the wrong thing:* `guidance.rs`.
 - *The route is in the wrong lane, or drawn in the wrong place:* `lanes.rs` (and `docs/lanes.md`). If the *map* draws lanes wrongly, the fix is in rustile.
 - *A tag you need is not available in guidance or lanes:* add it to `Tags::facts()` in `access.rs` and rebuild the graph.
-- *An HTTP endpoint or its documentation:* `rustroute-cli/src/serve/api.rs`; admission, shutdown and live refresh are in `serve/mod.rs`.
+- *An HTTP endpoint or its documentation:* `reroute-cli/src/serve/api.rs`; admission, shutdown and live refresh are in `serve/mod.rs`.
 
 ## Codebase structure
 
 ```
 rustroute/
 ├── crates/
-│   ├── rustroute-core/     the graph and everything that reads it (the bulk of the code)
-│   ├── rustroute-osm/      turns a PBF into a graph
-│   └── rustroute-cli/      the `rustroute` binary
+│   ├── reroute-route-core/     the graph and everything that reads it (the bulk of the code)
+│   ├── reroute-route-osm/      turns a PBF into a graph
+│   └── reroute-cli/      the `rustroute` binary
 ├── viewer/                 web app to look at routes and file review reports
 ├── docs/                   one page per feature, for users
 ├── schemas/                JSON Schema for every request and response document
@@ -147,7 +147,7 @@ rustroute/
 └── data/                   git-ignored: in/ for downloads, out/ for graphs, results, reports
 ```
 
-### `rustroute-core`: the graph and everything that reads it
+### `reroute-route-core`: the graph and everything that reads it
 
 Most changes happen here. The modules, grouped by what they are for:
 
@@ -185,7 +185,7 @@ Most changes happen here. The modules, grouped by what they are for:
   - Unit tests sit at the bottom of each module.
   - `tests.rs`: larger core tests, including an independent turn restriction interpreter used as a reference.
 
-### `rustroute-osm`: from PBF to graph
+### `reroute-route-osm`: from PBF to graph
 
 - `build.rs`: the whole PBF → graph conversion, behind one function, `build(path, &BuildOptions)`. It runs four steps:
   1. **Read.** One pass over the PBF keeps routable ways (with their road class) and turn restriction relations, and writes every node and every way's node references into a sort.
@@ -198,7 +198,7 @@ Most changes happen here. The modules, grouped by what they are for:
 - `restriction.rs`: matches turn restriction relations to segments.
 - `survey.rs`, `lib.rs`: element counts and surveys for the `inspect` command.
 
-### `rustroute-cli`: the binary
+### `reroute-cli`: the binary
 
 - `main.rs`: the commands, defined with clap: `inspect`, `build`, `validate`, `route`, `matrix`, `export`, `live`, `trip`, `serve`, `openapi`.
 - `route.rs`, `matrix.rs`, `trip.rs`, `live.rs`, `predict.rs`: one file per larger command.
@@ -300,7 +300,7 @@ mise run serve:romania  # the HTTP server on :8091 with live data (serve:monaco 
 mise run viewer         # the viewer on :8090, answering from that server
 ```
 
-- **Unit tests** live next to the code. **Integration tests** in `crates/rustroute-cli/tests/` run the real binary on the synthetic PBF, so ordinary tests need no downloads. Regenerate that PBF with `python3 crates/rustroute-cli/tests/fixtures/generate.py`.
+- **Unit tests** live next to the code. **Integration tests** in `crates/reroute-cli/tests/` run the real binary on the synthetic PBF, so ordinary tests need no downloads. Regenerate that PBF with `python3 crates/reroute-cli/tests/fixtures/generate.py`.
 - **Reference implementations stay separate.** Some tests compare the optimised code with a deliberately simple second implementation: the turn restriction interpreter in `tests.rs`, the 100 ms path walker for predictions, `examples/export/shortest.py`. Never let these share logic with the code they check, or they stop catching bugs.
 - **Rebuild the graph after build-time changes.** Anything in access, barriers, `facts()` or the build itself only shows up in a newly built graph.
 - **Look at it.** Lane and drawing changes must be checked in the viewer on several junctions and roundabouts, before and after. `viewer/shoot.mjs` can take the screenshots.
@@ -372,13 +372,13 @@ Read the section for the part you are changing.
 
 ### OpenAPI
 
-- The document is generated from the code: handlers carry `#[utoipa::path]`, and every request and response type derives `utoipa::ToSchema`. In `rustroute-core` the derive sits behind the `openapi` feature (`#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]`), which the CLI turns on. Add it to any new type that appears in a request or response.
+- The document is generated from the code: handlers carry `#[utoipa::path]`, and every request and response type derives `utoipa::ToSchema`. In `reroute-route-core` the derive sits behind the `openapi` feature (`#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]`), which the CLI turns on. Add it to any new type that appears in a request or response.
 - Component names must be unique: give generic names an alias (`#[schema(as = RouteRequest)]`, `#[cfg_attr(feature = "openapi", schema(as = ObservationDirection))]`).
 - Doc comments become the descriptions; on handlers the first line is the short title shown in the sidebar. Keep request examples in `request_body(..., example = ...)` working against Romania.
 - `rustroute openapi` prints the document; `tests/serve.rs` checks that every endpoint is in it.
 
-## Working with rustile
+## Working on tiles
 
-- The viewer's map is rustile's street tiles (`rustile build --streets`). If the **map** draws lanes wrongly (for example bus lanes that should continue through junctions), fix it in rustile's `rustile-streets`. If the **route** picks the wrong lane, fix it here.
-- The map lives in [reroute-styles](https://github.com/frozenbug-dev/reroute-styles): the Martin configuration, styles, sprites and the build with the published rustile image (`quay.io/frozenbug/rustile`, built from rustile's `master`). A street change in rustile reaches the map once it is merged to `master` and its Docker workflow has published the image; then run `mise run build` there, which pulls the latest image first.
-- rustile's default branch is `master`, but street work may be on another branch. Check which branch is checked out before committing there, and follow rustile's own AGENTS.md.
+The workspace includes both engines. Run `reroute graph build`, `reroute tile build` and `reroute osm` from the same binary. The current library paths and parity procedure are in [build comparisons](docs/build-parity.md). See the [tile development notes](docs/tile-development.md) for the imported renderer architecture and historical measurements. The workspace instructions here take precedence over old standalone commands in those notes.
+
+The local archive viewer uses Martin on port 3000. The external reroute-styles project still provides the styled map on port 3001. Verify lane changes on both the map and the route. Share lane connectivity rules in reroute-streets and keep drawing and route legality in their consumers.

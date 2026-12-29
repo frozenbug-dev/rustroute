@@ -13,8 +13,8 @@ From the directory containing `data/`, use the [CLI](/cli) to build the graph an
 
 ```sh
 mkdir -p data/out
-rustroute build data/in/region.osm.pbf -o data/out/region.rr
-rustroute validate data/out/region.rr
+reroute build data/in/region.osm.pbf -o data/out/region.rr
+reroute validate data/out/region.rr
 ```
 
 Review import diagnostics for missing nodes and unresolved turns, which file validation cannot detect. Use `build --strict` to reject any nonzero import diagnostic and `--tmp-dir` to relocate [temporary sort files](/scale#building-the-graph).
@@ -24,14 +24,14 @@ Review import diagnostics for missing nodes and unresolved turns, which file val
 **Native server**
 
 ```sh
-rustroute serve data/out/region.rr --listen 127.0.0.1:8091
+reroute serve data/out/region.rr --listen 127.0.0.1:8091
 ```
 
 **Docker**
 
 ```sh
 docker run --rm -p 127.0.0.1:8091:8091 -v "$PWD/data:/data" \
-  quay.io/frozenbug/rustroute serve out/region.rr --listen 0.0.0.0:8091
+  quay.io/frozenbug/reroute-engine serve out/region.rr --listen 0.0.0.0:8091
 ```
 
 Check the graph name and `source_sha256` in [server health](http://localhost:8091/health) if [requests](/reference) still use old map data.

@@ -11,10 +11,10 @@ const openapi = {
   staleTime: 60_000,
 }
 
-// /docs: the HTTP API of `rustroute serve`, rendered by Scalar. "Try it" sends requests to
+// /docs: the HTTP API of `reroute serve`, rendered by Scalar. "Try it" sends requests to
 // the servers listed in the document (RUSTROUTE_PUBLIC_API, else RUSTROUTE_SERVE).
 export const Route = createFileRoute('/docs')({
-  head: () => ({ meta: [{ title: 'rustroute API' }], links: [{ rel: 'stylesheet', href: scalarCss }] }),
+  head: () => ({ meta: [{ title: 'Reroute API' }], links: [{ rel: 'stylesheet', href: scalarCss }] }),
   loader: ({ context }) => context.queryClient.ensureQueryData(openapi),
   component: Docs,
   errorComponent: ({ error }) => (

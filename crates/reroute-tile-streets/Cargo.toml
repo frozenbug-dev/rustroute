@@ -1,0 +1,16 @@
+[package]
+name = "reroute-tile-streets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+reroute-streets.workspace = true
+i_overlay.workspace = true
+reroute-tile-core.workspace = true
+reroute-tile-geom.workspace = true
+
+[lints]
+workspace = true

@@ -112,7 +112,7 @@ A* and Dijkstra returned identical weights for every Germany pair. A route betwe
 
 ### Warm server latency on Romania
 
-Median of repeated requests to one `rustroute serve` process (4 worker threads, typical speeds loaded), before and after the December 2026 search and policy work. Every response except the `settled` counter was byte-identical before and after.
+Median of repeated requests to one `reroute serve` process (4 worker threads, typical speeds loaded), before and after the December 2026 search and policy work. Every response except the `settled` counter was byte-identical before and after.
 
 | Request | Before | After | States settled |
 |---|---|---|---|
@@ -184,17 +184,17 @@ What to know:
 
 ```sh
 curl -fL -o data/in/europe.osm.pbf https://download.geofabrik.de/europe-latest.osm.pbf
-/usr/bin/time -v target/release/rustroute build data/in/europe.osm.pbf -o data/out/europe.rr --sort-mib 3072   # needs a few hundred GB of free disk
+/usr/bin/time -v target/release/reroute build data/in/europe.osm.pbf -o data/out/europe.rr --sort-mib 3072   # needs a few hundred GB of free disk
 python3 bench/routing.py data/out/europe.rr --memory-max 45G --short 16 --long 6 --matrices 1 --load 40 --repeat 2
 
 curl -fL -o data/in/planet.osm.pbf https://planet.openstreetmap.org/pbf/planet-latest.osm.pbf   # a mirror is kinder and faster
-/usr/bin/time -v target/release/rustroute build data/in/planet.osm.pbf -o data/out/planet.rr --sort-mib 6144   # needs about 1.5 TB of free disk
+/usr/bin/time -v target/release/reroute build data/in/planet.osm.pbf -o data/out/planet.rr --sort-mib 6144   # needs about 1.5 TB of free disk
 python3 bench/routing.py data/out/planet.rr --memory-max 48G --short 20 --matrices 3 --slow-modes-km 9000
 
 curl -fL -o data/in/germany.osm.pbf https://download.geofabrik.de/europe/germany-latest.osm.pbf
-/usr/bin/time -v target/release/rustroute build data/in/germany.osm.pbf -o data/out/germany.rr --sort-mib 2048
-target/release/rustroute validate data/out/germany.rr       # includes "capacity"
-target/release/rustroute route data/out/germany.rr --from 13.3777,52.5163 --to 11.5755,48.1374 --mode car --connected
+/usr/bin/time -v target/release/reroute build data/in/germany.osm.pbf -o data/out/germany.rr --sort-mib 2048
+target/release/reroute validate data/out/germany.rr       # includes "capacity"
+target/release/reroute route data/out/germany.rr --from 13.3777,52.5163 --to 11.5755,48.1374 --mode car --connected
 ```
 
 ### Indexed source updates

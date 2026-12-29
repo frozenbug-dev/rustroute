@@ -36,7 +36,7 @@ run = ["cargo clippy --workspace --all-targets --fix --allow-dirty --allow-stage
 
 [tasks.check]
 description = "Lint and test"
-depends = ["lint"]
+depends = ["lint", "data:monaco"]
 run = "cargo test --workspace"
 
 [tasks."smoke:monaco"]
@@ -44,7 +44,9 @@ description = "Compare spilled and in-memory builds, route in all modes, cross-c
 depends = ["data:monaco"]
 run = [
   "python3 bench/measure.py data/in/monaco.osm.pbf 7.4212,43.7379 7.4281,43.7412 --sort-mib 1 --compare",
-  "target/release/rustroute build data/in/monaco.osm.pbf -o data/out/monaco.rr",
+  "target/release/reroute build data/in/monaco.osm.pbf -o data/out/monaco.rr",
+  "target/release/reroute tile build --osm data/in/monaco.osm.pbf -o data/out/monaco.pmtiles --streets",
+  "target/release/reroute tile inspect data/out/monaco.pmtiles",
   "python3 bench/export_check.py data/out/monaco.rr",
   "python3 bench/astar_check.py data/out/monaco.rr --box 7.409,43.725,7.439,43.751 --pairs 30",
 ]
@@ -58,43 +60,170 @@ run = "python3 bench/measure.py data/in/romania.osm.pbf 26.0975,44.435 26.0874,4
 description = "Measure routes, matrices, load and memory of a server on Romania"
 depends = ["data:romania"]
 run = [
-  "test -f data/out/romania.rr || target/release/rustroute build data/in/romania.osm.pbf -o data/out/romania.rr --sort-mib 512",
+  "test -f data/out/romania.rr || target/release/reroute build data/in/romania.osm.pbf -o data/out/romania.rr --sort-mib 512",
   "python3 bench/routing.py data/out/romania.rr",
 ]
 
 [tasks.viewer]
-description = "Route viewer on :8090 (TanStack Start), answering from rustroute serve (start serve:romania first; RUSTROUTE_SERVE for other servers)"
+description = "Route viewer on :8090 (TanStack Start), answering from reroute serve (start serve:romania first; RUSTROUTE_SERVE for other servers)"
 dir = "viewer"
 run = ["npm ci --no-fund --no-audit", "npm run dev"]
 
 [tasks."viewer:check"]
 description = "Typecheck and build the viewer"
 dir = "viewer"
-run = ["npm ci --no-fund --no-audit", "npm run typecheck", "npm run build"]
+run = [
+  "npm ci --no-fund --no-audit",
+  "node --test tiles/sources.test.mjs",
+  "npm run typecheck",
+  "npm run build",
+]
 
 [tasks."serve:monaco"]
-description = "rustroute serve on :8091 over Monaco (builds the graph if missing). Set RUSTROUTE_API_KEY to publish live feeds over HTTP"
+description = "reroute serve on :8091 over Monaco (builds the graph if missing). Set RUSTROUTE_API_KEY to publish live feeds over HTTP"
 depends = ["data:monaco"]
 run = [
   "cargo build --release",
-  "test -f data/out/monaco.rr || target/release/rustroute build data/in/monaco.osm.pbf -o data/out/monaco.rr",
-  "target/release/rustroute serve data/out/monaco.rr --listen 127.0.0.1:8091 --live data/out/monaco.live",
+  "test -f data/out/monaco.rr || target/release/reroute build data/in/monaco.osm.pbf -o data/out/monaco.rr",
+  "target/release/reroute serve data/out/monaco.rr --listen 127.0.0.1:8091 --live data/out/monaco.live",
 ]
 
 [tasks."serve:romania"]
-description = "rustroute serve on :8091 over Romania with live data and typical speeds (builds the graph if missing). Set RUSTROUTE_API_KEY to publish live feeds over HTTP"
+description = "reroute serve on :8091 over Romania with live data and typical speeds (builds the graph if missing). Set RUSTROUTE_API_KEY to publish live feeds over HTTP"
 depends = ["data:romania"]
 run = [
   "cargo build --release",
-  "test -f data/out/romania.rr || target/release/rustroute build data/in/romania.osm.pbf -o data/out/romania.rr --sort-mib 512",
-  "target/release/rustroute serve data/out/romania.rr --listen 127.0.0.1:8091 --live data/out/romania.live --typical examples/predict/bucharest-typical.json",
+  "test -f data/out/romania.rr || target/release/reroute build data/in/romania.osm.pbf -o data/out/romania.rr --sort-mib 512",
+  "target/release/reroute serve data/out/romania.rr --listen 127.0.0.1:8091 --live data/out/romania.live --typical examples/predict/bucharest-typical.json",
 ]
 
 [tasks."example:ortools"]
-description = "Solve a two-van Monaco delivery problem with OR-Tools on a rustroute matrix, then replay it"
+description = "Solve a two-van Monaco delivery problem with OR-Tools on a reroute matrix, then replay it"
 depends = ["data:monaco"]
 run = [
   "cargo build --release",
-  "test -f data/out/monaco.rr || target/release/rustroute build data/in/monaco.osm.pbf -o data/out/monaco.rr",
+  "test -f data/out/monaco.rr || target/release/reroute build data/in/monaco.osm.pbf -o data/out/monaco.rr",
   "mise x uv@0.13.13 -- uv run --no-project --python 3.13 --with ortools==9.15.6755 python examples/ortools/vrp.py data/out/monaco.rr",
 ]
+
+[tasks."data:planet"]
+description = "Download the latest planet PBF (~90 GB) from planet.openstreetmap.org"
+run = "mkdir -p data/in && test -f data/in/planet.osm.pbf || curl -fL -o data/in/planet.osm.pbf https://planet.openstreetmap.org/pbf/planet-latest.osm.pbf"
+
+[tasks."data:water"]
+description = "Download osmdata water polygons (for the ocean layer): simplified (24 MB) and full (935 MB)"
+run = """
+mkdir -p data/in
+for f in simplified-water-polygons-split-3857 water-polygons-split-3857; do
+  if [ ! -d data/in/$f ]; then
+    curl -fL -o data/in/$f.zip https://osmdata.openstreetmap.de/download/$f.zip
+    unzip -q -o data/in/$f.zip -d data/in && rm data/in/$f.zip
+  fi
+done
+"""
+
+[tasks."data:natural-earth"]
+description = "Download the Natural Earth shapefiles: the world at z0-5, physical labels, bathymetry (75 MB)"
+run = """
+mkdir -p data/in/natural-earth && cd data/in/natural-earth
+for f in 110m/physical/ne_110m_ocean 50m/physical/ne_50m_ocean 10m/physical/ne_10m_ocean \
+  110m/physical/ne_110m_lakes 50m/physical/ne_50m_lakes \
+  110m/cultural/ne_110m_admin_0_boundary_lines_land 50m/cultural/ne_50m_admin_0_boundary_lines_land \
+  10m/cultural/ne_10m_admin_0_boundary_lines_land 50m/cultural/ne_50m_admin_0_countries \
+  10m/physical/ne_10m_geography_regions_polys 10m/physical/ne_10m_geography_marine_polys \
+  10m/physical/ne_10m_bathymetry_all; do
+  n=$(basename $f)
+  if [ ! -f $n.shp ] && [ ! -f $n.done ]; then
+    curl -fL -o $n.zip https://naciscdn.org/naturalearth/$f.zip && unzip -q -o $n.zip && rm $n.zip && touch $n.done
+  fi
+done
+"""
+
+[tasks."data:land-cover"]
+description = "Download the VersaTiles land cover: the world at z0-8, and z9-10 within LAND_COVER_BOUNDS (default Romania; about 400 MB)"
+run = """
+bounds=${LAND_COVER_BOUNDS:-20.2,43.6,29.8,48.3}
+url=https://download.versatiles.org/landcover-vector/landcover-vector.versatiles
+if [ ! -f data/in/land-cover.pmtiles ]; then
+  mkdir -p data/in
+  mise x github:versatiles-org/versatiles-rs@5.19.0 -- versatiles convert --compress gzip \\
+    "[,vpl](from_stacked [ from_container filename='$url' | filter level_max=8, from_container filename='$url' | filter level_min=9 bbox=[$bounds] ])" \\
+    data/in/land-cover.part.pmtiles
+  mv data/in/land-cover.part.pmtiles data/in/land-cover.pmtiles
+fi
+"""
+
+[tasks."data:timezones"]
+description = "Download timezone-boundary-builder's time zone polygons, oceans included (85 MB, 130 MB unpacked)"
+run = """
+mkdir -p data/in
+if [ ! -d data/in/timezones ]; then
+  curl -fL -o data/in/timezones.zip \
+    https://github.com/evansiroky/timezone-boundary-builder/releases/latest/download/timezones-with-oceans.shapefile.zip
+  mkdir -p data/in/timezones && unzip -q -o -j data/in/timezones.zip -d data/in/timezones && rm data/in/timezones.zip
+fi
+"""
+
+[tasks."data:importance"]
+description = "Download Nominatim's Wikipedia importance file, for ranking POIs and places (322 MB)"
+# The server refuses curl; wget is what Nominatim documents.
+run = """
+f=data/in/wikimedia-importance.csv.gz
+mkdir -p data/in
+test -f $f || { wget -O $f.part https://nominatim.org/data/wikimedia-importance.csv.gz && mv $f.part $f; }
+"""
+
+[tasks."build:monaco"]
+description = "Build Monaco as MLT and MVT into data/out/"
+depends = ["data:monaco"]
+run = [
+  "cargo run --release -- tile build --osm data/in/monaco.osm.pbf -o data/out/monaco.pmtiles",
+  "cargo run --release -- tile build --osm data/in/monaco.osm.pbf -o data/out/monaco-mvt.pmtiles --format mvt",
+]
+
+[tasks."build:romania"]
+description = "Build Romania as MLT into data/out/"
+depends = ["data:romania", "data:water", "data:natural-earth", "data:timezones", "data:importance"]
+run = """
+mkdir -p data/out
+cargo run --release -- tile build --osm data/in/romania.osm.pbf -o data/out/romania.pmtiles \
+  --natural-earth data/in/natural-earth --water-polygons data/in/water-polygons-split-3857 \
+  --simplified-water-polygons data/in/simplified-water-polygons-split-3857 \
+  --timezones data/in/timezones --importance data/in/wikimedia-importance.csv.gz
+"""
+
+[tasks."build:planet"]
+description = "Build the planet as MLT (about 420 GB of disk at peak, 64 GB RAM: about 21 min on 16 cores)"
+depends = ["data:planet", "data:water", "data:natural-earth", "data:timezones", "data:importance"]
+run = """
+mkdir -p data/out
+/usr/bin/time -v cargo run --release -- tile build --osm data/in/planet.osm.pbf \
+  -o data/out/planet.pmtiles --natural-earth data/in/natural-earth \
+  --water-polygons data/in/water-polygons-split-3857 \
+  --simplified-water-polygons data/in/simplified-water-polygons-split-3857 \
+  --timezones data/in/timezones --importance data/in/wikimedia-importance.csv.gz
+"""
+
+[tasks."bench:tiles:romania"]
+description = "Benchmark rustile against Planetiler on Romania in Docker (2 runs each, MLT and MVT)"
+depends = ["data:romania", "data:water"]
+run = "bench/compare.sh romania 2"
+
+[tasks."diff:romania"]
+description = "Diff an unmerged rustile Romania build against Planetiler's MVT output (from bench:romania)"
+depends = ["data:romania", "data:water"]
+run = """
+mkdir -p data/bench
+cargo run --release -- tile build --osm data/in/romania.osm.pbf -o data/bench/romania-rustile-nomerge.pmtiles --no-merge \
+  --water-polygons data/in/water-polygons-split-3857 --simplified-water-polygons data/in/simplified-water-polygons-split-3857
+cargo run --release -- tile diff data/bench/romania-rustile-nomerge.pmtiles data/bench/out/planetiler-mvt.pmtiles | tee data/bench/romania-diff.txt
+"""
+
+[tasks.serve]
+description = "Serve the archives in data/out/ with Martin on :3000 and the viewer on :8080"
+run = "mkdir -p data/out && docker compose up"
+
+[tasks.structures]
+description = "Open the MapLibre bridge and tunnel viewer on :5184 with Martin on :3001"
+dir = "viewer/tiles/structures"
+run = "npm run dev -- --port 5184 --strictPort"

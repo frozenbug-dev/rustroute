@@ -1,0 +1,21 @@
+services:
+  martin:
+    image: ghcr.io/maplibre/martin:2.1.0
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    # Martin picks up new and rebuilt archives in data/out/ without a restart.
+    volumes:
+      - ./data/out:/files:ro
+      - ./viewer/tiles/arrows:/sprites/arrows:ro
+      - ./viewer/tiles/patterns:/sprites/patterns:ro
+    command: ["--webui", "enable-for-all", "--sprite", "/sprites/arrows", "--sprite", "/sprites/patterns", "/files"]
+
+  viewer:
+    build: ./viewer
+    ports:
+      - "8080:8090"
+    environment:
+      REROUTE_BASE: archives
+      REROUTE_SERVE: ""
+      REROUTE_SEARCH: ""

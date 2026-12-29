@@ -306,7 +306,7 @@ def main():
     p.add_argument("graph")
     p.add_argument("-o", "--output", type=pathlib.Path)
     p.add_argument("--compare", type=pathlib.Path)
-    p.add_argument("--bin", default="target/release/rustroute")
+    p.add_argument("--bin", default="target/release/reroute")
     p.add_argument("--area", choices=AREAS, help="default: from the graph's file name")
     p.add_argument("--modes", default="car,bike,walk")
     p.add_argument("--guidance", action="store_true", help="request steps and lanes like the viewer")

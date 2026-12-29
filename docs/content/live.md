@@ -8,14 +8,14 @@ description: Close one direction of a road for a limited time and verify the cha
 Configure the same `RUSTROUTE_API_KEY` in the [native server](/serve) and publishing client environments. Keep it out of browser code and use TLS for remote writes.
 
 ```sh
-rustroute serve data/out/region.rr --listen 127.0.0.1:8091 --live data/out/region.live
+reroute serve data/out/region.rr --listen 127.0.0.1:8091 --live data/out/region.live
 ```
 
 If the store already has a revision, record `store.current` from [`GET /live`](/http/live/liveStatus) for rollback.
 
 ## Identify the road
 
-Use `trace[].span.way` from a [route](/reference#route-fields) and check the OSM node order with `rustroute inspect data/out/region.rr --way WAY_ID`. A `forward` closure follows that order, while `backward` covers traversals with `reverse: true`.
+Use `trace[].span.way` from a [route](/reference#route-fields) and check the OSM node order with `reroute inspect data/out/region.rr --way WAY_ID`. A `forward` closure follows that order, while `backward` covers traversals with `reverse: true`.
 
 Save the feed as `closure.json`, substituting your way ID, publication time and work window. Reusing an observation ID replaces that observation across the store.
 

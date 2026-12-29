@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-default-members = ["crates/rustroute-cli"]
+default-members = ["crates/reroute-cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -36,9 +36,10 @@ must_use_candidate = "allow"
 many_single_char_names = "allow"
 
 [workspace.dependencies]
-reroute-engine = { path = "crates/reroute-engine" }
-rustroute-core = { path = "crates/rustroute-core" }
-rustroute-osm = { path = "crates/rustroute-osm" }
+reroute-streets = { path = "crates/reroute-streets" }
+reroute-osm = { path = "crates/reroute-osm" }
+reroute-route-core = { path = "crates/reroute-route-core" }
+reroute-route-osm = { path = "crates/reroute-route-osm" }
 
 crc32fast = "1"
 bytemuck = { version = "1", features = ["derive"] }
@@ -51,7 +52,7 @@ sha2 = "0.10"
 rustix = { version = "1", default-features = false, features = ["fs"] }
 self_cell = { version = "1.2", default-features = false }
 quick-xml = { version = "0.42", default-features = false }
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 tempfile = "3"
 mimalloc = { version = "0.1", default-features = false }
 osmpbf = "0.3"
@@ -70,6 +71,25 @@ axum = { version = "0.8", default-features = false, features = [
 tokio = { version = "1", features = ["rt-multi-thread", "net", "signal", "sync", "time", "macros"] }
 utoipa = { version = "6", default-features = false, features = ["macros"] }
 utoipa-axum = "0.3"
+
+reroute-tile-core = { path = "crates/reroute-tile-core" }
+reroute-tile-geom = { path = "crates/reroute-tile-geom" }
+reroute-tile-osm = { path = "crates/reroute-tile-osm" }
+reroute-tile-sort = { path = "crates/reroute-tile-sort" }
+reroute-tile-mlt = { path = "crates/reroute-tile-mlt" }
+reroute-tile-archive = { path = "crates/reroute-tile-archive" }
+reroute-tile-shortbread = { path = "crates/reroute-tile-shortbread" }
+reroute-tile-streets = { path = "crates/reroute-tile-streets" }
+reroute-tile-sources = { path = "crates/reroute-tile-sources" }
+i_overlay = "9.2.1"
+mlt-core = "0.26"
+pmtiles = { version = "0.28", default-features = false, features = ["write"] }
+fjall = "3.1.13"
+libc = "0.2"
+rusqlite = { version = "0.43", features = ["bundled"] }
+twox-hash = { version = "2.1", default-features = false, features = ["xxhash3_128"] }
+shapefile = { version = "0.9", default-features = false }
+reroute-tile-build = { path = "crates/reroute-tile-build" }
 
 [profile.release]
 lto = "thin"

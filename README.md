@@ -1,8 +1,21 @@
-# rustroute
+# Reroute Engine
+
+Build routing graphs and vector tiles from one OpenStreetMap extract with a single executable. The graph and tile commands share PBF decoding and lane connectivity rules. Each can run independently.
+
+```sh
+mise run data:monaco
+cargo build --release --locked
+mkdir -p data/out
+target/release/reroute graph build data/in/monaco.osm.pbf -o data/out/monaco.rr
+target/release/reroute tile build --osm data/in/monaco.osm.pbf --streets -o data/out/monaco.pmtiles
+target/release/reroute tile inspect data/out/monaco.pmtiles
+```
+
+See the [tile guides](docs/content/tiles/index.mdx), [incremental graph updates](docs/reroute-engine.md) and [build comparisons](docs/build-parity.md). Tile archives currently require a full build.
 
 [Documentation](https://frozenbug-dev.github.io/rustroute/) · [HTTP API Reference](https://frozenbug-dev.github.io/rustroute/http/) · [Build the docs locally](docs/README.md)
 
-rustroute is a routing engine for [OpenStreetMap](https://www.openstreetmap.org/) data, written in Rust, in the same family as OSRM, GraphHopper or Valhalla. Give it an OSM extract of a city, a country or a region, and it answers "how do I get from A to B?" by car, by bike or on foot.
+The Rust routing engine finds routes by car, by bike or on foot using [OpenStreetMap](https://www.openstreetmap.org/) extracts.
 
 - **Routes** with distance, travel time, the line to draw (GeoJSON), turn-by-turn directions and, if you ask, the lane to be in at every point.
 - **Matrices**: travel times and distances between many stops at once, for delivery planning and optimizers.
@@ -11,7 +24,7 @@ rustroute is a routing engine for [OpenStreetMap](https://www.openstreetmap.org/
 - **Departure times**: the earliest arrival for a given departure, from typical speeds by time of week.
 - **Custom rules**: avoid road types, penalise left turns, forbid steps, set vehicle size and more, per request.
 
-It ships as a single binary with an HTTP API described by OpenAPI, and as two Docker images: the server (6 MB) and a [route viewer](#see-routes-on-a-map) web app. The routes can be drawn lane by lane over map tiles made by its sister project [rustile](https://github.com/frozenbug-dev/rustile).
+The HTTP routing server publishes its API through OpenAPI. The [viewer](#see-routes-on-a-map) draws routes lane by lane.
 
 > **Status: prototype.** The router follows a subset of OSM rules. Check the graph diagnostics before relying on a route: unresolved turn restrictions can leave prohibited turns available. Departure-time routes use hand-written typical speeds, not calibrated historical data.
 
@@ -26,11 +39,11 @@ curl -fL -o data/in/monaco.osm.pbf https://download.geofabrik.de/europe/monaco-l
 
 # 2. Build the routing graph (once per extract; Romania takes about 10 s)
 docker run --rm -v "$PWD/data:/data" --user "$(id -u):$(id -g)" \
-  quay.io/frozenbug/rustroute build in/monaco.osm.pbf -o out/monaco.rr
+  quay.io/frozenbug/reroute-engine build in/monaco.osm.pbf -o out/monaco.rr
 
 # 3. Serve it over HTTP
 docker run --rm -p 8091:8091 -v "$PWD/data:/data" \
-  quay.io/frozenbug/rustroute serve out/monaco.rr --listen 0.0.0.0:8091
+  quay.io/frozenbug/reroute-engine serve out/monaco.rr --listen 0.0.0.0:8091
 
 # 4. Ask for a route (in another terminal)
 curl -s localhost:8091/route \
@@ -39,15 +52,15 @@ curl -s localhost:8091/route \
 # 5. Or open the viewer on http://localhost:8090/?graph=monaco and click two points
 docker run --rm -p 8090:8090 --add-host host.docker.internal:host-gateway \
   -e RUSTROUTE_SERVE=http://host.docker.internal:8091 -e RUSTROUTE_PUBLIC_API=http://localhost:8091 \
-  -e RUSTROUTE_BASE=positron quay.io/frozenbug/rustroute-viewer
+  -e RUSTROUTE_BASE=positron quay.io/frozenbug/reroute-viewer
 ```
 
 Coordinates are always `[longitude, latitude]`. The server image runs from `/data`, so paths are relative to the folder you mount. The viewer is described in [the viewer image](#the-viewer-image).
 
 | Image | What it is |
 |---|---|
-| `quay.io/frozenbug/rustroute` | The `rustroute` binary on an empty image (about 6 MB): build graphs, serve them, every [command](#command-line) |
-| `quay.io/frozenbug/rustroute-viewer` | The [route viewer](#see-routes-on-a-map) on Node (about 190 MB), configured with environment variables when it starts |
+| `quay.io/frozenbug/reroute-engine` | The `reroute` binary supports all [commands](#command-line) for graphs, vector tiles and OSM updates |
+| `quay.io/frozenbug/reroute-viewer` | The [route viewer](#see-routes-on-a-map) on Node (about 190 MB), configured with environment variables when it starts |
 
 Both are built for `linux/amd64` and `linux/arm64`. `latest` follows the `main` branch, `sha-<commit>` pins a build, and releases are tagged `1.2.3`, `1.2` and `1`.
 
@@ -70,7 +83,7 @@ docker compose up -d                 # the API on http://localhost:8091, the vie
 
 The server speaks JSON over HTTP. Every request and response carries `"schema": 1`. Distances are in millimetres (`distance_mm`) and durations in milliseconds (`duration_ms`).
 
-**The full reference is the OpenAPI document at `GET /openapi.json`** (OpenAPI 3.1): every endpoint, field, status code and an example request for each. Load it into any OpenAPI tool to browse it or generate a client, or print it without a server with `rustroute openapi`. The route viewer renders it as interactive documentation at <http://127.0.0.1:8090/docs> (see [See routes on a map](#see-routes-on-a-map)).
+**The full reference is the OpenAPI document at `GET /openapi.json`** (OpenAPI 3.1): every endpoint, field, status code and an example request for each. Load it into any OpenAPI tool to browse it or generate a client, or print it without a server with `reroute openapi`. The route viewer renders it as interactive documentation at <http://127.0.0.1:8090/docs> (see [See routes on a map](#see-routes-on-a-map)).
 
 | Endpoint | What it does |
 |---|---|
@@ -160,8 +173,8 @@ A warm city route takes about 5–12 ms. See [serving](docs/serve.md) for worker
 Everything the server does is also available from the command line, which reads and writes the same JSON. Use the Docker image as the binary, or build it from source with Rust (see [Development](#development)):
 
 ```sh
-alias rustroute='docker run --rm -v "$PWD:/data" --user "$(id -u):$(id -g)" quay.io/frozenbug/rustroute'
-rustroute route data/out/monaco.rr --mode bike --from 7.4212,43.7379 --to 7.4281,43.7412 --connected
+alias reroute='docker run --rm -v "$PWD:/data" --user "$(id -u):$(id -g)" quay.io/frozenbug/reroute-engine'
+reroute route data/out/monaco.rr --mode bike --from 7.4212,43.7379 --to 7.4281,43.7412 --connected
 ```
 
 The alias mounts the current folder, so run it from a checkout of this repository to use the files in `examples/`. On the command line, points are `longitude,latitude`. Without `-o`, results go to stdout as JSON; log messages go to stderr and follow `RUST_LOG`.
@@ -183,7 +196,7 @@ The alias mounts the current folder, so run it from a checkout of this repositor
 [The Monaco bike request](examples/monaco-bike.json) penalises primary and secondary roads, slows travel on rough surfaces, adds four seconds per left turn and forbids steps:
 
 ```sh
-rustroute route data/out/monaco.rr --request examples/monaco-bike.json
+reroute route data/out/monaco.rr --request examples/monaco-bike.json
 ```
 
 `trace[].explanation` shows which rules applied. The router minimises `weight`; `duration_ms` is the travel time. See [routing policies](docs/policies.md) for the rule syntax, zones, conditional access and vehicle limits.
@@ -195,8 +208,8 @@ rustroute route data/out/monaco.rr --request examples/monaco-bike.json
 ### Matrices and exports for optimizers
 
 ```sh
-rustroute matrix data/out/monaco.rr --request examples/monaco-stops.json
-rustroute export data/out/monaco.rr --view evaluated --mode car -o data/out/monaco-car-states
+reroute matrix data/out/monaco.rr --request examples/monaco-stops.json
+reroute export data/out/monaco.rr --view evaluated --mode car -o data/out/monaco-car-states
 ```
 
 Exports are CSV tables of the raw graph (`base`) or of the legal states and transitions for one profile (`evaluated`). `mise run example:ortools` plans two vans with time windows in OR-Tools on a rustroute matrix. See [optimizer interfaces](docs/optimizer.md).
@@ -208,9 +221,9 @@ Drive to the best of several car parks, counting parking time, fees and availabi
 ### Live traffic and departure times
 
 ```sh
-rustroute live publish examples/live/bucharest.json --store data/out/romania.live --graph data/out/romania.rr
-rustroute route data/out/romania.rr --from 26.0975,44.435 --to 26.0874,44.446 --live data/out/romania.live
-rustroute route data/out/romania.rr --from 26.0418,44.4475 --to 26.1520,44.4120 \
+reroute live publish examples/live/bucharest.json --store data/out/romania.live --graph data/out/romania.rr
+reroute route data/out/romania.rr --from 26.0975,44.435 --to 26.0874,44.446 --live data/out/romania.live
+reroute route data/out/romania.rr --from 26.0418,44.4475 --to 26.1520,44.4120 \
   --depart-at 2026-12-16T06:15:00Z --typical examples/predict/bucharest-typical.json
 ```
 
@@ -220,11 +233,11 @@ Feeds are merged into numbered revisions, published atomically and can be rolled
 
 The [route viewer](viewer/) is a web app for looking at routes. Search for addresses or click to place A and B, drag the pins to reroute and switch between car, bike and walk. The panel shows distance, time, the steps and the OSM ways on the route; from zoom 16 the route is drawn in its lane over rustile's street detail. **Review route** lets you flag wrong parts of a route and export a report, and `/docs` shows the API reference, where you can try every endpoint.
 
-The viewer runs no routing itself: it asks one or more running `rustroute serve` instances for everything, so start a server first.
+The viewer runs no routing itself: it asks one or more running `reroute serve` instances for everything, so start a server first.
 
 ### The viewer image
 
-`quay.io/frozenbug/rustroute-viewer` runs the viewer on port 8090. It is configured with environment variables when the container starts, never when the image is built, so the same image works with any server and tile host:
+`quay.io/frozenbug/reroute-viewer` runs the viewer on port 8090. It is configured with environment variables when the container starts, never when the image is built, so the same image works with any server and tile host:
 
 | Variable | What it sets | Default |
 |---|---|---|
@@ -243,10 +256,10 @@ Next to a server in the same Docker network (this is what the [Compose example](
 ```sh
 docker network create rustroute
 docker run -d --name rustroute --network rustroute -p 8091:8091 -v "$PWD/data:/data" \
-  quay.io/frozenbug/rustroute serve out/monaco.rr --listen 0.0.0.0:8091
+  quay.io/frozenbug/reroute-engine serve out/monaco.rr --listen 0.0.0.0:8091
 docker run -d --name viewer --network rustroute -p 8090:8090 -v viewer-reports:/data \
   -e RUSTROUTE_SERVE=http://rustroute:8091 -e RUSTROUTE_PUBLIC_API=http://localhost:8091 \
-  -e RUSTROUTE_BASE=positron quay.io/frozenbug/rustroute-viewer
+  -e RUSTROUTE_BASE=positron quay.io/frozenbug/reroute-viewer
 ```
 
 With a server already running on your machine, reach it through `host.docker.internal`, as in the [quick start](#quick-start-with-docker). The server must listen on an address the container can reach (`--listen 0.0.0.0:8091`, or a port published from its own container). On Linux, `--network host` is shorter: the viewer then sees `http://127.0.0.1:8091`, its default.
@@ -290,8 +303,8 @@ The router projects each point onto the nearest eligible road within `radius_m` 
 ### Inspect and build
 
 ```sh
-rustroute inspect data/in/monaco.osm.pbf --survey
-rustroute inspect data/out/monaco.rr --way 4227277
+reroute inspect data/in/monaco.osm.pbf --survey
+reroute inspect data/out/monaco.rr --way 4227277
 ```
 
 Inspecting a PBF logs element counts; `--survey` counts tag presence. Inspecting a graph returns its counts, and `--way` shows one way's geometry, kept tags and speed rows in km/h (car, bike, walk; forward then reverse; zero means no travel).
@@ -303,10 +316,10 @@ Inspecting a PBF logs element counts; `--survey` counts tag presence. Inspecting
 Use a dedicated graph store to publish complete graphs or apply OSM changes while requests keep running. For incremental updates, keep the exact PBF used to build the graph and use the matching replication source and sequence. The numbers below are examples.
 
 ```sh
-rustroute graph --store data/out/romania-store publish data/out/romania.rr --source romania --sequence 100
-rustroute serve --graph-store data/out/romania-store
+reroute graph --store data/out/romania-store publish data/out/romania.rr --source romania --sequence 100
+reroute serve --graph-store data/out/romania-store
 # From another terminal
-rustroute graph --store data/out/romania-store update 101.osc.gz --base data/in/romania.osm.pbf --source romania --sequence 101
+reroute graph --store data/out/romania-store update 101.osc.gz --base data/in/romania.osm.pbf --source romania --sequence 101
 ```
 
 This feature is experimental. On the first update, Rustroute builds a compact [reroute-engine](docs/reroute-engine.md) index in the graph store. Subsequent updates reuse it to read only candidate PBF blocks. For eligible speed-limit edits, Rustroute keeps the existing road network and recalculates car costs only in affected cells and their parents. Use `--index PATH` for a prebuilt index or `--scan` to trade additional update time for less storage. Mixed edits and new roads can also [reuse cell boundaries and temporary data](docs/reroute-engine.md#mixed-edits-and-changes-to-the-road-network). Linux filesystems with reflinks can share unchanged pages between revisions. Allow space for complete copies on other filesystems. See [running updates and rollback](docs/serve.md#graph-updates) and [disk measurements](docs/scale.md#incremental-updates-in-romania).
@@ -328,7 +341,7 @@ You need [mise](https://mise.jdx.dev/); it installs Rust and the other tools.
 
 ```sh
 mise install
-cargo build --release --locked   # target/release/rustroute
+cargo build --release --locked   # target/release/reroute
 mise run check                   # formatting, clippy, dependency checks and tests
 mise run smoke:monaco            # compare builds, route in all modes, check exports and A*
 mise run bench:romania           # time a larger build and three Bucharest routes
@@ -339,3 +352,9 @@ mise run bench:romania           # time a larger build and three Bucharest route
 ## License and data
 
 The software is MIT licensed. Extracts from [Geofabrik](https://download.geofabrik.de/) contain © OpenStreetMap contributors data under the [ODbL](https://www.openstreetmap.org/copyright). Keep the attribution when you share maps, routes or graphs made from them.
+
+## Local archive viewer
+
+Run `docker compose up --build` after building an archive in `data/out/`. Martin serves the archives on port 3000. Open [Monaco](http://localhost:8080/?base=archives&source=monaco&view=16/43.737/7.421) to choose a basemap, street detail, indoor floors and 3D buildings. Compose sets `REROUTE_SERVE` to an empty string so this works with no routing server.
+
+For route overlays, run `mise run serve:monaco` and `mise run viewer` on the host while Martin is running. Open [the combined viewer](http://localhost:8090/?base=archives&source=monaco&graph=monaco&view=16/43.737/7.421). The viewer accepts `REROUTE_*` settings at runtime and falls back to the corresponding `RUSTROUTE_*` names.

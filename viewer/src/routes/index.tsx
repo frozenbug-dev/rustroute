@@ -1,3 +1,4 @@
+import { discover, floorPicker, render } from '../../tiles/archives.js'
 import { keepPreviousData, useMutation, useQuery } from '@tanstack/react-query'
 import { createFileRoute, Link, useNavigate } from '@tanstack/react-router'
 import type { MapRef } from '@vis.gl/react-maplibre'
@@ -86,12 +87,36 @@ function Viewer() {
     const c = mapRef.current?.getCenter()
     return c ? [c.lng, c.lat] : null
   }, [])
-  const martin = search.martin ?? config.data?.tiles ?? `${location.protocol}//${location.hostname}:3001`
   const fallback = config.data?.base && BASES[config.data.base] ? config.data.base : 'reroute-light'
   const base = search.style ? 'custom' : (search.base && BASES[search.base] ? search.base : fallback)
 
+  const archives = base === 'archives'
+  const martin = search.martin ?? config.data?.tiles ?? `${location.protocol}//${location.hostname}:${archives ? 3000 : 3001}`
+  const catalog = useQuery({
+    queryKey: ['archives', martin],
+    queryFn: () => discover(martin),
+    enabled: archives && config.isFetched,
+    staleTime: 60_000,
+  })
+  const archive = useQuery({
+    queryKey: ['archive-style', martin, catalog.dataUpdatedAt, search.source, search.streets, search.indoor, search.buildings],
+    enabled: archives && !!catalog.data,
+    queryFn: () => {
+      const params = new URLSearchParams()
+      for (const key of ['source', 'streets', 'indoor'] as const) {
+        const value = search[key]
+        if (value) params.set(key, value === 'Off' ? '' : value)
+      }
+      return render(catalog.data!, params, martin, !!search.buildings)
+    },
+    placeholderData: keepPreviousData,
+    staleTime: Infinity,
+    retry: false,
+  })
+  const selection = archives ? archive.data?.selected : undefined
   const graphs = useQuery({ queryKey: ['graphs'], queryFn: () => getGraphs(), staleTime: 60_000 })
   const graph = search.graph && graphs.data?.graphs.includes(search.graph) ? search.graph : (graphs.data?.graphs.find((g) => g === 'romania') ?? graphs.data?.graphs[0])
+  const tilesOnly = archives && !graph
   const hasLive = !!graph && !!graphs.data?.live.includes(graph)
 
   const style = useQuery({
@@ -99,7 +124,7 @@ function Viewer() {
     queryFn: () => (search.style ? Promise.resolve({ style: search.style, warning: undefined }) : loadStyle(base, martin)),
     // Keep the map mounted so switching bases preserves the camera and route.
     placeholderData: keepPreviousData,
-    enabled: config.isFetched,
+    enabled: config.isFetched && !archives,
     staleTime: Infinity,
   })
 
@@ -155,6 +180,15 @@ function Viewer() {
   }, [])
   // The map is created once its style has loaded, which can be after the route arrives.
   const [mapLoaded, setMapLoaded] = useState(false)
+  const floors = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const map = mapRef.current?.getMap()
+    if (archives && mapLoaded && map && archive.data?.floors && floors.current) {
+      return floorPicker(map, archive.data.floors, floors.current)
+    }
+  }, [mapLoaded, archives, archive.data])
+  const center = selection?.base.metadata.center
+  const archiveView = center && !view ? { center: [center[0], center[1]] as LngLat, zoom: center[2] ?? 12 } : initialView
   useEffect(() => {
     if (route && mapLoaded && !fitted.current) { fit(route.geometry.coordinates); fitted.current = true }
   }, [route, fit, mapLoaded])
@@ -216,6 +250,7 @@ function Viewer() {
   const [menu, setMenu] = useState<{ at: LngLat; x: number; y: number } | null>(null)
   const onMapClick = (p: LngLat, shift: boolean) => {
     setMenu(null)
+    if (tilesOnly) return
     if (picking === null) return place(!a || shift ? 'a' : 'b', p)
     place(picking, p)
     setPicking(null)
@@ -324,8 +359,8 @@ function Viewer() {
       <DropZone className="map-wrap" aria-label="Drop a route JSON" onDrop={(e) => onDrop(e.items)}>
         <RouteMap
           mapRef={mapRef}
-          mapStyle={style.data?.style ?? null}
-          initialView={{ ...initialView, padding: covered('half') }}
+          mapStyle={(archives ? archive.data?.style : style.data?.style) ?? null}
+          initialView={{ ...archiveView, padding: covered('half') }}
           route={route}
           arcs={arcs}
           a={a}
@@ -364,6 +399,7 @@ function Viewer() {
         </Menu>
       )}
 
+      <div id="floors" ref={floors} hidden role="group" aria-label="Floor"><div /><div /></div>
       <aside className={`panel${sheet.dragging ? ' dragging' : ''}`} data-detent={sheet.detent}>
         <div className="sheet-grab" {...sheet.bind}>
           <Button className="sheet-handle" aria-label={sheet.detent === 'peek' ? 'Expand the panel' : 'Collapse the panel'} onPress={sheet.toggle}>
@@ -371,7 +407,8 @@ function Viewer() {
           </Button>
           <header className="panel-head">
             <span className="logo"><Icon d={PATHS.logo} size={22} /></span>
-            <h1>rustroute</h1>
+            <h1>reroute</h1>
+            {!tilesOnly && <>
             <Picker label="Graph" compact className="chip-picker" value={graph ?? null} options={graphs.data?.graphs ?? []}
               onChange={(g) => { fitted.current = false; setSearch({ graph: g }) }} />
             <span className="grow" />
@@ -379,10 +416,11 @@ function Viewer() {
             <Button className={`btn${reviewing ? ' danger-solid' : ' dark'}`} onPress={() => setSearch({ review: reviewing ? undefined : true })}>
               {reviewing ? 'Done' : 'Review'}
             </Button>
+            </>}
           </header>
         </div>
 
-        {!reviewing && (
+        {!tilesOnly && !reviewing && (
           <>
             <div className="points">
               <div className="point-fields">
@@ -403,9 +441,24 @@ function Viewer() {
         )}
 
         <div className="scroll">
-          {style.data?.warning && <div className="notice warn">{style.data.warning}</div>}
-          {graphs.isError && <div className="notice err">No API: {(graphs.error as Error).message}</div>}
-          {graphs.data && !graphs.data.graphs.length && <div className="notice err">No rustroute server answers at {graphs.data.servers.join(', ')}. Start one with <code>mise run serve:romania</code>, or point <code>RUSTROUTE_SERVE</code> at yours.</div>}
+          {archives && (catalog.error || archive.error) && <div className="notice err">{(catalog.error ?? archive.error)?.message}</div>}
+          {archives && catalog.isPending && <div className="hint">Loading tile archives…</div>}
+          {selection && <div className="archive-fields">
+            <Picker label="Basemap archive" value={selection.base.id} options={catalog.data?.filter(a => a.base).map(a => a.id) ?? []}
+              onChange={source => setSearch({ source, streets: undefined, indoor: undefined })} />
+            {(['streets', 'indoor'] as const).map(key => (
+              <Picker key={key} label={key === 'streets' ? 'Street detail' : 'Indoor floors'} value={selection[key]?.id ?? 'Off'}
+                options={['Off', ...catalog.data?.filter(a => a[key]).map(a => a.id) ?? []]}
+                onChange={id => setSearch({ [key]: id })} />
+            ))}
+            {selection.base.buildings3d && <Toggle isSelected={!!search.buildings} onChange={enabled => {
+              setSearch({ buildings: enabled || undefined })
+              mapRef.current?.easeTo({ pitch: enabled ? 55 : 0 })
+            }}>3D buildings</Toggle>}
+          </div>}
+          {!archives && style.data?.warning && <div className="notice warn">{style.data.warning}</div>}
+          {!tilesOnly && graphs.isError && <div className="notice err">No API: {(graphs.error as Error).message}</div>}
+          {!tilesOnly && graphs.data && !graphs.data.graphs.length && <div className="notice err">No reroute server answers at {graphs.data.servers.join(', ')}. Start one with <code>mise run serve:romania</code>, or point <code>RUSTROUTE_SERVE</code> at yours.</div>}
           {graphs.data && graphs.data.graphs.length > 0 && graphs.data.down.length > 0 && <div className="notice warn">Not answering: {graphs.data.down.join(', ')}</div>}
           {dropError && <div className="notice err">{dropError}</div>}
           {reviewing ? (
@@ -419,7 +472,7 @@ function Viewer() {
             ) : <p className="hint">Place A and B first, then flag what is wrong with the route.</p>
           ) : (
             <>
-              {!route && !routeQuery.isFetching && (
+              {!tilesOnly && !route && !routeQuery.isFetching && (
                 <p className="hint">
                   Search for an address, or click the map to place <b>A</b>, then <b>B</b>. To move a point, click its field and then the map, or drag its pin.
                   Right-click the map to route from or to a place, or to add a via point. Drop a route JSON on the map to show it.
@@ -442,7 +495,7 @@ function Viewer() {
       <div className="controls">
         <Picker label="Base map" compact className="bases" value={base} onChange={(v) => setSearch({ base: v })}
           options={search.style ? ['custom'] : Object.keys(BASES)} />
-        <div className="card options">
+        {!tilesOnly && <div className="card options">
           <h2 className="eyebrow">Layers</h2>
           {hasLive ? (
             <>
@@ -463,7 +516,7 @@ function Viewer() {
               </form>
             </DisclosurePanel>
           </Disclosure>
-        </div>
+        </div>}
         <div className="zoom" role="group" aria-label="Zoom">
           <Button className="zoom-btn" aria-label="Zoom in" onPress={() => mapRef.current?.zoomIn()}><Icon d={PATHS.plus} /></Button>
           <Button className="zoom-btn" aria-label="Zoom out" onPress={() => mapRef.current?.zoomOut()}><Icon d={PATHS.minus} /></Button>

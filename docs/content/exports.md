@@ -14,7 +14,7 @@ Both CSV exports include `manifest.json` with row counts, digests, units and Ope
 ## Evaluated export
 
 ```sh
-rustroute export data/out/monaco.rr --view evaluated --mode bike -o data/out/monaco-bike-states
+reroute export data/out/monaco.rr --view evaluated --mode bike -o data/out/monaco-bike-states
 ```
 
 The export applies access, barriers and turn restrictions for one mode, with optional [`--profile` and `--context`](/policies). It covers complete traversals between vertices. Use the router for mid-segment endpoints.
@@ -29,7 +29,7 @@ Key solver labels by the complete state because two arrivals on the same arc can
 ## Base export
 
 ```sh
-rustroute export data/out/monaco.rr --view base -o data/out/monaco-base
+reroute export data/out/monaco.rr --view base -o data/out/monaco-base
 ```
 
 The base view lists potential connections. A solver using `arcs.csv` must evaluate access, conditions and turn restrictions itself.
@@ -48,7 +48,7 @@ The base view lists potential connections. A solver using `arcs.csv` must evalua
 A policy exposes legal departures and successors with the same state semantics as the evaluated export.
 
 ```rust
-let graph = rustroute_core::Graph::open(path)?;
+let graph = reroute_route_core::Graph::open(path)?;
 let policy = graph.policy(&profile, &context)?;
 policy.departures(start_vertex, |t| { /* t.to: State, t.weight, t.duration_ms, t.length_mm */ });
 policy.successors(state, |t| { /* legal continuations only */ });

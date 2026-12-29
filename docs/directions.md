@@ -1,9 +1,9 @@
 # Directions
 
-`rustroute route --steps` (or `"steps": true` in a schema 1 request) adds `legs` to the route response. Guidance describes a route that is already fixed and never changes it.
+`reroute route --steps` (or `"steps": true` in a schema 1 request) adds `legs` to the route response. Guidance describes a route that is already fixed and never changes it.
 
 ```sh
-target/release/rustroute route data/out/romania.rr --from 26.0707,44.4700 --to 26.0707,44.4800 \
+target/release/reroute route data/out/romania.rr --from 26.0707,44.4700 --to 26.0707,44.4800 \
   --mode car --connected --steps
 ```
 

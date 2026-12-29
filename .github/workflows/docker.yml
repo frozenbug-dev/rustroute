@@ -1,5 +1,5 @@
-# Builds the rustroute image (linux/amd64 and linux/arm64, a static binary on an empty image),
-# checks that it reads a PBF, and pushes it to quay.io/frozenbug/rustroute.
+# Builds the reroute engine image (linux/amd64 and linux/arm64, a static binary on an empty image),
+# checks that it reads a PBF, and pushes it to quay.io/frozenbug/reroute-engine.
 #
 # Each architecture is built in its own job and pushed without a tag. The last job joins them
 # under the tags, so a tag only moves once both are built and the amd64 image has passed its test.
@@ -37,7 +37,7 @@ permissions:
   contents: read
 
 env:
-  IMAGE: quay.io/frozenbug/rustroute
+  IMAGE: quay.io/frozenbug/reroute-engine
 
 jobs:
   build:
@@ -66,22 +66,23 @@ jobs:
           context: .
           platforms: linux/amd64
           load: true
-          tags: rustroute:test
+          tags: reroute:test
           cache-from: type=gha,scope=amd64
           cache-to: type=gha,mode=max,scope=amd64
 
       - name: Test the image
         if: matrix.arch == 'amd64'
         run: |
-          docker image inspect rustroute:test --format 'size: {{.Size}} bytes'
-          docker run --rm rustroute:test --version
+          docker image inspect reroute:test --format 'size: {{.Size}} bytes'
+          docker run --rm reroute:test --version
           mkdir -p smoke
           curl -fsSL -o smoke/monaco.osm.pbf https://download.geofabrik.de/europe/monaco-latest.osm.pbf
-          docker run --rm -v "$PWD/smoke:/data" rustroute:test inspect monaco.osm.pbf
+          docker run --rm -v "$PWD/smoke:/data" reroute:test inspect monaco.osm.pbf
           # The server answers from inside the container.
           sudo chmod 777 smoke
-          docker run --rm -v "$PWD/smoke:/data" rustroute:test build monaco.osm.pbf -o monaco.rr
-          docker run -d --name serve -p 127.0.0.1:8091:8091 -v "$PWD/smoke:/data" rustroute:test \
+          docker run --rm -v "$PWD/smoke:/data" reroute:test build monaco.osm.pbf -o monaco.rr
+          docker run --rm -v "$PWD/smoke:/data" reroute:test tile build --osm monaco.osm.pbf -o monaco.pmtiles
+          docker run -d --name serve -p 127.0.0.1:8091:8091 -v "$PWD/smoke:/data" reroute:test \
             serve monaco.rr --listen 0.0.0.0:8091
           for i in $(seq 1 30); do curl -fsS localhost:8091/health && break; sleep 1; done
           curl -fsS localhost:8091/route \

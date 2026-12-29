@@ -65,7 +65,7 @@ def main():
     parser.add_argument("graph", type=pathlib.Path)
     parser.add_argument("volume", type=pathlib.Path)
     parser.add_argument("changes", nargs="+", type=pathlib.Path)
-    parser.add_argument("--bin", default="target/release/rustroute")
+    parser.add_argument("--bin", default="target/release/reroute")
     lookup = parser.add_mutually_exclusive_group()
     lookup.add_argument("--scan", action="store_true", help="scan the base for every update")
     lookup.add_argument("--index", type=pathlib.Path, help="reroute-engine index for the base")

@@ -3,7 +3,7 @@
 A route or matrix with `depart_at` finds the **earliest arrival** for that departure. Every road is costed at the moment it is reached: typical speeds by local time of week, live observations up to a forecast horizon, and closures that start during the trip.
 
 ```sh
-target/release/rustroute route data/out/romania.rr --from 26.0418,44.4475 --to 26.1520,44.4120 \
+target/release/reroute route data/out/romania.rr --from 26.0418,44.4475 --to 26.1520,44.4120 \
   --mode car --depart-at 2026-12-16T06:15:00Z --typical examples/predict/bucharest-typical.json \
   --live data/out/romania.live
 ```
@@ -74,10 +74,10 @@ Live observations and typical patterns can only lower speeds. A* uses a lower bo
 
 ## Tests
 
-- [Core test](../crates/rustroute-core/src/predict.rs) sweeps 80 departures, one a minute through a turn delay, a weekday rush, a deeper Wednesday band and a closure that starts mid-sweep. Each sweep is checked against an independent oracle. The oracle walks every simple path in 100 ms steps, reads local time from the zone at each step, and samples later arrivals for turn delays. The search agrees within 1 ms, arrival times never decrease and the route changes three times.
+- [Core test](../crates/reroute-route-core/src/predict.rs) sweeps 80 departures, one a minute through a turn delay, a weekday rush, a deeper Wednesday band and a closure that starts mid-sweep. Each sweep is checked against an independent oracle. The oracle walks every simple path in 100 ms steps, reads local time from the zone at each step, and samples later arrivals for turn delays. The search agrees within 1 ms, arrival times never decrease and the route changes three times.
 - Daylight saving: 04:30 UTC is outside the 07:00 band in January (06:30 local) and inside it in July (07:30 local). Saturdays are free.
 - Without patterns or live data, a departure-time route equals the snapshot route.
-- [CLI test](../crates/rustroute-cli/tests/predict.rs):
+- [CLI test](../crates/reroute-cli/tests/predict.rs):
   - typical speeds flip a bike route only on weekday mornings;
   - patterns for other modes are ignored;
   - a closure that starts 20 s after departure applies, one after the trip and one past the horizon do not;

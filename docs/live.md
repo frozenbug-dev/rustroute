@@ -3,12 +3,12 @@
 Traffic speeds, closures, turn delays and rain change routes, matrices and evaluated exports without rebuilding the graph. Every result stays a **frozen snapshot**: a query pins one revision and one evaluation instant and reports both.
 
 ```sh
-target/release/rustroute live publish examples/live/bucharest.json --store data/out/romania.live --graph data/out/romania.rr
-target/release/rustroute route data/out/romania.rr --from 26.0975,44.435 --to 26.0874,44.446 --mode car \
+target/release/reroute live publish examples/live/bucharest.json --store data/out/romania.live --graph data/out/romania.rr
+target/release/reroute route data/out/romania.rr --from 26.0975,44.435 --to 26.0874,44.446 --mode car \
   --live data/out/romania.live --live-at 2026-12-19T08:00:00Z --steps
-target/release/rustroute live status --store data/out/romania.live
-target/release/rustroute live rollback --store data/out/romania.live --to 1
-target/release/rustroute live show data/out/romania.rr --live data/out/romania.live -o data/out/live.geojson
+target/release/reroute live status --store data/out/romania.live
+target/release/reroute live rollback --store data/out/romania.live --to 1
+target/release/reroute live show data/out/romania.rr --live data/out/romania.live -o data/out/live.geojson
 ```
 
 `--live`, `--live-revision` and `--live-at` work the same on `route`, `matrix` and `export --view evaluated`. The instant defaults to the trip context's `instant`, then to the current time. Responses carry a `live` report (`snapshot.live` for matrices, `live` in the export manifest):
@@ -48,7 +48,7 @@ A feed ([schema](../schemas/live-feed-v1.json), [example](../examples/live/bucha
 
 A store is a directory of numbered, complete revisions (`rev-00000001.json`, …) and a `CURRENT` pointer.
 
-- `live publish` (or `POST /live/feeds` on `rustroute serve`, with the API key; see [serving](serve.md#live-updates-over-http)) validates the whole feed first; an invalid feed publishes nothing. It merges the feed into the current revision by id (`"delete": true` removes one), drops observations already expired at `issued_at`, writes the next revision, then atomically replaces `CURRENT`.
+- `live publish` (or `POST /live/feeds` on `reroute serve`, with the API key; see [serving](serve.md#live-updates-over-http)) validates the whole feed first; an invalid feed publishes nothing. It merges the feed into the current revision by id (`"delete": true` removes one), drops observations already expired at `issued_at`, writes the next revision, then atomically replaces `CURRENT`.
 - A query reads `CURRENT` once and compiles that revision. A publication during the query does not affect it. Old revisions stay on disk, so `--live-revision N` replays any of them and `live rollback --to N` is a pointer change.
 - In process, `live::Shared` holds an `Arc<Live>`. Readers `pin()` it for a whole query; `publish()` swaps in the next one. A pinned snapshot is never mutated.
 - `Live::compile` turns a revision into sparse per-arc and per-movement tables for one graph and instant. Attach it with `Policy::with_live`. Closures change connectivity, so a live policy keeps a private component cache for connected snapping.

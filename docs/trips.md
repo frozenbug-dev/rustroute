@@ -34,7 +34,7 @@ A profile file without `push` never leaves the cycling network, except to cross 
 `rustroute trip` plans a one-way trip with one transfer ([request schema](../schemas/trip-request-v1.json), [example](../examples/trip/old-town.json)):
 
 ```sh
-target/release/rustroute trip data/out/romania.rr --request examples/trip/old-town.json \
+target/release/reroute trip data/out/romania.rr --request examples/trip/old-town.json \
   --geojson data/out/trip-old-town.geojson
 ```
 
@@ -47,7 +47,7 @@ The router minimises `first(origin → point) + transfer + second(point → dest
 
 The response names the transfer, totals both legs and records custody: `"vehicle": {"mode": "car", "left_at": "unirii"}`. The vehicle stays where it was left; a later trip must start from there to use it.
 
-In the example, Unirii wins over Universitate, which is nearer the destination, because its fee and parking time cost less than the extra walk. Picking the car park closest to the destination would miss that. The [test](../crates/rustroute-cli/tests/combined.rs) checks the choice against routing every candidate's legs separately.
+In the example, Unirii wins over Universitate, which is nearer the destination, because its fee and parking time cost less than the extra walk. Picking the car park closest to the destination would miss that. The [test](../crates/reroute-cli/tests/combined.rs) checks the choice against routing every candidate's legs separately.
 
 ![Park at Unirii, walk into the old town](screenshots/m8-park-and-walk.png)
 

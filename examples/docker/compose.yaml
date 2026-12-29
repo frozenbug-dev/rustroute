@@ -11,14 +11,14 @@
 # live traffic with POST /live/feeds.
 services:
   graph:
-    image: quay.io/frozenbug/rustroute:latest
+    image: quay.io/frozenbug/reroute-engine:latest
     profiles: ["build"]
     volumes:
       - ./data:/data
     command: ["build", "in/${REGION:-monaco}.osm.pbf", "-o", "out/${REGION:-monaco}.rr"]
 
   rustroute:
-    image: quay.io/frozenbug/rustroute:latest
+    image: quay.io/frozenbug/reroute-engine:latest
     restart: unless-stopped
     ports:
       - "127.0.0.1:8091:8091"
@@ -39,7 +39,7 @@ services:
   # positron base map. Review reports go to the `reports` volume:
   #   docker compose cp viewer:/data/reports ./reports
   viewer:
-    image: quay.io/frozenbug/rustroute-viewer:latest
+    image: quay.io/frozenbug/reroute-viewer:latest
     restart: unless-stopped
     depends_on: [rustroute]
     ports:

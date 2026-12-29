@@ -17,7 +17,7 @@ A request combines the graph's mapped restrictions with three inputs that can va
 
 ## Snapshot routing
 
-By default, rustroute minimises [weight](/routing#why-a-longer-route-can-win) with conditions fixed at one instant. Each [live feed](/live) publication creates a numbered revision, so every cell in an in-flight matrix uses the same observations even during an update.
+By default, reroute minimises [weight](/routing#why-a-longer-route-can-win) with conditions fixed at one instant. Each [live feed](/live) publication creates a numbered revision, so every cell in an in-flight matrix uses the same observations even during an update.
 
 ## Departure-time routing
 

@@ -9,6 +9,10 @@ export interface Search {
   /** Via points between A and B in order, "lon,lat;lon,lat". */
   via?: string
   base?: string
+  source?: string
+  streets?: string
+  indoor?: string
+  buildings?: boolean
   radius?: number
   connected?: boolean
   /** Draw the server's live closures and slowdowns. Routes always use its live snapshot. */
@@ -33,6 +37,7 @@ const num = (v: unknown) => (v === undefined || v === '' ? undefined : Number.is
 export function validateSearch(s: Record<string, unknown>): Search {
   const mode = str(s.mode)
   return {
+    source: str(s.source), streets: str(s.streets), indoor: str(s.indoor), buildings: bool(s.buildings),
     graph: str(s.graph), mode: mode === 'car' || mode === 'bike' || mode === 'walk' ? mode : undefined,
     a: str(s.a), b: str(s.b), via: str(s.via), base: str(s.base), radius: num(s.radius), connected: bool(s.connected),
     live: bool(s.live), depart: str(s.depart), view: str(s.view), step: num(s.step),

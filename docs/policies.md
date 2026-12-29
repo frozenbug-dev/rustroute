@@ -13,7 +13,7 @@ Start with the [Monaco bicycle example](../examples/monaco-bike.json) and the [b
 Pass a [schema 1 request](../schemas/route-request-v1.json) with `--request trip.json`. Alternatively, pass the nested `profile` and `context` objects as separate JSON files with the coordinate flags.
 
 ```sh
-target/release/rustroute route data/out/monaco.rr \
+target/release/reroute route data/out/monaco.rr \
   --from 7.4212,43.7379 --to 7.4281,43.7412 --connected \
   --profile bike.json --context trip-context.json --explain
 ```

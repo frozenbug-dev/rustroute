@@ -26,7 +26,7 @@ Save this [weekly speed pattern](https://github.com/frozenbug-dev/rustroute/blob
 Start a [native server](/cli#native-binary) with the Monaco graph and speed file on port 8091, stopping any previous server on that port.
 
 ```sh
-rustroute serve data/out/monaco.rr --listen 127.0.0.1:8091 --typical typical.json
+reroute serve data/out/monaco.rr --listen 127.0.0.1:8091 --typical typical.json
 ```
 
 Compare this Monday morning request with `"depart_at": "2027-04-12T12:00:00+02:00"`, keeping the coordinates and mode fixed.
