@@ -1,6 +1,7 @@
 //! An atomic source cursor. Runs of equal age merge like carries in a binary counter.
 //! Readers pin immutable files under a shared lock and stream them after release.
 use crate::{Changes, Index, Key, Kind, Object};
+mod pages;
 mod reader;
 use anyhow::{Context, Result, ensure};
 use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
@@ -10,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io::{self, BufReader, BufWriter, Seek, Write},
+    io::{self, BufReader, Seek, Write},
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -20,6 +21,8 @@ struct Run {
     level: u32,
     #[serde(default)]
     records: bool,
+    #[serde(default)]
+    indexed: bool,
     checksum: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -128,18 +131,6 @@ fn merged(mut streams: Vec<Records>) -> Result<Records> {
     })))
 }
 
-fn write_records(rows: impl Iterator<Item = Result<Record>>, writer: impl Write) -> Result<()> {
-    let mut out = BufWriter::new(GzEncoder::new(writer, Compression::fast()));
-    for record in rows {
-        serde_json::to_writer(&mut out, &record?)?;
-        out.write_all(b"\n")?;
-    }
-    out.into_inner()
-        .map_err(io::IntoInnerError::into_error)?
-        .finish()?;
-    Ok(())
-}
-
 fn decode(file: impl io::Read + 'static, records: bool) -> Result<Records> {
     if !records {
         return Ok(entries(Changes::from_saved(file)?));
@@ -160,7 +151,7 @@ impl Run {
     }
     fn write(dir: &Path, inputs: Vec<Records>, level: u32, remaining: u64) -> Result<Self> {
         let mut tmp = stage(dir)?;
-        write_records(
+        pages::write(
             merged(inputs)?,
             BudgetWriter {
                 file: tmp.as_file_mut(),
@@ -183,6 +174,7 @@ impl Run {
             level,
             checksum,
             records: true,
+            indexed: true,
         })
     }
 }
@@ -381,7 +373,7 @@ impl Store {
         let Some(first) = store.current.runs.first() else {
             return Ok(store);
         };
-        if first.records && store.current.runs.len() == 1 {
+        if first.indexed && store.current.runs.len() == 1 {
             first.open(dir)?.try_for_each(|row| row.map(drop))?;
             return Ok(store);
         }

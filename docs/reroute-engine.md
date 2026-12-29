@@ -122,9 +122,13 @@ New runs use version 2 of the replication store. Existing version 1 runs remain 
 
 `osm probe`, `osm impact`, shared graph updates and indexed tile updates open and verify the compressed runs under a shared lock. They release the lock before processing records. Open file handles keep that revision readable across publication and compaction. Allow disk space for retired runs until the last reader closes them. They may no longer be visible to the writer’s run budget.
 
+New runs divide version 2 records into independently compressed gzip members. Each page contains one object kind and closes after 2,048 records or after reaching 256 KiB of uncompressed JSON, whichever comes first. The last record can cross the byte threshold. A checksummed gzip extra field describes the typed ID interval, compressed length and the range of referenced IDs for each child kind. The index lives inside the run and counts toward `--max-mib`. Existing version 2 readers can still stream the concatenated members.
+
+Run `reroute osm compact "$src"` to index an existing current snapshot, including one already compacted into a single unindexed run. The previous revision stays intact. A reader can combine indexed and unindexed runs, scanning the latter sequentially. Opening a reader still verifies each complete compressed run against its manifest checksum. The in-memory directory grows with page count. Point lookups decompress pages covering requested IDs. Parent queries read potential child matches in publication order and also check pages covering parents found so far, so newer deletions and removed references take effect. Widely scattered IDs can still touch most pages.
+
 A version 2 scan keeps a decoder and a pending record per run, with memory also depending on the largest individual record. Later runs win, including deletions. The Rust API exposes `Store::reader` for one revision and `Store::readers` for the two sides of an exact batch. The older `Store::snapshot`, `before` and `edit` methods still collect full maps. Graph fingerprints use the same canonical bytes as the original maps.
 
-The base index, edited IDs, affected geometry, graph rules and renderer buffers have separate memory costs. Compressed changes are sequential, so parent searches, dependency expansion and fingerprint checks can each scan the history. Periodically rebase on a fresh extract to limit that work. Keep the old source available until rollback is no longer needed.
+The base index, edited IDs, affected geometry, graph rules and renderer buffers have separate memory costs. Graph fingerprinting and global routing rule checks still stream the full history. Periodically rebase on a fresh extract to limit that work. Keep the old source available until rollback is no longer needed.
 
 ## Geometry for downstream consumers
 

@@ -1,8 +1,13 @@
 //! An open file pins its immutable run across manifest replacement and collection.
 //! Independent buffered cursors share the handle but never the seek position.
+mod archive;
 use super::{
     Changes, File, Index, Kind, Path, Result, Revision, Rows, Store, decode, digest, ensure, io,
     lock, merged, run_path,
+};
+use super::{
+    Records,
+    pages::{self, Page},
 };
 use crate::Keys;
 use anyhow::Context;
@@ -14,6 +19,21 @@ pub trait Overlay: std::fmt::Debug + Sync {
     /// Latest record per typed ID, in kind and numeric ID order, including deletions.
     fn records(&self) -> Result<Rows<'_>>;
 
+    /// An indexed source can reuse unchanged members during archive export.
+    fn indexed(&self) -> Option<&Reader> {
+        None
+    }
+
+    /// A superset of the requested records, ordered by typed ID.
+    fn candidates(&self, _keys: &Keys) -> Result<Rows<'_>> {
+        self.records()
+    }
+
+    /// Apply replacements in publication order, including parents that lost a reference.
+    fn update_parents(&self, keys: &Keys, result: &mut Keys) -> Result<()> {
+        apply_parents(self.records()?, keys, result)
+    }
+
     /// Remove shadowed IDs before consulting the immutable source.
     fn select(
         &self,
@@ -23,7 +43,7 @@ pub trait Overlay: std::fmt::Debug + Sync {
         let Some(&last) = keys.last() else {
             return Ok(());
         };
-        for row in self.records()? {
+        for row in self.candidates(keys)? {
             let (key, object) = row?;
             if key > last {
                 break;
@@ -39,6 +59,18 @@ pub trait Overlay: std::fmt::Debug + Sync {
         }
         Ok(())
     }
+}
+
+fn apply_parents(rows: Rows<'_>, keys: &Keys, result: &mut Keys) -> Result<()> {
+    for row in rows {
+        let (key, o) = row?;
+        if o.is_some_and(|o| o.children().any(|c| keys.contains(&c))) {
+            result.insert(key);
+        } else {
+            result.remove(&key);
+        }
+    }
+    Ok(())
 }
 
 impl Overlay for Changes {
@@ -63,24 +95,79 @@ impl Overlay for Changes {
 #[derive(Debug)]
 struct Cursor {
     file: Arc<Mutex<File>>,
-    offset: u64,
+    spans: std::vec::IntoIter<std::ops::Range<u64>>,
+    current: std::ops::Range<u64>,
 }
 impl Read for Cursor {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.current.is_empty() {
+            let Some(span) = self.spans.next() else {
+                return Ok(0);
+            };
+            self.current = span;
+        }
+        let limit = (self.current.end - self.current.start).min(buf.len() as u64) as usize;
         let mut f = self
             .file
             .lock()
             .map_err(|_| io::Error::other("source cursor poisoned"))?;
-        f.seek(SeekFrom::Start(self.offset))?;
-        let n = f.read(buf)?;
-        self.offset += n as u64;
+        f.seek(SeekFrom::Start(self.current.start))?;
+        let n = f.read(&mut buf[..limit])?;
+        self.current.start += n as u64;
         Ok(n)
+    }
+}
+
+#[derive(Debug)]
+struct RunFile {
+    file: Arc<Mutex<File>>,
+    records: bool,
+    pages: Vec<Page>,
+}
+impl RunFile {
+    fn new(mut file: File, records: bool) -> Result<Self> {
+        let pages = if records {
+            pages::directory(&mut file)?
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            file: Arc::new(Mutex::new(file)),
+            records,
+            pages,
+        })
+    }
+    fn scan(&self, keep: impl Fn(&Page) -> bool) -> Result<Records> {
+        let mut spans = Vec::<std::ops::Range<u64>>::new();
+        if self.pages.is_empty() {
+            spans.push(0..u64::MAX);
+        }
+        for page in self.pages.iter().filter(|p| keep(p)) {
+            if let Some(last) = spans.last_mut()
+                && last.end == page.offset
+            {
+                last.end = page.end();
+            } else {
+                spans.push(page.offset..page.end());
+            }
+        }
+        if spans.is_empty() {
+            return Ok(Box::new(std::iter::empty()));
+        }
+        decode(
+            Cursor {
+                file: self.file.clone(),
+                spans: spans.into_iter(),
+                current: 0..0,
+            },
+            self.records,
+        )
     }
 }
 
 #[derive(Debug, Default)]
 pub struct Reader {
-    files: Vec<(Arc<Mutex<File>>, bool)>,
+    files: Vec<RunFile>,
 }
 
 impl Reader {
@@ -89,7 +176,7 @@ impl Reader {
         for run in &revision.runs {
             let mut f = File::open(run_path(dir, &run.checksum)?)?;
             ensure!(digest(&mut f)? == run.checksum, "damaged source run");
-            files.push((Arc::new(Mutex::new(f)), run.records));
+            files.push(RunFile::new(f, run.records)?);
         }
         Ok(Self { files })
     }
@@ -100,16 +187,27 @@ impl Reader {
         let mut first = [0];
         let _ = super::MultiGzDecoder::new(&mut file).read(&mut first)?;
         Ok(Self {
-            files: vec![(Arc::new(Mutex::new(file)), first[0] != b'{')],
+            files: vec![RunFile::new(file, first[0] != b'{')?],
         })
     }
     pub fn save(overlay: &dyn Overlay, writer: impl Write) -> Result<()> {
-        super::write_records(overlay.records()?, writer)
+        if let Some(reader) = overlay.indexed() {
+            reader.export(writer)
+        } else {
+            pages::write(overlay.records()?, writer)
+        }
     }
     /// Keep only IDs that differ, including absent versus explicitly deleted.
     pub fn differences(&self, after: &dyn Overlay) -> Result<Keys> {
-        let mut old = self.records()?;
-        let mut new = after.records()?;
+        let (mut old, mut new) = if let Some(other) = after.indexed() {
+            let skip = self.common(other)?;
+            (
+                self.filtered(|p| !skip.contains(&p.first))?,
+                other.filtered(|p| !skip.contains(&p.first))?,
+            )
+        } else {
+            (self.records()?, after.records()?)
+        };
         let mut a = old.next().transpose()?;
         let mut b = new.next().transpose()?;
         let mut edits = Keys::new();
@@ -155,22 +253,33 @@ impl Reader {
         Ok(hash.finalize().into())
     }
 }
+impl Reader {
+    fn filtered(&self, keep: impl Fn(&Page) -> bool) -> Result<Records> {
+        merged(
+            self.files
+                .iter()
+                .map(|f| f.scan(&keep))
+                .collect::<Result<_>>()?,
+        )
+    }
+}
 impl Overlay for Reader {
+    fn indexed(&self) -> Option<&Reader> {
+        Some(self)
+    }
     fn records(&self) -> Result<Rows<'_>> {
-        let streams = self
-            .files
-            .iter()
-            .map(|(file, records)| {
-                decode(
-                    Cursor {
-                        file: file.clone(),
-                        offset: 0,
-                    },
-                    *records,
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
-        merged(streams)
+        self.filtered(|_| true)
+    }
+    fn candidates(&self, keys: &Keys) -> Result<Rows<'_>> {
+        self.filtered(|p| p.matches(keys))
+    }
+    fn update_parents(&self, keys: &Keys, result: &mut Keys) -> Result<()> {
+        for file in &self.files {
+            // A newer page can remove a match even if it mentions no children.
+            let rows = file.scan(|p| p.references(keys) || p.matches(result))?;
+            apply_parents(rows, keys, result)?;
+        }
+        Ok(())
     }
 }
 
@@ -225,5 +334,125 @@ impl Store {
             &digest(&mut file)?,
         )?;
         Ok((before, after, Changes::from_file(file)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Kind::{Node, Relation, Way},
+        Object,
+    };
+
+    fn archived(changes: &dyn Overlay) -> Reader {
+        let mut file = tempfile::tempfile().unwrap();
+        Reader::save(changes, &mut file).unwrap();
+        Reader::from_records(file).unwrap()
+    }
+
+    #[test]
+    fn mixed_unindexed_and_indexed_runs_keep_the_latest_value() {
+        let mut initial = Changes::default();
+        initial.nodes.insert(1, Some(Object::default()));
+        initial.ways.insert(
+            5,
+            Some(Object {
+                refs: vec![1],
+                ..Object::default()
+            }),
+        );
+        let mut file = tempfile::tempfile().unwrap();
+        let mut gzip = flate2::write::GzEncoder::new(&mut file, flate2::Compression::fast());
+        for record in initial.records().unwrap() {
+            serde_json::to_writer(&mut gzip, &record.unwrap()).unwrap();
+            gzip.write_all(b"\n").unwrap();
+        }
+        gzip.finish().unwrap();
+        let mut mixed = Reader::from_records(file).unwrap();
+        assert!(mixed.files[0].pages.is_empty());
+        let mut next = Changes::default();
+        next.ways.insert(5, None);
+        mixed.files.extend(archived(&next).files);
+        let mut parents = Keys::new();
+        mixed
+            .update_parents(&Keys::from([(Node, 1)]), &mut parents)
+            .unwrap();
+        assert!(parents.is_empty());
+        initial.merge(next);
+        let saved = archived(&mixed);
+        assert_eq!(saved.files[0].pages.len(), 2);
+        assert!(saved.differences(&initial).unwrap().is_empty());
+    }
+
+    #[test]
+    fn point_reads_skip_unrelated_members_and_check_header_integrity() {
+        let mut changes = Changes::default();
+        changes.nodes.extend((0..6000).map(|id| (id, None)));
+        changes.ways.insert(0, None);
+        let reader = archived(&changes);
+        let pages = &reader.files[0].pages;
+        assert_eq!(pages.len(), 4);
+        let keys = Keys::from([(Node, 0), (Node, 5999)]);
+        let rows = reader
+            .candidates(&keys)
+            .unwrap()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2048 + 6000 - 4096);
+        assert!(
+            rows.iter()
+                .all(|((kind, id), _)| *kind == Node && !(2048..4096).contains(id))
+        );
+        let mut file = tempfile::tempfile().unwrap();
+        Reader::save(&changes, &mut file).unwrap();
+        file.seek(SeekFrom::Start(pages[1].offset + 16)).unwrap();
+        file.write_all(&[0; 4]).unwrap();
+        assert!(Reader::from_records(file).is_err());
+    }
+
+    #[test]
+    fn overlapping_runs_resolve_deletions_and_lost_references_before_export() {
+        let mut changes = Changes::default();
+        changes.nodes.extend((0..6000).map(|id| (id, None)));
+        for id in [1, 2, 3] {
+            changes.ways.insert(
+                id,
+                Some(Object {
+                    refs: vec![7],
+                    ..Object::default()
+                }),
+            );
+        }
+        changes.relations.insert(3, None);
+        let prior = archived(&changes);
+        let mut current = archived(&changes);
+        let mut batch = Changes::default();
+        batch.nodes.insert(2000, Some(Object::default()));
+        batch.nodes.insert(4100, Some(Object::default()));
+        batch.ways.insert(1, None);
+        batch.ways.insert(
+            2,
+            Some(Object {
+                refs: vec![8],
+                ..Object::default()
+            }),
+        );
+        current.files.extend(archived(&batch).files);
+        let mut parents = Keys::from([(Way, 1), (Relation, 3)]);
+        current
+            .update_parents(&Keys::from([(Node, 7)]), &mut parents)
+            .unwrap();
+        assert_eq!(parents, Keys::from([(Way, 3)]));
+        let expected = Keys::from([(Way, 1), (Way, 2), (Node, 2000), (Node, 4100)]);
+        assert_eq!(prior.differences(&current).unwrap(), expected);
+        changes.merge(batch);
+        let exported = archived(&current);
+        assert_eq!(
+            exported.fingerprint("base").unwrap(),
+            changes.fingerprint("base").unwrap()
+        );
+        assert_eq!(exported.differences(&prior).unwrap(), expected);
+        assert!(exported.differences(&current).unwrap().is_empty());
     }
 }

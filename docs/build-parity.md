@@ -152,3 +152,13 @@ Initializing indexed Monaco tiles from sequence 31 with a 128 MiB sort budget pe
 Deleting way 4224972 on top of that history changed four tiles and read 13 packed blocks (1,356,780 bytes). The resulting 98 tiles matched the earlier edited archive byte for byte. Restoring sequence 32 recovered the original reference payloads. The edit took 7.61 s at 70,140 KiB peak RSS and the rollback took 7.45 s at 73,900 KiB. Both operations made repeated sequential passes over the compressed changes.
 
 For Monaco, Romania and Europe, we applied two successive revisions of a synthetic node and then deleted a real way. With relation expansion limited to multipolygons, the complete `osm impact` JSON matched byte for byte before and after compaction for each region. These checks cover snapshot resolution on the packed regional sources.
+
+### Indexed compressed changes
+
+Compacting the 932,768-node Monaco history at sequence 32 produced 456 gzip pages. The indexed run took 8,297,712 bytes versus 8,237,922 bytes for the same compacted records without pages, an increase of 0.73%. Decompressing both gave identical bytes. The parent probe for node 20000030000 took 6.5 ms inside the CLI, including opening the source and checking the run digest. Its peak RSS was 20,664 KiB.
+
+With a fresh indexed MBTiles archive at sequence 32, an unchanged refresh took 0.01 s. Applying the same way deletion at sequence 33 took 0.10 s at 89,032 KiB peak RSS and rollback took 0.10 s at 90,620 KiB. The earlier streaming runs took 7.61 s and 7.45 s at 70,140 and 73,900 KiB respectively. The edit touched four tiles and read the same 13 base blocks. All 98 remaining tile payloads matched the edited archive and rollback restored the 99 reference tiles. The synthetic node pages were disjoint from the way edit. Overlapping edits require more decoding.
+
+We repeated the way deletion together with a tombstone for node 20000030000 inside an existing page. The edit took 0.11 s and restoring just that node took 0.07 s with zero base blocks read. Both tile comparisons passed and the saved record changed from a tombstone back to the original node. Updating an older unindexed record archive took 3.29 s for the first changed revision, then 0.10 s to roll back using the new index.
+
+A separate Monaco graph update from a reindexed store reproduced the previous RR file byte for byte. The Monaco, Romania and Europe impact reports also matched the earlier unindexed reports before and after compaction.

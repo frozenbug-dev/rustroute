@@ -139,14 +139,7 @@ impl Snapshot<'_> {
     }
     pub fn parents(&mut self, keys: &Keys) -> Result<Keys> {
         let mut result = self.index.parents(keys)?;
-        for row in self.changes.records()? {
-            let (k, o) = row?;
-            if o.is_some_and(|o| o.children().any(|c| keys.contains(&c))) {
-                result.insert(k);
-            } else {
-                result.remove(&k);
-            }
-        }
+        self.changes.update_parents(keys, &mut result)?;
         Ok(result)
     }
     pub fn ancestors(&mut self, keys: &Keys, limit: usize) -> Result<Keys> {
