@@ -15,6 +15,8 @@
 //! heap: chunks were larger than the budget and, with fast readers, several were being written
 //! at once.
 //!
+//! Each sparse index interval is a separately compressed LZ4 block with decoded length
+//! and CRC32. Cuts still use raw sizes, so compressible areas do not inflate merge memory.
 //! Run file record: key (u64 BE), source (u64 BE), length (u32 LE), encoded feature.
 
 use std::fmt::Write as _;
@@ -46,7 +48,7 @@ const RECORD_HEADER: usize = 20;
 /// File listing the runs of a checkpointed store.
 const MANIFEST: &str = "manifest";
 /// First line of the manifest; bump when the run format changes.
-const MANIFEST_VERSION: &str = "rustile-spill 2";
+const MANIFEST_VERSION: &str = "rustile-spill 3";
 
 /// One record in a chunk: its sort key and where its bytes are.
 #[derive(Debug, Clone, Copy)]
@@ -144,6 +146,61 @@ struct IndexEntry {
     offset: u64,
 }
 
+/// Keep complete records together, including a single feature larger than the target.
+fn write_blocks(chunk: &Chunk, mut out: impl Write) -> io::Result<(Vec<IndexEntry>, u64)> {
+    let mut index = Vec::new();
+    let mut offset = 0;
+    let mut raw = Vec::new();
+    let mut encoded = Vec::new();
+    let mut records = chunk.recs.iter().peekable();
+    while let Some(first) = records.peek() {
+        index.push(IndexEntry {
+            key: first.key,
+            offset,
+        });
+        raw.clear();
+        for r in records.by_ref() {
+            raw.extend(r.key.to_be_bytes());
+            raw.extend(r.source.to_be_bytes());
+            raw.extend(r.len.to_le_bytes());
+            raw.extend_from_slice(r.bytes(&chunk.data));
+            if raw.len() >= INDEX_STEP as usize {
+                break;
+            }
+        }
+        let len = u32::try_from(raw.len()).map_err(io::Error::other)?;
+        encoded.resize(lz4_flex::block::get_maximum_output_size(raw.len()), 0);
+        let size = lz4_flex::block::compress_into(&raw, &mut encoded).map_err(io::Error::other)?;
+        out.write_all(&len.to_le_bytes())?;
+        out.write_all(&crc32fast::hash(&raw).to_le_bytes())?;
+        out.write_all(&encoded[..size])?;
+        offset += 8 + size as u64;
+    }
+    Ok((index, offset))
+}
+
+fn decode_block(bytes: &[u8], data: &mut Vec<u8>) -> io::Result<()> {
+    let corrupt = || io::Error::new(io::ErrorKind::InvalidData, "corrupt tile sort block");
+    let (header, block) = bytes.split_first_chunk::<8>().ok_or_else(corrupt)?;
+    let len = u32::from_le_bytes(header[..4].try_into().expect("4 bytes")) as usize;
+    let crc = u32::from_le_bytes(header[4..].try_into().expect("4 bytes"));
+    let start = data.len();
+    if len < RECORD_HEADER
+        || len > block.len().saturating_mul(256)
+        || start + len > u32::MAX as usize
+    {
+        return Err(corrupt());
+    }
+    data.resize(start + len, 0);
+    let output = &mut data[start..];
+    if lz4_flex::block::decompress_into(block, output).map_err(|_| corrupt())? != len
+        || crc32fast::hash(output) != crc
+    {
+        return Err(corrupt());
+    }
+    Ok(())
+}
+
 /// A sorted run on disk.
 #[derive(Debug, Clone)]
 struct Run {
@@ -186,32 +243,37 @@ impl Run {
     }
 
     /// Appends the records with `keys` to `chunk`.
-    fn read(&self, keys: &KeyRange, chunk: &mut Chunk) -> io::Result<()> {
+    fn read(&self, keys: &KeyRange, chunk: &mut Chunk, buffer: &mut Vec<u8>) -> io::Result<()> {
         // Equal keys can start before the entry that has them, so start at a smaller one.
         let first = self.index.partition_point(|e| e.key < keys.from);
-        let start = self
-            .index
-            .get(first.saturating_sub(1))
-            .map_or(self.len, |e| e.offset);
-        let end = self
-            .index
-            .get(self.index.partition_point(|e| keys.before_end(e.key)))
-            .map_or(self.len, |e| e.offset);
-        if start >= end {
+        let lo = first.saturating_sub(1);
+        let hi = self.index.partition_point(|e| keys.before_end(e.key));
+        if lo >= hi {
             return Ok(());
         }
-        let size = (end - start) as usize;
+        let start = self.index[lo].offset;
+        let end = self.index.get(hi).map_or(self.len, |e| e.offset);
         let mut at = chunk.data.len();
-        if at + size > u32::MAX as usize {
-            return Err(io::Error::other("over 4 GiB of features in one tile"));
+        if end <= start || end > self.len {
+            return Err(io::Error::other("invalid run interval"));
         }
-        chunk.data.reserve(size);
-        // Opened per read, so that threads don't share a position and hundreds of runs don't
-        // need as many open files.
+        let size = (end - start) as usize;
+        // Open per range so hundreds of runs do not consume a descriptor each.
         let mut file = File::open(&self.path)?;
         file.seek(SeekFrom::Start(start))?;
-        if file.take(size as u64).read_to_end(&mut chunk.data)? != size {
-            return Err(io::ErrorKind::UnexpectedEof.into());
+        buffer.resize(size, 0);
+        file.read_exact(buffer)?;
+        let mut rest = buffer.as_slice();
+        for i in lo..hi {
+            let next = self.index.get(i + 1).map_or(self.len, |e| e.offset);
+            let len = next
+                .checked_sub(self.index[i].offset)
+                .ok_or_else(|| io::Error::other("bad block offset"))?;
+            let (block, tail) = rest
+                .split_at_checked(len as usize)
+                .ok_or_else(|| io::Error::other("bad block length"))?;
+            decode_block(block, &mut chunk.data)?;
+            rest = tail;
         }
         while at < chunk.data.len() {
             let corrupt = || io::Error::other(format!("corrupt run {}", self.path.display()));
@@ -502,21 +564,14 @@ impl SpillStore {
         let number = self.runs.lock().expect("lock poisoned").len();
         let path = self.dir.join(format!("run-{number:05}.bin"));
         let mut out = BufWriter::with_capacity(IO_BUFFER, File::create(&path)?);
-        for r in &chunk.recs {
-            out.write_all(&r.key.to_be_bytes())?;
-            out.write_all(&r.source.to_be_bytes())?;
-            out.write_all(&r.len.to_le_bytes())?;
-            out.write_all(r.bytes(&chunk.data))?;
-        }
+        let (index, len) = write_blocks(chunk, &mut out)?;
         let file = out.into_inner().map_err(io::IntoInnerError::into_error)?;
         drop_from_cache(&file)?;
-        let len = (chunk.data.len() + chunk.recs.len() * RECORD_HEADER) as u64;
         self.disk.fetch_add(len, Ordering::Relaxed);
-        self.runs.lock().expect("lock poisoned").push(Run {
-            path,
-            index: chunk.index(),
-            len,
-        });
+        self.runs
+            .lock()
+            .expect("lock poisoned")
+            .push(Run { path, index, len });
         Ok(())
     }
 
@@ -645,8 +700,9 @@ impl SpillPart {
             }
             chunk.push(r.key, r.source, r.bytes(&last.data));
         }
+        let mut buffer = Vec::new();
         for run in &self.data.runs {
-            run.read(&self.keys, &mut chunk)?;
+            run.read(&self.keys, &mut chunk, &mut buffer)?;
         }
         // The stable sort finds the sorted stretches, one per run, and merges them.
         chunk.recs.sort_by_key(Rec::order);
@@ -657,6 +713,25 @@ impl SpillPart {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_blocks_round_trip_and_detect_damage() {
+        let mut chunk = Chunk::default();
+        chunk.push(1, 2, &vec![7; 200_000]);
+        chunk.push(1, 3, &[1; 130]);
+        let mut bytes = Vec::new();
+        let (index, len) = write_blocks(&chunk, &mut bytes).unwrap();
+        assert_eq!(index.len(), 2);
+        assert_eq!(len, bytes.len() as u64);
+        assert!(len < 10_000);
+        let end = index[1].offset as usize;
+        let mut raw = Vec::new();
+        decode_block(&bytes[..end], &mut raw).unwrap();
+        assert_eq!(&raw[RECORD_HEADER..], &chunk.data[..200_000]);
+        bytes[4] ^= 1;
+        assert!(decode_block(&bytes[..end], &mut Vec::new()).is_err());
+        assert!(decode_block(&bytes[..5], &mut Vec::new()).is_err());
+    }
 
     /// Parts of every size, down to one per index entry, give back every record in order, with
     /// whole groups, whether the records are in runs, in memory or in groups larger than a part.

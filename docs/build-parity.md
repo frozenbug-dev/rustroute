@@ -170,3 +170,15 @@ On the same 932,768-node Monaco history, the 8,297,712-byte run gained a 34,665-
 SQLite triggers recorded one 140-byte payload insertion for the way deletion and one 140-byte payload deletion on rollback. All 456 previous payloads stayed in place. These figures exclude tile writes, directory rows, SQLite bookkeeping and the journal. Both operations took 0.04 s, down from 0.10 s, with peak RSS of 84,108 KiB and 88,160 KiB respectively. The archive with audit triggers after rollback occupied 8,937,472 bytes versus 8,712,192 bytes for the earlier chunked archive. Adding a node deletion inside an existing page also replaced one 18,187-byte payload with an 18,190-byte payload. Restoring that node took 0.01 s and read zero base blocks.
 
 The edited and restored tile payloads, including those from an upgraded chunked archive, matched the reference results. The updated Monaco graph and the Monaco, Romania and Europe impact reports also matched the earlier versions byte for byte.
+
+### Shared street and indoor updates
+
+The combined zoom 0–15 MLT tests used packed sources, shared replication snapshots and both `--streets` and `--indoor`. The Monaco and Romania deletions changed five and six stored payloads respectively. After rollback, streaming comparisons matched all 207 Monaco and 468,203 Romania payloads against the initial archives. The encoder can also visit empty tiles that have no stored payload.
+
+The Europe archive contained 22,701,698 stored addresses. Deleting way 74 changed one tile per zoom from 8 to 15. The updater found eight groups, encoded 490 candidate tiles and derived street geometry for 64 of 10,711,669 street tiles. The initial render took 46 min 7 s, the deletion took 16 min 4 s and repeating the edited snapshot took 0.53 s. The two scans of a changed snapshot still include all source objects, building joins and road segmentation. The memory limit was 35 GiB without swap and the sort budget was 1,536 MiB. The initial build overlapped planet ingestion.
+
+On the same Europe deletion, the graph update read 36 packed blocks totaling 8,021,609 bytes and recut seven ways. It took 155.06 s including publication under a 35 GiB memory limit. The reflink writer skipped 32,370,965,224 bytes of the 32,373,899,336-byte file. The result matched the earlier PBF-backed update byte for byte.
+
+### Compressed tile scratch files
+
+With a 128 MiB sort budget, the Romania combined build spilled 1,963 MiB of features in plain runs and 992 MiB with independent LZ4 blocks. Peak RSS was 3,780,628 KiB and 3,802,552 KiB respectively. GNU time reported 10,470,576 and 6,467,688 filesystem output units for the complete commands, including street sorts and the output archive. The runs shared the machine with a planet render, so these timings are unsuitable for speed comparisons. All stored tile addresses and bytes matched the earlier 512 MiB build.

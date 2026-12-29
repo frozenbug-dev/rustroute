@@ -42,6 +42,12 @@ reroute-route-core = { path = "crates/reroute-route-core" }
 reroute-route-osm = { path = "crates/reroute-route-osm" }
 
 crc32fast = "1"
+lz4_flex = { version = "0.13", default-features = false, features = [
+  "std",
+  "safe-encode",
+  "safe-decode",
+  "checked-decode",
+] }
 bytemuck = { version = "1", features = ["derive"] }
 memmap2 = "0.9"
 jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }

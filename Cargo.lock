@@ -1778,8 +1778,10 @@ dependencies = [
 name = "reroute-tile-sort"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "fjall",
  "libc",
+ "lz4_flex",
  "rayon",
  "reroute-tile-core",
 ]

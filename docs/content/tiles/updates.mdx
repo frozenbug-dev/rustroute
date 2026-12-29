@@ -100,3 +100,5 @@ From the repository root, compare with a fresh build of the same snapshot and se
 cargo run --release -p reroute-tile-archive --example check_update -- \
   data/out/fresh.pmtiles data/out/live.mbtiles
 ```
+
+The spill sorter compresses temporary records in independent LZ4 blocks, including the street network sorts. It aims for 32 KiB of uncompressed data per block and keeps oversized records intact. Workers read only the blocks covering their assigned key ranges. Sort budgets and merge partitions still use uncompressed sizes. Existing finished tiles are compatible. The temporary spill checkpoint format changed, so a build interrupted under the earlier format will need to render again.
