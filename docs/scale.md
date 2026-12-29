@@ -254,3 +254,16 @@ All four graph files matched the previous updater byte for byte. A fresh Romania
 Replaying the four changes above against `e6a94f9` and the [stable ID updater](serve.md#stable-arc-ids) reduced writes for the final deletion from 266.04 MiB to 30.11 MiB. Elapsed time including publication went from 2.07 s to 1.59 s. Both runs used the same prebuilt index and Btrfs store settings. These are single-run process output counters, including scratch writes.
 
 All 2,025,554 surviving segments kept their slots. The graph contained three retired slots from the four edits. The updater reused cell prices outside one affected cell per level. Filling gaps in the road class table from the tail also avoided rewriting segment rows that previously changed only because their class numbers shifted. The route and matrix benchmark reported zero differing answers against the previous updater after deletion.
+
+### Stable arc IDs on a Europe deletion
+
+The London test deleted Ballards Lane (way 74) from the 32.30 GB Europe graph. The original graph predates ferry support, so a preparatory name and speed edit brought the turn and pricing tables up to date for both runs. That step took 207.06 s and is excluded below. Both release binaries started from separate reflink copies of that same revision, used the prebuilt group-16 index and ran with a 39 GiB memory limit, swap disabled and a 4 GiB sort budget. Each read 42 PBF blocks and recut seven roads.
+
+| Updater | Time including publication | Cumulative writes | Exclusive revision space | Surviving segments renumbered |
+|---|---:|---:|---:|---:|
+| Previous, `e6a94f9` | 218.92 s | 26.39 GiB | 12.04 GiB | 133,089,627 |
+| Stable IDs, `cfe8ca1` | 220.84 s | 25.94 GiB | 11.62 GiB | 0 |
+
+All 185,940,898 surviving segment slots kept their way ID and starting reference index. Three slots on way 74 and one on neighbouring way 1355414952 retired. One surviving span changed its end. Both updaters produced the same ordered active spans, endpoint IDs, lengths and potential speeds. The Europe benchmark with load testing disabled and one repeat returned identical results for 318 route requests (284 successful) and 12 matrices. Both versions routed the original London test points around the deletion in 75.116 m and 11.488 s.
+
+Preserving arc IDs alone gave little storage benefit on this edit. Removing two vertices changed endpoint IDs on 133,090,288 surviving segments, even though no surviving class or policy group number changed. The repeated traffic signal table lost one entry, triggering full cell repricing despite unchanged turn restrictions and only one affected cell per level. Times are single runs. Writes use GNU time filesystem output counters, including temporary writes. Exclusive revision space comes from Btrfs.
