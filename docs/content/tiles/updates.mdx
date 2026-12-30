@@ -7,7 +7,7 @@ Use `reroute tile update` when you want to keep an MBTiles database in place and
 
 ## Read only the affected regions
 
-For a basemap built from OSM alone, pass `--index` from the first run. Use the same immutable PBF and shared source index as the routing engine. If you already have that index, skip the first command. If the PBF has no geographic bounds in its header, specify `--bounds` on each invocation.
+For tiles built from OSM alone, including street and indoor detail, pass `--index` from the first run. Use the same immutable PBF and shared source index as the routing engine. If you already have that index, skip the first command. If the PBF has no geographic bounds in its header, specify `--bounds` on each invocation.
 
 ```sh
 reroute osm index data/in/monaco.osm.pbf data/out/monaco.idx --group 16
@@ -29,13 +29,13 @@ After initialization, you can [pack the source](https://github.com/frozenbug-dev
 
 Include **all changes since the base PBF** on each refresh. An identical overlay skips PBF data blocks. Running without any changes restores the base extract. Changing the base PBF, switching between update modes or changing rendering options requires a new archive.
 
-The database records the inputs to each tile layer, including pieces later merged or removed. Most layers store sorted source ID differences. For layers with at least 4,096 pieces and at most 16 MiB of uncompressed records, it stores the compressed pieces instead. This saves scattered reads from the PBF at the cost of a larger archive and more journal space when those layers change. The updater decompresses one layer at a time. The 16 MiB limit applies to that buffer only.
+The database records the inputs to each tile layer, including pieces later merged or removed. Most layers store sorted source ID differences. For ordinary basemap layers with at least 4,096 pieces and at most 16 MiB of uncompressed records, it stores the compressed pieces instead. This saves scattered reads from the PBF at the cost of a larger archive and more journal space when those layers change. The updater decompresses one layer at a time. The 16 MiB limit applies to that buffer only.
 
 The updater follows edited nodes to ways and ways to relations. For changed relations it also checks the previous and current member ways. It renders the affected objects on both sides to find exact tile and layer footprints, including buffers. It fetches contributors for ID-only layers from the shared OSM index and reuses cached pieces for objects it hasn't rendered again. It merges everything in the original sort order, copies untouched layer bytes and commits tiles, inputs and overlay together. A local edit can still touch many PBF blocks because the file groups objects by ID.
 
 Existing indexed archives gain cached layers as those layers are rewritten. The first edit to an old layer still fetches its contributors. Initialize a new archive to populate every eligible layer at once. Older versions of the updater cannot edit cached layers. Ordinary tile readers are unaffected.
 
-Use the fingerprint mode below for detailed street or indoor builds, external layers, Wikipedia importance data or changing PBF snapshots. These inputs have additional dependencies outside the indexed basemap.
+Use fingerprint mode for external layers, Wikipedia importance data or changing PBF snapshots.
 
 ## Create a fingerprint archive
 
@@ -75,7 +75,13 @@ reroute tile update --osm data/out/monaco-base --index data/out/monaco-base/base
   -o data/out/detail.mbtiles
 ```
 
-With either extension, the index identifies the base and the renderer uses group fingerprints. An identical shared snapshot with unchanged settings and inputs skips the scan. When the snapshot changes, the renderer still scans the packed source, joins indoor features to nearby buildings and assembles the street network. It hashes the buffered road segments, crossings, signals, bridge heights, carriageway shifts and lane connections before drawing lanes. Only changed groups need detailed street geometry on the second pass. Indoor features outside the changed tiles can still contribute floors to a building inside one.
+With `--index`, new OSM-only archives record extra contributor IDs during the first render. Include either or both extensions from initialization onward. An update compares old and new object footprints, reads relevant blocks through the shared index and replaces the affected layers. An identical overlay needs no source block reads.
+
+Street dependencies include roads within the rendering buffer, signals, crossings and areas. The updater looks up connected ways, follows raised sections and turn pockets, and loads lane connectivity relations. Indoor dependencies include building outlines even when no indoor feature was present during initialization. A change to a room or door can update a building on another tile. The archive retains source IDs for these layers so the renderer can repeat the spatial join.
+
+The updater processes up to 64 dirty tiles together and commits the whole change in one transaction. This limits how many tile contributor lists are rendered at once. Memory still grows with the changed objects and connected features. A long road or an edit in a dense city can require many scattered reads. The dependency lists also increase the size of the archive.
+
+**Existing detailed archives** with group fingerprints continue to use the scan path. To switch, initialize a separate output file from the desired snapshot with the command above. Verify the replacement before retiring the original. Ordinary MBTiles readers need no changes.
 
 ## Plan for disk and memory
 

@@ -2,6 +2,7 @@
 //! discards records immediately. Only changed intervals reach the external sorter.
 
 mod indexed;
+pub(super) use indexed::dependencies;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -27,6 +28,7 @@ pub(crate) type Shards = [Mutex<HashMap<u32, u128>>; 256];
 /// Hash the complete network input before deriving expensive lane geometry.
 pub(crate) enum Network {
     All,
+    Local(std::collections::BTreeSet<u64>),
     Scan(Arc<Shards>, bool),
     Changed(Arc<Groups>),
 }
@@ -36,6 +38,7 @@ impl Network {
         let key = reroute_tile_sort::pack_key(tile.tile_id(), 255, 0);
         match self {
             Self::All => true,
+            Self::Local(ids) => ids.contains(&tile.tile_id()),
             Self::Scan(shards, initial) => {
                 collect(shards, key, 1 << 63, &digest().to_le_bytes());
                 *initial
@@ -87,9 +90,18 @@ pub(crate) fn update<P: Profile>(profile: &P, config: &BuildConfig) -> Result<()
         max_zoom: config.max_zoom,
         interiors: None,
         selected: None,
+        dependencies: None,
     };
     if let Some(index) = &config.index {
-        if config.layers.streets() || config.layers.indoor() {
+        let external = config.water_polygons.is_some()
+            || config.simplified_water_polygons.is_some()
+            || config.natural_earth.is_some()
+            || config.land_cover.is_some()
+            || config.timezones.is_some()
+            || config.importance.is_some();
+        let detailed = config.layers.streets() || config.layers.indoor();
+        ensure!(detailed || !external, "--index requires OSM-only sources");
+        if detailed && (external || (!initial && !Update::has_sources(&config.output)?)) {
             let base = reroute_osm::Index::open(&config.osm, index)?;
             ensure!(
                 !base.packed()

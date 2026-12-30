@@ -12,7 +12,10 @@ use reroute_tile_osm::{
 };
 use reroute_tile_sort::FeatureStore;
 
-use super::{MemberIndex, Renderer, is_area_relation, process_node, process_relation, process_way};
+use super::{
+    Extension, Interiors, MemberIndex, NodeBlock, Renderer, is_area_relation, process_node,
+    process_relation, process_way,
+};
 
 fn of_kind(keys: &Keys, kind: Kind) -> Keys {
     keys.range((kind, i64::MIN)..=(kind, i64::MAX))
@@ -51,6 +54,7 @@ fn relations(
     view: &mut Snapshot<'_>,
     roots: &Keys,
     profile: &impl Profile,
+    streets: bool,
 ) -> Result<Vec<OsmRelation>> {
     let mut ids = of_kind(roots, Kind::Relation);
     let ways = of_kind(roots, Kind::Way);
@@ -63,7 +67,7 @@ fn relations(
     Ok(view
         .objects(&ids)?
         .into_iter()
-        .filter(|(_, obj)| profile.keep_relation(&obj.tags()))
+        .filter(|(_, obj)| super::keep_relation(profile, streets)(&obj.tags()))
         .map(|((_, id), obj)| replacement_relation(id, &obj))
         .collect())
 }
@@ -98,7 +102,23 @@ fn render_batch<P: Profile>(
     store: &FeatureStore,
     work: &Path,
 ) -> Result<()> {
-    let relations = relations(view, roots, renderer.profile)?;
+    render_detail(view, roots, renderer, store, work, None, None)
+}
+
+pub(crate) fn render_detail<P: Profile>(
+    view: &mut Snapshot<'_>,
+    roots: &Keys,
+    renderer: &Renderer<'_, P>,
+    store: &FeatureStore,
+    work: &Path,
+    streets: Option<Extension>,
+    interiors: Option<Interiors>,
+) -> Result<()> {
+    let ext = streets.as_ref();
+    let holding = renderer.holding(interiors.as_ref());
+    let mut relations = relations(view, roots, renderer.profile, ext.is_some())?;
+    let connectivity = ext.map(|_| super::take_connectivity(&mut relations));
+    let mut block = NodeBlock::default();
     let areas: Vec<_> = relations
         .iter()
         .filter(|r| roots.contains(&(Kind::Relation, r.id)) && is_area_relation(r))
@@ -119,9 +139,18 @@ fn render_batch<P: Profile>(
     let mut coords = Vec::with_capacity(ids.len());
     view.visit(ids, |key, node| {
         coords.push((key.1, [node.lon, node.lat]));
+        if let Some(ext) = ext
+            && !node.tags.is_empty()
+        {
+            ext.node(
+                &OsmElement::node(key.1, &node.tags(), node.lon, node.lat),
+                &mut block,
+                &mut writer,
+            );
+        }
         if roots.contains(&key) && !node.tags.is_empty() {
             process_node(
-                renderer,
+                &holding,
                 &OsmElement::node(key.1, &node.tags(), node.lon, node.lat),
                 &mut writer,
             );
@@ -132,15 +161,22 @@ fn render_batch<P: Profile>(
     let index = MemberIndex::new(&relations);
     let members = MemberWaysWriter::create(work)?;
     let mut buf = MemberBuf::default();
-    for (key, way) in objects {
+    if let Some(ext) = ext {
+        ext.nodes_read(vec![block]);
+    }
+    let mut streets_block = Extension::block(ext);
+    for (&key, way) in &objects {
         if roots.contains(&key) {
             let element = OsmElement {
                 id: key.1,
                 tags: &way.tags(),
                 geometry: OsmGeometry::Way { refs: &way.refs },
             };
+            if let Some(ext) = ext {
+                ext.way(&element, &nodes, &mut streets_block, &mut writer);
+            }
             process_way(
-                renderer,
+                &holding,
                 &element,
                 &nodes,
                 &index,
@@ -154,8 +190,51 @@ fn render_batch<P: Profile>(
     }
     members.append(&buf)?;
     let members = members.finish()?;
-    for area in areas {
-        process_relation(renderer, area, &members, &nodes, &mut writer, None);
+    for area in &areas {
+        process_relation(&holding, area, &members, &nodes, &mut writer, ext);
+    }
+    drop(writer);
+    if let Some(interiors) = interiors {
+        let index = interiors.index()?;
+        let buildings = local_buildings(&index, roots, &objects, &nodes, &areas, &members);
+        index.release(&buildings, renderer, store)?;
+    }
+    let across = streets_block.finish();
+    if let Some(ext) = streets {
+        ext.finish(
+            vec![across],
+            store,
+            &connectivity.expect("street connectivity"),
+        )?;
     }
     Ok(())
+}
+
+fn local_buildings(
+    index: &super::Index,
+    roots: &Keys,
+    objects: &reroute_osm::Objects,
+    nodes: &NodeStore,
+    areas: &[&OsmRelation],
+    members: &super::MemberWays,
+) -> Vec<super::Building> {
+    let mut buildings = Vec::new();
+    if !index.is_empty() {
+        for (&key, way) in objects {
+            if roots.contains(&key) {
+                buildings.extend(super::way_building(
+                    &OsmElement {
+                        id: key.1,
+                        tags: &way.tags(),
+                        geometry: OsmGeometry::Way { refs: &way.refs },
+                    },
+                    nodes,
+                    index,
+                ));
+            }
+        }
+        buildings.extend(super::relation_buildings(index, nodes, areas, members));
+    }
+
+    buildings
 }

@@ -135,7 +135,7 @@ struct Tiles<'a, 'b> {
     elevation: Option<(ColId, Value)>,
 }
 
-fn raised(s: &Structure) -> bool {
+pub(crate) fn raised(s: &Structure) -> bool {
     s.kind == StructureKind::Bridge || (s.layer > 0 && s.kind != StructureKind::Tunnel)
 }
 
@@ -443,7 +443,7 @@ fn part(kind: PartKind) -> &'static str {
 
 /// A parking lot at street level: `amenity=parking` without a building, roof deck or
 /// underground garage, which belong to other layers or are not visible from above.
-fn parking_lot(tags: &[(&str, &str)]) -> bool {
+pub(crate) fn parking_lot(tags: &[(&str, &str)]) -> bool {
     let get = |key: &str| tags.iter().find(|(k, _)| *k == key).map(|p| p.1);
     get("amenity") == Some("parking")
         && get("building").is_none_or(|v| v == "no")
@@ -490,8 +490,10 @@ impl SharedNodes {
     }
 
     /// The chunk of `id`, the word in each half, and the bit.
-    fn locate(id: i64) -> Option<(usize, usize, u64)> {
-        let id = u64::try_from(id).ok().filter(|&id| id < MAX_NODE_ID)?;
+    fn locate(&self, id: i64) -> Option<(usize, usize, u64)> {
+        let id = u64::try_from(id)
+            .ok()
+            .filter(|&id| id < MAX_NODE_ID && !self.chunks.is_empty())?;
         let local = id & ((1 << CHUNK_IDS) - 1);
         Some((
             (id >> CHUNK_IDS) as usize,
@@ -502,7 +504,7 @@ impl SharedNodes {
 
     fn add(&self, id: i64) {
         const WORDS: usize = 1 << (CHUNK_IDS - 6);
-        let Some((chunk, word, bit)) = Self::locate(id) else {
+        let Some((chunk, word, bit)) = self.locate(id) else {
             let mut others = self.others.lock().expect("lock poisoned");
             let n = others.entry(id).or_insert(0);
             *n = (*n + 1).min(2);
@@ -518,7 +520,7 @@ impl SharedNodes {
 
     fn contains(&self, id: i64) -> bool {
         const WORDS: usize = 1 << (CHUNK_IDS - 6);
-        match Self::locate(id) {
+        match self.locate(id) {
             Some((chunk, word, bit)) => self.chunks[chunk]
                 .get()
                 .is_some_and(|words| words[WORDS + word].load(Ordering::Relaxed) & bit != 0),
@@ -682,6 +684,11 @@ impl Extension {
             junctions: sorter("junctions", 0)?,
             tiles: sorter("tiles", 32)?,
         })
+    }
+
+    pub(crate) fn sparse(&mut self) {
+        // Scattered IDs in a local edit would allocate mostly empty bitmap chunks.
+        self.shared.chunks = Box::default();
     }
 
     fn direct<'a, 'b>(&self, out: &'a mut Writer<'b>, key: u64) -> Tiles<'a, 'b> {
@@ -858,7 +865,7 @@ impl Extension {
 /// The z15 tiles whose derivation needs `line`: those it touches, widened beyond the
 /// four-pixel output buffer so offsets, crosswalks and sidewalk cuts use the same context on
 /// either side of a tile.
-fn neighbors(line: &[WorldPoint]) -> Rect {
+pub(crate) fn neighbors(line: &[WorldPoint]) -> Rect {
     const N: u32 = 1 << ZOOM;
     const MARGIN: f64 = 0.125;
     let mut lo = [N; 2];
@@ -873,7 +880,7 @@ fn neighbors(line: &[WorldPoint]) -> Rect {
     (lo, hi)
 }
 
-fn rect_tiles((lo, hi): Rect) -> impl Iterator<Item = TileCoord> {
+pub(crate) fn rect_tiles((lo, hi): Rect) -> impl Iterator<Item = TileCoord> {
     (lo[0]..=hi[0]).flat_map(move |x| (lo[1]..=hi[1]).map(move |y| TileCoord::new(ZOOM, x, y)))
 }
 

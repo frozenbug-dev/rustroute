@@ -220,6 +220,7 @@ pub(crate) struct Renderer<'p, P> {
     max_zoom: u8,
     /// Dirty tile coordinates keyed by (zoom, layer).
     selected: Option<&'p Selection>,
+    dependencies: Option<Layers>,
     /// Takes the features of the indoor layers instead of the writer.
     interiors: Option<&'p Interiors>,
 }
@@ -238,6 +239,9 @@ impl<'p, P: Profile> Renderer<'p, P> {
     ) {
         let mut collector = FeatureCollector::new(self.max_zoom);
         self.profile.process(source, &mut collector);
+        if let Some(layers) = self.dependencies {
+            update::dependencies(layers, source, geometry, out);
+        }
         self.render(&mut collector, source.source_key(), geometry, out);
     }
 
@@ -571,6 +575,7 @@ pub(crate) fn build(profile: &impl Profile, config: &BuildConfig) -> Result<()> 
         max_zoom,
         interiors: None,
         selected: None,
+        dependencies: None,
     };
 
     let work = work_dir(config);
@@ -1060,7 +1065,8 @@ fn encode_tiles(
     coverage: &Coverage,
     store: &FeatureStore,
     encoder: &TileEncoder<'_>,
-    assemble: Assemble,
+    assemble: impl Fn(&TileEncoder<'_>, &Tile<'_>, &[RenderedFeature]) -> Result<(Vec<u8>, Vec<u8>)>
+    + Sync,
     mut write: impl FnMut(TileCoord, &[u8], &[u8]) -> Result<()>,
 ) -> Result<(usize, usize)> {
     let progress = Progress::new(store.len());
@@ -1120,8 +1126,6 @@ fn encode_tiles(
     Ok((tile_count, bytes))
 }
 
-type Assemble = fn(&TileEncoder<'_>, &Tile<'_>, &[RenderedFeature]) -> Result<(Vec<u8>, Vec<u8>)>;
-
 fn whole_tile(
     encoder: &TileEncoder<'_>,
     _: &Tile<'_>,
@@ -1138,14 +1142,13 @@ fn merged(
     coverage: &Coverage,
     tile: &Tile<'_>,
 ) -> Result<Option<(TileCoord, Vec<RenderedFeature>)>> {
+    // Dependency records share the sort and transaction but never enter the payload.
     let features = tile
         .features()
+        .filter(|bytes| !bytes.is_empty())
         .map(reroute_tile_core::decode_feature)
         .collect::<Result<Vec<_>, _>>()?;
-    let Some(first) = features.first() else {
-        return Ok(None);
-    };
-    let coord = first.tile;
+    let coord = TileCoord::from_tile_id(tile.tile_id);
     // Features reaching past the bounds (a ferry route out to sea) do not get tiles there.
     if !coverage.contains(coord) {
         return Ok(None);
@@ -1411,6 +1414,68 @@ mod tests {
     }
 
     #[test]
+    fn indexed_indoor_edit_updates_the_entire_building() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config(dir.path().join("live.mbtiles"));
+        config.osm = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../reroute-cli/tests/fixtures/streets.osm.pbf");
+        config.index = Some(test_index(dir.path(), &config.osm));
+        config.max_zoom = 15;
+        config.layers = Layers::Basemap {
+            streets: false,
+            indoor: true,
+        };
+        config.bounds = Some([-0.1, -0.1, 0.1, 0.1]);
+        let path = dir.path().join("indoor.osc");
+        std::fs::write(&path,r#"<osmChange version="0.6"><create>
+        <node id="9001" lat="0.001" lon="0.001"/>
+        <node id="9002" lat="0.001" lon="0.016"/>
+        <node id="9003" lat="0.009" lon="0.016"/>
+        <node id="9004" lat="0.009" lon="0.001"/>
+        <way id="9005"><nd ref="9001"/><nd ref="9002"/><nd ref="9003"/><nd ref="9004"/><nd ref="9001"/><tag k="building" v="yes"/></way>
+        <node id="9006" lat="0.005" lon="0.003"><tag k="indoor" v="door"/><tag k="level" v="1"/></node>
+        <node id="9007" lat="0.005" lon="0.014"><tag k="indoor" v="door"/><tag k="level" v="2"/></node>
+        </create></osmChange>"#).unwrap();
+        let profile = Shortbread {
+            indoor: true,
+            ..Shortbread::default()
+        };
+        config.changes = reroute_tile_osm::Changes::read(&path).unwrap();
+        let door = config.changes.nodes.remove(&9006).unwrap();
+        let second = config.changes.nodes.remove(&9007).unwrap();
+        let mut previous = BTreeMap::new();
+        for step in 0..5 {
+            match step {
+                1 => {
+                    config.changes.nodes.insert(9006, door.clone());
+                }
+                2 => {
+                    config.changes.nodes.insert(9007, second.clone());
+                }
+                3 => {
+                    config.changes.nodes.remove(&9006);
+                }
+                4 => {
+                    config.changes.ways.remove(&9005);
+                }
+                _ => {}
+            }
+            update(&profile, &config).unwrap();
+            let current = contents(&config.output);
+            assert_ne!(current, previous);
+            let mut reference = test_config(dir.path().join("fresh.mbtiles"));
+            reference.osm = config.osm.clone();
+            reference.bounds = config.bounds;
+            reference.layers = config.layers;
+            reference.max_zoom = 15;
+            reference.changes = config.changes.clone();
+            build(&profile, &reference).unwrap();
+            assert_eq!(current, contents(&reference.output), "step {step}");
+            previous = current;
+        }
+    }
+
+    #[test]
     fn incremental_tiles_match_fresh_extract_and_revert() {
         let dir = tempfile::tempdir().unwrap();
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../reroute-cli/tests/fixtures");
@@ -1444,6 +1509,7 @@ mod tests {
                         (f, Some(index.clone()), false, false),
                         (f, Some(index.clone()), true, false),
                         (f, Some(index.clone()), false, true),
+                        (f, Some(index.clone()), true, true),
                     ]
                 })
                 .enumerate()

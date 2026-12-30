@@ -241,6 +241,16 @@ impl Writer<'_> {
     pub fn add(&mut self, key: u64, source: u64, feature: &RenderedFeature) {
         self.buf.clear();
         encode_feature(feature, &mut self.buf);
+        self.write(key, source);
+    }
+
+    /// A zero-length input records a dependency without a visible feature.
+    pub fn dependency(&mut self, key: u64, source: u64) {
+        self.buf.clear();
+        self.write(key, source);
+    }
+
+    fn write(&mut self, key: u64, source: u64) {
         if self
             .filter
             .is_some_and(|accept| !accept(key, source, &self.buf))

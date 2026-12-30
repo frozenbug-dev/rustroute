@@ -87,6 +87,14 @@ pub struct Update {
 }
 
 impl Update {
+    /// Older detailed archives only contain group fingerprints.
+    pub fn has_sources(path: &Path) -> Result<bool> {
+        Ok(
+            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
+                .table_exists(None, "reroute_sources")?,
+        )
+    }
+
     /// An exact snapshot match lets detailed updates avoid the geometry scan.
     pub fn matches_revision(path: &Path, proof: &str) -> Result<bool> {
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;

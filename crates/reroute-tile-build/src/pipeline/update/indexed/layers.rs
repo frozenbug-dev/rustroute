@@ -43,6 +43,7 @@ fn take(data: &mut &[u8]) -> Result<u64> {
 }
 
 pub(super) fn encode(
+    schemas: &[reroute_tile_core::LayerSchema],
     encoder: &TileEncoder<'_>,
     tile: &Tile<'_>,
     mut features: &[RenderedFeature],
@@ -65,7 +66,13 @@ pub(super) fn encode(
         }
         let count = ids.len();
         inputs.clear();
-        if count >= DENSE && size <= MAX_RAW {
+        if usize::from(layer) >= schemas.len() && layer < super::BUILDINGS {
+            // Derived street keys are sort positions. The spatial list owns their inputs.
+        } else if layer < super::BUILDINGS
+            && !schemas[usize::from(layer)].name.starts_with("indoor_")
+            && count >= DENSE
+            && size <= MAX_RAW
+        {
             inputs.push(CACHED);
             let mut gzip = GzEncoder::new(&mut inputs, Compression::fast());
             for (key, source, bytes) in tile.entries().skip(offset).take(count) {
@@ -289,7 +296,12 @@ mod tests {
         drop(writer);
         let batch = input.parts()?.next().unwrap()?.load()?;
         let encoder = TileEncoder::new(&[], TileFormat::Mvt);
-        let (_, mut data) = encode(&encoder, &batch.tiles().next().unwrap(), &[])?;
+        let (_, mut data) = encode(
+            reroute_tile_core::Profile::layers(&reroute_tile_shortbread::Shortbread::default()),
+            &encoder,
+            &batch.tiles().next().unwrap(),
+            &[],
+        )?;
         let mut roots = Keys::from([(Kind::Way, 2)]);
         let dirty = BTreeSet::from([0, 1]);
         assert!(extend(&mut roots, &data, &dirty)?);
