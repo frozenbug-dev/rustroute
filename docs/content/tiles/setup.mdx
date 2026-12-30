@@ -12,8 +12,9 @@ Choose Docker for a prebuilt image or CLI for a native executable. Both methods 
 You only need to clone the repository to build the CLI or test your map in the bundled viewer.
 
 ```sh
-git clone https://github.com/frozenbug-dev/reroute-engine.git
-cd reroute-engine
+git clone https://github.com/frozenbug-dev/rustroute.git
+cd rustroute
+git switch --detach 13b1a45
 ```
 
 Create the data directories in your working folder.
@@ -45,13 +46,13 @@ To update, pull the latest source and rerun the install command.
 Start Docker and pull the Linux image for amd64 or arm64. The image includes reroute, so you can skip installing Rust.
 
 ```sh
-docker pull quay.io/frozenbug/reroute-engine:latest
-docker run --rm quay.io/frozenbug/reroute-engine:latest --version
+docker pull quay.io/frozenbug/reroute-engine:sha-13b1a45
+docker run --rm quay.io/frozenbug/reroute-engine:sha-13b1a45 --version
 ```
 
 The examples mount `$PWD/data` at `/data`, the container’s working directory. A path like `in/monaco.osm.pbf` inside Docker means `data/in/monaco.osm.pbf` on your machine. The `--user` option keeps output files owned by your account on Linux.
 
-Run the pull command again to update.
+The examples use a specific commit tag. To upgrade, pull the new tag and use it consistently for building, updating and serving. The [replication guide](/replication) shows how to share one OSM source with routing and refresh an existing archive.
 
 </Tab>
 </RuntimeTabs>

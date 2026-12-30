@@ -10,8 +10,9 @@ Use [mise](https://mise.jdx.dev/) when working on reroute itself. To generate ti
 Install Git, mise, curl and unzip. From a fresh checkout, review the project’s `mise.toml` before trusting it. Then install the Rust toolchain, Taplo and cargo-deny.
 
 ```sh
-git clone https://github.com/frozenbug-dev/reroute-engine.git
-cd reroute-engine
+git clone https://github.com/frozenbug-dev/rustroute.git
+cd rustroute
+git switch --create my-tile-change 13b1a45
 mise trust
 mise install
 ```
@@ -37,7 +38,7 @@ mise run fmt
 mise run check
 ```
 
-The checks cover formatting, Clippy, dependency policy and workspace tests. For performance changes, measure time and peak memory on the same Romania extract and compare the resulting PMTiles files with `cmp`. See the [repository guide](https://github.com/frozenbug-dev/reroute-engine/blob/main/AGENTS.md) for the build pipeline and test conventions.
+The checks cover formatting, Clippy, dependency policy and workspace tests. For performance changes, measure time and peak memory on the same Romania extract and compare the resulting PMTiles files with `cmp`. See the [repository guide](https://github.com/frozenbug-dev/rustroute/blob/13b1a45/AGENTS.md) for the build pipeline and test conventions.
 
 ## Edit the documentation
 

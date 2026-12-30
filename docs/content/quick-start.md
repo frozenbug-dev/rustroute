@@ -20,7 +20,7 @@ The container mounts the local `data/` directory at `/data`, so the output graph
 
 ```sh
 docker run --rm -v "$PWD/data:/data" --user "$(id -u):$(id -g)" \
-  quay.io/frozenbug/reroute-engine build in/monaco.osm.pbf -o out/monaco.rr
+  quay.io/frozenbug/reroute-engine:sha-13b1a45 build in/monaco.osm.pbf -o out/monaco.rr
 ```
 
 ## 3. Start the server
@@ -31,7 +31,7 @@ One graph supports all three travel modes and remains available across requests.
 docker run --rm --name monaco-router \
   -p 127.0.0.1:8091:8091 -p 127.0.0.1:8090:8090 \
   -v "$PWD/data:/data" \
-  quay.io/frozenbug/reroute-engine serve out/monaco.rr --listen 0.0.0.0:8091
+  quay.io/frozenbug/reroute-engine:sha-13b1a45 serve out/monaco.rr --listen 0.0.0.0:8091
 ```
 
 With the server running in the first terminal, check for `"status": "ok"` in the second.
@@ -66,7 +66,7 @@ A selection of [response fields](/reference#route-fields) for this walk shows ab
 
 ## See the route on a map (optional)
 
-In the second terminal, start the viewer on the router's Docker network using a hosted base map.
+In the second terminal, start the viewer on the router's Docker network using a hosted base map. The viewer is a separate image. If you cannot pull it, run `docker build -t quay.io/frozenbug/reroute-viewer ./viewer` from the [matching checkout](/cli#matching-source-checkout) first.
 
 ```sh
 docker run --rm --network container:monaco-router \
@@ -79,4 +79,4 @@ Open [the Monaco walk](http://localhost:8090/?graph=monaco&mode=walk&a=7.4212,43
 
 ## Where to go next
 
-Reuse the graph from [step 3](#3-start-the-server) to [try a custom profile](/customize), or [serve your own region](/serve) with another extract.
+Reuse the graph from [step 3](#3-start-the-server) to [try a custom profile](/customize), [serve your own region](/serve) with another extract or [keep routing and tiles in sync](/replication) with a matching OSM feed.

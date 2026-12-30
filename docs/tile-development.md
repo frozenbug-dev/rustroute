@@ -479,7 +479,9 @@ Things learned the hard way. Check here before redoing an experiment.
 - Zooms past the input's last one are cut from its deepest tiles. A client overzooms a source only past the archive's own maximum zoom, so a layer that stopped at z8 would vanish at z9.
 - `versatiles`' `from_stacked` joins the credits of its sources, so the two-part download names everyone twice; `with_osm_credit` removes the repeats.
 
-### Incremental updates (removed)
+### Earlier incremental update design
+
+The current [indexed updater](content/tiles/updates.mdx) stores contributors in MBTiles and reads a shared OSM source. The notes below describe its predecessor.
 
 `build --persist` and `rustile update` existed until commit `ef39436` (December 2026) and were removed: the state cost more disk than rebuilding saves. The code is in that commit's `state.rs`, `update.rs` and `osc.rs`. What it achieved and what was learned, in case it comes back:
 
@@ -501,16 +503,15 @@ Natively on an Apple M5: about 5–7 s for MLT. The README has the current figur
 
 ## Release
 
-- **There are no crate releases.** Every crate has `publish = false`. Users get either the Docker image or `cargo install --locked --git https://github.com/frozenbug-dev/rustile reroute-tile-build`.
-- **Docker image** (`.github/workflows/docker.yml`): `quay.io/frozenbug/rustile`, built for `linux/amd64` and `linux/arm64`.
-  - The image is a static musl binary on `scratch`, cross-compiled with `cargo zigbuild` (see `Dockerfile`).
-  - Every pull request and push builds the amd64 image and runs a Monaco build in it.
-  - Pushes to `master` publish `latest` and `sha-<short>`.
-  - A `vX.Y.Z` tag publishes `X.Y.Z`, `X.Y` and `X`.
-- **To release:**
-  1. Bump `version` in the root `Cargo.toml` (`[workspace.package]`).
-  2. Update `Cargo.lock` with `cargo check`.
-  3. Commit, tag `vX.Y.Z` and push the tag.
+Install the CLI with `cargo install --locked --path crates/reroute-cli` from the workspace root or use `quay.io/frozenbug/reroute-engine`. The image contains the routing and tile commands in a single static musl binary. The [Dockerfile](../Dockerfile) cross-compiles it with `cargo zigbuild` for Linux on amd64 and arm64.
 
-  The version is part of the build fingerprint (checkpoint and resume), so a new version invalidates old checkpoints.
-- **Bump the Rust toolchain in the `Dockerfile`'s `rust:<ver>-alpine` image deliberately.** `mise.toml` uses `rust = latest` for development.
+The [Docker image workflow](../.github/workflows/docker.yml) builds both architectures and runs the amd64 image on Monaco. Pull requests test without publishing. To publish a branch build, push the branch, then run the workflow on that branch. Check that the manifest for the resulting `sha-<short>` tag contains both architectures before using it. Branch dispatches leave `latest` on the default branch.
+
+```sh
+branch=$(git branch --show-current)
+gh workflow run docker.yml --ref "$branch"
+# Once the publish job succeeds, inspect the tag for the dispatched commit.
+docker buildx imagetools inspect "quay.io/frozenbug/reroute-engine:sha-$(git rev-parse --short=7 HEAD)"
+```
+
+For a versioned release, update `version` in the workspace manifest and refresh `Cargo.lock` with `cargo check`. Commit both changes and push the release tag `vX.Y.Z` to publish `X.Y.Z`, `X.Y` and `X`. A version change invalidates old tile build checkpoints. Update the pinned Rust builder image deliberately when upgrading the toolchain.

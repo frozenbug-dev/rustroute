@@ -125,7 +125,7 @@ reroute tile build --osm data/in/region.osm.pbf \
 
 ```sh
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/data:/data" \
-  quay.io/frozenbug/reroute-engine:latest tile build --osm in/region.osm.pbf \
+  quay.io/frozenbug/reroute-engine:sha-13b1a45 tile build --osm in/region.osm.pbf \
   --simplified-water-polygons in/simplified-water-polygons-split-3857 \
   --water-polygons in/water-polygons-split-3857 -o out/region-ocean.pmtiles
 ```
@@ -156,7 +156,7 @@ reroute tile build --osm data/in/region.osm.pbf \
 
 ```sh
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/data:/data" \
-  quay.io/frozenbug/reroute-engine:latest tile build --osm in/region.osm.pbf \
+  quay.io/frozenbug/reroute-engine:sha-13b1a45 tile build --osm in/region.osm.pbf \
   --simplified-water-polygons in/simplified-water-polygons-split-3857 \
   --water-polygons in/water-polygons-split-3857 \
   --natural-earth in/natural-earth \

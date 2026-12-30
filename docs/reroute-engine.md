@@ -130,6 +130,8 @@ Only the current and previous source revisions are retained. Register each consu
 
 ## Publish every 15 minutes
 
+The automatic publisher manages **one combined MBTiles archive** with the basemap, streets and indoor features. The [replication guide](content/replication.md) covers initialisation and how to use the static Docker image with the host publisher. For [separate archives](content/tiles/updates.mdx#refresh-three-separate-archives), apply each batch once and run three tile updates at that sequence before acknowledging `tiles`. Those updates commit independently.
+
 [The live publisher](../examples/updates/replicate.py) follows an HTTPS or local `file://` OSM minute feed. It waits for 15 consecutive files and ingests them once. The graph updater and the street and indoor renderer then read the same pinned source revision in parallel. Use `--serial` to finish routing before starting the renderer on machines with less memory or slow storage.
 
 A batch closes on the fifteenth sequence, so the exact wall-clock interval follows the upstream timestamps. A change at the beginning of a window waits for the rest of the window plus processing time. When the feed is already ahead the publisher processes consecutive windows immediately.

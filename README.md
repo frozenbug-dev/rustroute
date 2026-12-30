@@ -37,17 +37,19 @@ The HTTP routing server publishes its API through OpenAPI. The [viewer](#see-rou
 You need Docker and an OSM extract in `.osm.pbf` format. [Geofabrik](https://download.geofabrik.de/) has one for every country and many regions. Monaco is tiny and good for a first try.
 
 ```sh
-# 1. Download an extract
-mkdir -p data/in
+# 1. Pull the engine and download an extract
+image=quay.io/frozenbug/reroute-engine:sha-13b1a45
+docker pull "$image"
+mkdir -p data/in data/out
 curl -fL -o data/in/monaco.osm.pbf https://download.geofabrik.de/europe/monaco-latest.osm.pbf
 
 # 2. Build the routing graph (once per extract; Romania takes about 10 s)
 docker run --rm -v "$PWD/data:/data" --user "$(id -u):$(id -g)" \
-  quay.io/frozenbug/reroute-engine build in/monaco.osm.pbf -o out/monaco.rr
+  "$image" build in/monaco.osm.pbf -o out/monaco.rr
 
 # 3. Serve it over HTTP
 docker run --rm -p 8091:8091 -v "$PWD/data:/data" \
-  quay.io/frozenbug/reroute-engine serve out/monaco.rr --listen 0.0.0.0:8091
+  "$image" serve out/monaco.rr --listen 0.0.0.0:8091
 
 # 4. Ask for a route (in another terminal)
 curl -s localhost:8091/route \
@@ -66,11 +68,15 @@ Coordinates are always `[longitude, latitude]`. The server image runs from `/dat
 | `quay.io/frozenbug/reroute-engine` | The `reroute` binary supports all [commands](#command-line) for graphs, vector tiles and OSM updates |
 | `quay.io/frozenbug/reroute-viewer` | The [route viewer](#see-routes-on-a-map) on Node (about 190 MB), configured with environment variables when it starts |
 
-Both are built for `linux/amd64` and `linux/arm64`. `latest` follows the `main` branch, `sha-<commit>` pins a build, and releases are tagged `1.2.3`, `1.2` and `1`.
+Both images target `linux/amd64` and `linux/arm64`. The engine examples pin `sha-13b1a45` so graph builds, queries and updates use the same binary. A manually dispatched branch build publishes its own `sha-<commit>` tag. The `latest` tag follows `main`, and versioned releases get tags such as `1.2.3`, `1.2` and `1`.
+
+The engine image contains the static `reroute` executable. For automatic [OSM replication](docs/content/replication.md), run the Python publisher on the host. The guide includes a Docker wrapper for its `--bin` option.
+
+To build locally from this checkout, run `docker buildx build --load -t reroute:local .` and use `image=reroute:local` in the quick start. The optional viewer has a separate build, `docker build -t quay.io/frozenbug/reroute-viewer ./viewer`.
 
 ## Docker Compose
 
-[examples/docker/compose.yaml](examples/docker/compose.yaml) builds the graph and keeps the server and the [route viewer](#see-routes-on-a-map) running. Copy it into a folder that has `data/in/<region>.osm.pbf`:
+[examples/docker/compose.yaml](examples/docker/compose.yaml) builds the graph and keeps the server and the [route viewer](#see-routes-on-a-map) running. Copy it into a folder that has `data/in/<region>.osm.pbf`. The example tracks `latest` for both images. For the branch build, replace `reroute-engine:latest` with `reroute-engine:sha-13b1a45` in both the `graph` and `rustroute` services.
 
 ```sh
 docker compose run --rm graph        # build data/out/monaco.rr
@@ -177,7 +183,7 @@ A warm city route takes about 5–12 ms. See [serving](docs/serve.md) for worker
 Everything the server does is also available from the command line, which reads and writes the same JSON. Use the Docker image as the binary, or build it from source with Rust (see [Development](#development)):
 
 ```sh
-alias reroute='docker run --rm -v "$PWD:/data" --user "$(id -u):$(id -g)" quay.io/frozenbug/reroute-engine'
+alias reroute='docker run --rm -v "$PWD:/data" --user "$(id -u):$(id -g)" quay.io/frozenbug/reroute-engine:sha-13b1a45'
 reroute route data/out/monaco.rr --mode bike --from 7.4212,43.7379 --to 7.4281,43.7412 --connected
 ```
 
@@ -185,7 +191,10 @@ The alias mounts the current folder, so run it from a checkout of this repositor
 
 | Command | What it does |
 |---|---|
-| `build` | Build a graph from a PBF |
+| `build` | Build a graph from a PBF or an ingested OSM directory |
+| `osm` | Ingest a shared source, apply changes and track consumer checkpoints |
+| `graph --store DIR` | Publish, update or roll back a graph revision |
+| `tile` | Build, update, inspect or compare vector tile archives |
 | `route` | A route, from flags or `--request file.json` (the same body as `POST /route`) |
 | `matrix` | A matrix from `--request` |
 | `trip` | A combined trip from `--request` |
@@ -260,7 +269,7 @@ Next to a server in the same Docker network (this is what the [Compose example](
 ```sh
 docker network create rustroute
 docker run -d --name rustroute --network rustroute -p 8091:8091 -v "$PWD/data:/data" \
-  quay.io/frozenbug/reroute-engine serve out/monaco.rr --listen 0.0.0.0:8091
+  quay.io/frozenbug/reroute-engine:sha-13b1a45 serve out/monaco.rr --listen 0.0.0.0:8091
 docker run -d --name viewer --network rustroute -p 8090:8090 -v viewer-reports:/data \
   -e RUSTROUTE_SERVE=http://rustroute:8091 -e RUSTROUTE_PUBLIC_API=http://localhost:8091 \
   -e RUSTROUTE_BASE=positron quay.io/frozenbug/reroute-viewer
@@ -326,7 +335,9 @@ reroute serve --graph-store data/out/romania-store
 reroute graph --store data/out/romania-store update 101.osc.gz --base data/in/romania.osm.pbf --source romania --sequence 101
 ```
 
-The [15-minute publisher](docs/reroute-engine.md#publish-every-15-minutes) applies each batch of OSM changes once, then updates the graph and renders streets and indoor tiles in parallel. Pass `--serial` to limit peak memory. Rustroute follows the graph store. A publication hook can reload Martin after the new archive replaces the old one.
+The [15-minute publisher](docs/reroute-engine.md#publish-every-15-minutes) applies each batch of OSM changes once, then updates the graph and renders **one combined MBTiles archive** in parallel. Pass `--serial` to limit peak memory. Rustroute follows the graph store. A publication hook can reload Martin after the new archive replaces the old one.
+
+For [three separate archives](docs/content/tiles/updates.mdx#refresh-three-separate-archives), run `tile update` for the basemap, `--indoor-only` and `--streets-only` against the same source revision. Acknowledge the tile checkpoint after all three succeed. The publisher does not coordinate this layout.
 
 This feature is experimental. Publishing with `--source` saves an optional [update cache](docs/reroute-engine.md#graph-publication) beside the graph so small edits can reuse previous work. On the first update, Rustroute builds a compact [reroute-engine](docs/reroute-engine.md) index in the graph store. Subsequent updates reuse it to read only candidate PBF blocks. For eligible speed-limit edits, Rustroute keeps the existing road network and recalculates car costs only in affected cells and their parents. Use `--index PATH` for a prebuilt index or `--scan` to trade additional update time for less storage. Mixed edits and new roads can also [reuse cell boundaries and temporary data](docs/reroute-engine.md#mixed-edits-and-changes-to-the-road-network). Linux filesystems with reflinks can share unchanged pages between revisions. Allow space for complete copies on other filesystems. See [running updates and rollback](docs/serve.md#graph-updates) and [disk measurements](docs/scale.md#incremental-updates-in-romania).
 

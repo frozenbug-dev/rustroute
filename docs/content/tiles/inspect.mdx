@@ -21,7 +21,7 @@ reroute tile inspect data/out/monaco-streets-only.pmtiles
 
 ```sh
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/data:/data" \
-  quay.io/frozenbug/reroute-engine:latest tile inspect out/monaco-streets-only.pmtiles
+  quay.io/frozenbug/reroute-engine:sha-13b1a45 tile inspect out/monaco-streets-only.pmtiles
 ```
 
 </Tab>
@@ -46,9 +46,9 @@ reroute tile diff data/out/monaco.pmtiles data/out/monaco-mvt.pmtiles --zoom 14
 
 ```sh
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/data:/data" \
-  quay.io/frozenbug/reroute-engine:latest tile build --osm in/monaco.osm.pbf --format mvt -o out/monaco-mvt.pmtiles
+  quay.io/frozenbug/reroute-engine:sha-13b1a45 tile build --osm in/monaco.osm.pbf --format mvt -o out/monaco-mvt.pmtiles
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/data:/data" \
-  quay.io/frozenbug/reroute-engine:latest tile diff out/monaco.pmtiles out/monaco-mvt.pmtiles --zoom 14
+  quay.io/frozenbug/reroute-engine:sha-13b1a45 tile diff out/monaco.pmtiles out/monaco-mvt.pmtiles --zoom 14
 ```
 
 </Tab>

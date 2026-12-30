@@ -17,7 +17,7 @@ The output filename sets the archive format. In the [Monaco tutorial](/tiles/fir
 | Extension | Storage | When to use it |
 | --- | --- | --- |
 | `.pmtiles` | A single file with a tile index | Serve from static storage with HTTP range requests or through Martin. |
-| `.mbtiles` | A SQLite database | Use a tile server or other tools that read MBTiles. |
+| `.mbtiles` | A SQLite database | Serve through an MBTiles reader. Start with [`tile update`](/tiles/updates) for incremental refreshes. |
 
 ## Choose a tile encoding
 
@@ -53,7 +53,7 @@ reroute tile build --osm data/in/monaco.osm.pbf \
 
 ```sh
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/data:/data" \
-  quay.io/frozenbug/reroute-engine:latest tile build --osm in/monaco.osm.pbf \
+  quay.io/frozenbug/reroute-engine:sha-13b1a45 tile build --osm in/monaco.osm.pbf \
   --min-zoom 12 --max-zoom 14 --format mvt -o out/monaco-local.mbtiles
 ```
 
@@ -66,7 +66,9 @@ See [Inspect and compare](/tiles/inspect#compare-encodings) to compare both enco
 
 ## Separate or combined archives
 
-Choose separate files if you want to rebuild or load detailed streets and indoor maps independently. Choose one combined file if you want a single source for every layer. Both approaches work with either archive format and tile encoding.
+Choose separate files to load detailed streets and indoor maps independently. Choose one combined file for a single source covering every layer. Both layouts support MLT and MVT.
+
+The `tile build` examples below produce static archives. For incremental updates, initialise new MBTiles files with `tile update`. The [replication publisher](/replication) handles one combined archive. You can also [refresh three separate archives](/tiles/updates#refresh-three-separate-archives) manually from the same shared OSM revision. Changing the extension on a `tile build` command alone leaves out the update index.
 
 ### Three independent files
 
@@ -86,11 +88,11 @@ reroute tile build --osm data/in/monaco.osm.pbf --indoor-only -o data/out/monaco
 
 ```sh
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/data:/data" \
-  quay.io/frozenbug/reroute-engine:latest tile build --osm in/monaco.osm.pbf -o out/monaco.pmtiles
+  quay.io/frozenbug/reroute-engine:sha-13b1a45 tile build --osm in/monaco.osm.pbf -o out/monaco.pmtiles
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/data:/data" \
-  quay.io/frozenbug/reroute-engine:latest tile build --osm in/monaco.osm.pbf --streets-only -o out/monaco-streets-only.pmtiles
+  quay.io/frozenbug/reroute-engine:sha-13b1a45 tile build --osm in/monaco.osm.pbf --streets-only -o out/monaco-streets-only.pmtiles
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/data:/data" \
-  quay.io/frozenbug/reroute-engine:latest tile build --osm in/monaco.osm.pbf --indoor-only -o out/monaco-indoor-only.pmtiles
+  quay.io/frozenbug/reroute-engine:sha-13b1a45 tile build --osm in/monaco.osm.pbf --indoor-only -o out/monaco-indoor-only.pmtiles
 ```
 
 </Tab>
@@ -102,7 +104,7 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/data:/data" \
 | `monaco-streets-only.pmtiles` | z15 | [Eleven street layers](/tiles/layers/streets) including lanes, markings and structure profiles |
 | `monaco-indoor-only.pmtiles` | z15 | [Five indoor layers](/tiles/layers/indoor) including rooms and building outlines |
 
-Both standalone flags set both zoom limits to 15. Use one per build. Pass extra data sources only to the basemap command. With a new OSM snapshot, rebuild related archives together to keep roads and buildings aligned.
+Each standalone flag fixes the zoom at 15. Use one per build. Pass [extra data sources](/tiles/external-data) only to the basemap command. The indexed basemap update path requires OSM-only inputs. With a new OSM snapshot, rebuild related static archives together to keep roads and buildings aligned.
 
 ### One combined file
 
@@ -119,7 +121,7 @@ reroute tile build --osm data/in/monaco.osm.pbf \
 
 ```sh
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/data:/data" \
-  quay.io/frozenbug/reroute-engine:latest tile build --osm in/monaco.osm.pbf \
+  quay.io/frozenbug/reroute-engine:sha-13b1a45 tile build --osm in/monaco.osm.pbf \
   --streets --indoor -o out/monaco-all.pmtiles
 ```
 
@@ -130,6 +132,6 @@ Either flag also works alone. A combined build raises the maximum zoom to 15 and
 
 ## Update a server
 
-[Update reroute](/tiles/setup) on the build host and keep your existing basemap inputs. For construction lines alone, rebuild the basemap and deploy the updated style. For lane changes alone, rerun the standalone street command. Put completed archives in the directory served by Martin and check the [catalog and metadata](/tiles/inspect).
+For static archives, [update reroute](/tiles/setup) on the build host and keep your existing basemap inputs. For a rendering change confined to lane markings, rerun the standalone street command. An OSM road edit can affect both the basemap and the detailed street geometry.
 
-The repository also includes a [server rebuild script example](https://github.com/frozenbug-dev/reroute-engine/blob/main/docs/server-rebuild.md) with optional basemap inputs.
+After replacing archives, have Martin reopen them and refresh any tile caches. Check the [catalogue and metadata](/tiles/inspect#check-the-live-source), then request a tile affected by the change. Indexed standalone metadata in the `sha-13b1a45` image can list basemap layers absent from the actual tiles. [Inspect the payloads](/tiles/inspect#inspect-a-local-archive) to confirm the layer set.

@@ -31,14 +31,15 @@ reroute serve data/out/region.rr --listen 127.0.0.1:8091
 
 ```sh
 docker run --rm -p 127.0.0.1:8091:8091 -v "$PWD/data:/data" \
-  quay.io/frozenbug/reroute-engine serve out/region.rr --listen 0.0.0.0:8091
+  quay.io/frozenbug/reroute-engine:sha-13b1a45 serve out/region.rr --listen 0.0.0.0:8091
 ```
 
 Check the graph name and `source_sha256` in [server health](http://localhost:8091/health) if [requests](/reference) still use old map data.
 
 | Change | Required action |
 | --- | --- |
-| New extract or updated import rules | Rebuild the graph and restart the server. An existing process keeps its original mapping. |
+| New extract or updated import rules | Rebuild the graph. Restart a server opened on a single file to load it. |
+| New OSM edits | [Publish a graph revision](/replication) and use `serve --graph-store` to follow updates. |
 | Different profile or trip context | Supply the new values in the request. |
 | Temporary closure | [Publish a live update](/live) to a server with a live store. |
 
