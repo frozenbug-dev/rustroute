@@ -399,12 +399,49 @@ impl Store {
         path: &Path,
         max_bytes: u64,
     ) -> Result<Self> {
+        Self::apply_batch(dir, source, sequence, &[path], max_bytes)
+    }
+
+    /// Identify an ordered set of immutable OSC files and rewind them for parsing.
+    /// Keep single-file revisions compatible with existing stores. Fixed-width
+    /// hashes commit to the boundaries between independently encoded documents.
+    pub fn batch_digest(files: &mut [File]) -> Result<String> {
+        ensure!(!files.is_empty(), "empty replication batch");
+        if let [file] = files {
+            file.rewind()?;
+            return digest(file);
+        }
+        let mut batch = Sha256::new();
+        batch.update(b"reroute-osm-batch-v1\0");
+        for file in files {
+            let mut hash = Sha256::new();
+            file.rewind()?;
+            io::copy(file, &mut hash)?;
+            file.rewind()?;
+            batch.update(hash.finalize());
+        }
+        Ok(format!("{:x}", batch.finalize()))
+    }
+
+    /// Publish one revision from consecutive OSC files in chronological order.
+    /// Each file represents one sequence up to and including `sequence`. The caller
+    /// checks the provider's numbering. Only the two endpoints are retained.
+    pub fn apply_batch(
+        dir: &Path,
+        source: &str,
+        sequence: u64,
+        paths: &[impl AsRef<Path>],
+        max_bytes: u64,
+    ) -> Result<Self> {
         let _lock = lock(dir, true)?;
         let mut store = Self::read(dir)?;
         ensure!(store.source == source, "wrong replication source");
         let retained = store.collect(dir)?;
-        let mut file = File::open(path)?;
-        let checksum = digest(&mut file)?;
+        let mut files = paths
+            .iter()
+            .map(File::open)
+            .collect::<io::Result<Vec<_>>>()?;
+        let checksum = Self::batch_digest(&mut files)?;
         if sequence == store.current.sequence {
             ensure!(
                 store.current.digest.as_ref() == Some(&checksum),
@@ -413,7 +450,7 @@ impl Store {
             return Ok(store);
         }
         ensure!(
-            store.current.sequence.checked_add(1) == Some(sequence),
+            store.current.sequence.checked_add(files.len() as u64) == Some(sequence),
             "noncontiguous replication sequence"
         );
         for (name, checkpoint) in &store.consumers {
@@ -424,7 +461,7 @@ impl Store {
         }
         let runs = batch::apply(
             dir,
-            file,
+            files,
             &store.current.runs,
             max_bytes.saturating_sub(retained),
         )?;

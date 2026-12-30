@@ -170,6 +170,26 @@ struct Boundaries {
 }
 
 impl Boundaries {
+    /// An early restriction edit can renumber most of the turn trie. In that
+    /// case read the packed axes in order instead of faulting in a segment and
+    /// two vertices for each prefix, including all the roads inside a cell.
+    fn translated_axes(&mut self, overlay: &Overlay, ids: &[u32]) {
+        for (level, layer) in overlay.levels.iter().enumerate() {
+            for (entering, axis) in [(true, &layer.entries), (false, &layer.exits)] {
+                for (i, c) in axis.iter().enumerate() {
+                    if c.history == 0 || ids.get(c.history as usize) == Some(&c.history) {
+                        continue;
+                    }
+                    let end = layer.rows.partition_point(|r| {
+                        let start = if entering { r.entries } else { r.exits };
+                        start as usize <= i
+                    });
+                    self.rows.entry((level, (end - 1) as u32)).or_default();
+                }
+            }
+        }
+    }
+
     fn mark(&mut self, cells: &Cells, graph: &Graph, arc: ArcId, add: &[u32]) {
         let Some(s) = graph.segments().get(arc.segment().0 as usize) else {
             return;
@@ -205,10 +225,17 @@ impl Boundaries {
         before: &Policy<'_>,
         changed: &HashSet<ArcId>,
         numbering: &Numbering,
+        overlay: &Overlay,
     ) -> Self {
         let mut plan = Self::default();
-        for &arc in &numbering.renamed {
-            plan.mark(cells, before.graph, arc, &[]);
+        if numbering.renamed.len() > crate::reconstruct::MAX_ROWS
+            && let Some(ids) = &numbering.ids
+        {
+            plan.translated_axes(overlay, ids);
+        } else {
+            for &arc in &numbering.renamed {
+                plan.mark(cells, before.graph, arc, &[]);
+            }
         }
         for &arc in changed {
             if let Some(s) = before.graph.segments().get(arc.segment().0 as usize)
@@ -240,6 +267,7 @@ impl Boundaries {
         ids: Option<&[u32]>,
         dirty: &mut Open,
         dir: Option<&Path>,
+        no_exit: impl Fn(usize, u32) -> bool,
     ) -> Result<bool> {
         let mut patches = Vec::new();
         patches.resize_with(overlay.levels.len(), Vec::new);
@@ -248,7 +276,11 @@ impl Boundaries {
             let [a, b] = [current.rows[cell as usize], current.rows[cell as usize + 1]];
             let entries = &current.entries[a.entries as usize..b.entries as usize];
             let exits = &current.exits[a.exits as usize..b.exits as usize];
-            if entries.is_empty() && exits.is_empty() && dirty.contains(level, cell) {
+            if entries.is_empty()
+                && exits.is_empty()
+                && dirty.contains(level, cell)
+                && !no_exit(level, cell)
+            {
                 // A former overflow has no stored axes to splice into. Recheck
                 // the whole boundary in case the new prices now fit.
                 tracing::info!(level, cell, "rechecking a cell without stored crossings");
@@ -445,6 +477,48 @@ fn rows_of(pairs: &[[u32; 2]], key: u32) -> impl Iterator<Item = u32> {
 }
 
 impl Cells {
+    /// Two empty axes mean either no crossings or a price overflow. A
+    /// matrix can overflow only when it has both an entry and an exit.
+    /// Check outgoing adjacency alone, including one-way roads.
+    fn no_public_exit(&self, before: &Policy<'_>, level: usize, cell: u32) -> bool {
+        let graph = before.graph;
+        let Some(summary) = graph.data.summaries.as_ref() else {
+            return false;
+        };
+        let leaves = if level == 0 {
+            cell as usize..cell as usize + 1
+        } else {
+            let up = &self.up[level - 1];
+            up.partition_point(|&c| c < cell)..up.partition_point(|&c| c <= cell)
+        };
+        let Some(counts) = summary.counts.get(leaves.clone()) else {
+            return false;
+        };
+        let count = counts.iter().map(|&n| n as usize).sum::<usize>();
+        // Partitioning originally grouped vertices by leaf. Later appends and
+        // repartitioning can break that ordering, so treat this only as a hint.
+        // Confirm that both disjoint probes together covered every live slot.
+        let vertices = graph.vertices();
+        let start = vertices.partition_point(|v| (v.cell as usize) < leaves.start);
+        let Some(&limit) = SIZES.get(level) else {
+            return false;
+        };
+        let end = vertices.len().min(start + limit as usize);
+        let tail = end.max(vertices.len().saturating_sub(crate::reconstruct::MAX_ROWS));
+        let mut inside = (start..end).chain(tail..vertices.len()).filter(|&i| {
+            let v = vertices[i];
+            !v.retired() && leaves.contains(&(v.cell as usize))
+        });
+        count > 0
+            && inside.clone().count() == count
+            && inside.all(|i| {
+                graph.outgoing(VertexId(i as u32)).iter().all(|&arc| {
+                    let (_, head) = graph.segment(arc).ends(arc.reverse());
+                    leaves.contains(&(graph.finest_cell(head) as usize)) || !before.public(arc)
+                })
+            })
+    }
+
     /// The cell of `level` that a finest cell lies in.
     fn cell(&self, level: usize, finest: u32) -> u32 {
         level
@@ -721,13 +795,15 @@ impl Graph {
                 "checking edited cell boundaries"
             );
             if stable
-                && Boundaries::plan(&cells, &policy, &before, &changed, numbering).patch(
-                    &mut previous,
-                    &changed,
-                    numbering.ids.as_deref(),
-                    &mut dirty,
-                    self.data.dir.as_deref(),
-                )?
+                && Boundaries::plan(&cells, &policy, &before, &changed, numbering, &previous)
+                    .patch(
+                        &mut previous,
+                        &changed,
+                        numbering.ids.as_deref(),
+                        &mut dirty,
+                        self.data.dir.as_deref(),
+                        |level, cell| cells.no_public_exit(&before, level, cell),
+                    )?
             {
                 previous.update_areas(&before, &policy, recut);
                 cells.modes[mode as usize] =
@@ -1794,6 +1870,70 @@ mod tests {
                 assert_eq!(&*a.prices, &*b.prices);
             }
         }
+    }
+
+    #[test]
+    fn empty_axes_only_prove_isolation_after_checking_every_vertex() {
+        let mut builder = GraphBuilder::default();
+        let class = builder
+            .add_class(&Facts::from([("highway".into(), "footway".into())]))
+            .unwrap();
+        for id in 0..8 {
+            let v = builder
+                .vertex(
+                    id,
+                    Coord::from_degrees(45., 26. + id as f64 / 1000.),
+                    crate::ALL,
+                )
+                .unwrap();
+            if id != 0 {
+                let span = Span {
+                    way: id,
+                    first: 0,
+                    last: 1,
+                };
+                builder
+                    .classified_segment(VertexId(v.0 - 1), v, span, &[], class)
+                    .unwrap();
+            }
+        }
+        let mut graph = builder.build().unwrap().with_cells(&[2, 4], 1).unwrap();
+        let mut summary = Vec::new();
+        graph.write_update_summary(&mut summary).unwrap();
+        graph.read_update_summary(summary.as_slice()).unwrap();
+        let leaf = graph.finest_cell(VertexId(0));
+        let cells = graph.cells.as_ref().unwrap();
+        assert_eq!(cells.levels(), 2);
+        for level in 0..cells.levels() {
+            let cell = cells.cell(level, leaf);
+            assert!(cells.no_public_exit(&graph.default_policy(Mode::Car), level, cell));
+            assert!(!cells.no_public_exit(&graph.default_policy(Mode::Walk), level, cell));
+        }
+        graph.data.summaries.as_mut().unwrap().counts[leaf as usize] += 1;
+        assert!(!cells.no_public_exit(&graph.default_policy(Mode::Car), 0, leaf));
+    }
+
+    #[test]
+    fn translated_axes_find_all_renamed_histories_in_packed_rows() {
+        let graph = town(81);
+        let cells = graph.cells.as_ref().unwrap();
+        let overlay = &cells.modes[Mode::Car as usize];
+        let mut plan = Boundaries::default();
+        plan.translated_axes(overlay, &[0]);
+        let mut found = 0;
+        for (level, layer) in overlay.levels.iter().enumerate() {
+            for (cell, pair) in layer.rows.windows(2).enumerate() {
+                let (a, b) = (pair[0], pair[1]);
+                let entries = &layer.entries[a.entries as usize..b.entries as usize];
+                let exits = &layer.exits[a.exits as usize..b.exits as usize];
+                if entries.iter().chain(exits).any(|c| c.history != 0) {
+                    assert!(plan.rows.contains_key(&(level, cell as u32)));
+                    found += 1;
+                }
+            }
+        }
+        assert!(found > 0);
+        assert_eq!(found, plan.rows.len());
     }
 
     #[test]

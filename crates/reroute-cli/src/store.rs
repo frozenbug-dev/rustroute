@@ -48,7 +48,7 @@ enum Action {
         #[arg(long, requires = "source")]
         sequence: Option<u64>,
     },
-    /// Apply the next local osmChange (.osc or .osc.gz) against the original extract.
+    /// Apply the next local osmChange file or a shared batch against the original extract.
     Update(Update),
     /// Reactivate the previous graph and replication checkpoint.
     Rollback,
@@ -60,7 +60,9 @@ enum Action {
 
 #[derive(clap::Args)]
 struct Update {
-    change: PathBuf,
+    /// One .osc or .osc.gz per sequence in chronological order. Multiple files require --source-store.
+    #[arg(required = true, num_args = 1..)]
+    change: Vec<PathBuf>,
     /// Original PBF or its packed object file with --index.
     #[arg(long)]
     base: PathBuf,
@@ -75,6 +77,7 @@ struct Update {
     source_store: Option<PathBuf>,
     #[arg(long)]
     source: String,
+    /// Replication sequence of the last file.
     #[arg(long)]
     sequence: u64,
     #[arg(long, default_value_t = 256)]
@@ -602,19 +605,24 @@ pub(super) fn run(args: Args) -> Result<()> {
                 "replication source mismatch"
             );
             let sequence = root.sequence.context("missing replication sequence")?;
-            let mut change = File::open(&update.change)?;
-            let mut hash = Sha256::new();
-            io::copy(&mut change, &mut hash)?;
-            change.rewind()?;
-            let digest = format!("{:x}", hash.finalize());
+            ensure!(
+                update.change.len() == 1 || update.source_store.is_some(),
+                "multiple changes require --source-store"
+            );
+            let mut files = update
+                .change
+                .iter()
+                .map(File::open)
+                .collect::<io::Result<Vec<_>>>()?;
+            let digest = reroute_osm::Store::batch_digest(&mut files)?;
             if update.sequence == sequence && root.batch.as_ref() == Some(&digest) {
                 return super::write_json(io::stdout().lock(), manifest);
             }
             ensure!(
-                sequence.checked_add(1) == Some(update.sequence),
-                "expected the next sequence after {sequence}"
+                sequence.checked_add(files.len() as u64) == Some(update.sequence),
+                "expected one change per sequence after {sequence}"
             );
-            update.apply(dir, manifest, number, budget, digest, change)?
+            update.apply(dir, manifest, number, budget, digest, files)?
         }
         Action::Publish {
             graph,
@@ -707,7 +715,7 @@ impl Update {
         number: u64,
         budget: Budget,
         digest: String,
-        change: File,
+        files: Vec<File>,
     ) -> Result<Root> {
         let root = &manifest.active;
         let mut changes = if self.source_store.is_none() && root.batch.is_some() {
@@ -738,17 +746,18 @@ impl Update {
         let index = self.source_index(dir, &root.base, &options, budget)?;
         let mut overlay_proof = None;
         let graph = if let Some(store) = &self.source_store {
-            let readers = reroute_osm::Store::readers(
+            let readers = reroute_osm::Store::batch_readers(
                 store,
                 &root.base,
                 &self.source,
+                root.sequence.context("missing replication sequence")?,
                 self.sequence,
                 &digest,
             )?;
             if let Some(proof) = &root.overlay_proof {
                 readers.0.reuse(&root.base, &root.hash, proof)?;
             }
-            let updated = reroute_route_osm::update_shared_file(
+            let updated = reroute_route_osm::update_shared_files(
                 &self.base,
                 index
                     .as_deref()
@@ -756,7 +765,7 @@ impl Update {
                 &root.base,
                 revision.graph,
                 &readers,
-                change,
+                files,
                 &options,
             )?;
             overlay_proof = readers.1.proof(&root.base, &updated.source_sha256());
@@ -768,7 +777,7 @@ impl Update {
                 &root.base,
                 revision.graph,
                 &mut changes,
-                Changes::from_file(change)?,
+                Changes::from_file(files.into_iter().next().context("missing change")?)?,
                 &options,
             )?
         };

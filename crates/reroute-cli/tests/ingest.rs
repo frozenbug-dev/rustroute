@@ -87,3 +87,59 @@ fn one_import_serves_both_builds_and_a_retained_tile_revision() {
     assert_ne!(old, fs::read(path("map.mbtiles")).unwrap());
     update("0");
 }
+
+#[test]
+fn impact_includes_edits_from_each_file_in_a_shared_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_reroute"))
+            .current_dir(dir.path())
+            .arg("osm")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let base = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/streets.osm.pbf"
+    );
+    run(&["index", base, "base.idx"]);
+    run(&[
+        "init",
+        base,
+        "base.idx",
+        "state",
+        "--source",
+        "test",
+        "--sequence",
+        "9",
+    ]);
+    for (name, id) in [("a.osc", 10), ("b.osc", 15)] {
+        fs::write(
+            dir.path().join(name),
+            format!(r#"<osmChange version="0.6"><delete><way id="{id}"/></delete></osmChange>"#),
+        )
+        .unwrap();
+    }
+    run(&[
+        "apply",
+        "state",
+        "a.osc",
+        "b.osc",
+        "--source",
+        "test",
+        "--sequence",
+        "11",
+    ]);
+    let impact = run(&["impact", base, "base.idx", "state", "a.osc", "b.osc"]);
+    let absent = impact["after"]["absent"].as_array().unwrap();
+    for id in [10, 15] {
+        assert!(absent.contains(&serde_json::json!(["Way", id])));
+    }
+}

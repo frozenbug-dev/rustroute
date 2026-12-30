@@ -126,6 +126,56 @@ Use the same file bytes for both commands. The source cursor and output publicat
 
 Only the current and previous source revisions are retained. Register each consumer with `checkpoint` before advancing the feed and acknowledge only durable output. A lagging checkpoint blocks the next source publication. After a graph rollback, move its checkpoint back too before advancing the feed. Reapply the current batch to catch up. Use `release "$src" NAME` to remove a retired consumer. A consumer that loses its required history needs a fresh matching publication.
 
+## Publish every 15 minutes
+
+[The live publisher](../examples/updates/replicate.py) follows an HTTPS or local `file://` OSM minute feed. It waits for 15 consecutive files, ingests all of them once, publishes one routing graph, then renders streets and indoor tiles once. Running the two consumers in sequence limits peak memory. A batch closes on the fifteenth sequence, so the exact wall-clock interval follows the upstream timestamps. A change at the beginning of a window waits for the rest of the window plus processing time. When the feed is already ahead the publisher processes consecutive windows immediately.
+
+Use an extract and a feed covering **the same region**. The first sequence must be the one represented by the extract. If a PBF ends partway through a minute, reconcile the overlapping minute before starting the loop. Do not send planet changes to a regional build. Start from the [shared checkpoint](#share-a-source-checkpoint) above, using the same source label for the graph and OSM store. Register the `routing` and `tiles` checkpoints only after initializing both outputs at that sequence. For example, with a packed source directory, graph store and source store already at the same sequence:
+
+```sh
+# Use the actual sequence, source label and minute feed for this base.
+reroute tile update --osm "$base" --index "$base/base.idx" --source-store "$src" \
+  --sequence "$seq" --nodes packed --streets --indoor -o "$archive"
+reroute osm checkpoint "$src" routing "$seq"
+reroute osm checkpoint "$src" tiles "$seq"
+reroute serve --graph-store "$graphs"
+
+# In another terminal, with the same variables.
+python3 examples/updates/replicate.py "$base" "$src" "$graphs" "$archive" "$feed" \
+  --source "$label" --minutes 15 --follow --after-tiles /path/to/reload-tiles
+```
+
+Omit `--follow` to process at most one complete batch or resume an interrupted one. With `--follow` the script checks every 30 seconds when there are too few files and retries temporary network failures. Pass `--index PATH` for a separate index. If the initial tile update used `--bounds`, pass the same value here. The example uses the standard indexed, packed-node street and indoor profile. Its default sort budget is 1,024 MiB. The script prints one JSON timing record per completed batch. Use a single publisher for the source, graph and archive.
+
+The graph and tiles activate separately. [Rustroute follows the graph store](serve.md#graph-updates) and reports the active `source_sequence` at `/health`. The script requires Linux with GNU `cp` and a reflink-capable filesystem for MBTiles. It edits a private clone, syncs it and atomically replaces the published file. This keeps the current archive readable during a long transaction. Mount the containing directory in your tile server so new opens see the new file. Give the publisher exclusive write access. It refuses database sidecars such as a WAL.
+
+An open archive or a tile cache can continue serving old bytes. The optional `--after-tiles` executable receives the archive path and final sequence. Have it reopen the archive, refresh caches as needed and return success only when the new tiles are ready. For a single local Martin container, a hook can restart the container and wait for its catalog. That can briefly interrupt tile requests. For uninterrupted service, switch traffic to a ready reader before retiring the old one. Set client and proxy cache lifetimes separately.
+
+For example, save this as an executable hook for a dedicated local container. Set `MARTIN_CONTAINER` to that container's name and `MARTIN_URL` to its local root URL. The readiness check confirms that the catalog is available. To verify content, also request a tile affected by the batch.
+
+```sh
+#!/bin/sh
+set -eu
+docker restart "${MARTIN_CONTAINER:?}" >&2
+curl -fsS --retry 8 --retry-all-errors --retry-delay 1 "${MARTIN_URL:?}/catalog" >/dev/null
+```
+
+Each consumer acknowledges its own durable output. A failed graph update leaves the source ahead. Restart the same command with the same feed to retrieve and verify those exact files. When only tile publication or the hook failed, rerunning finishes tiles before requesting any more files. The hook must tolerate repeated calls for the same sequence. If a process is killed, check for abandoned `.reroute-*` staging directories beside the archive after stopping the writer.
+
+### Apply a batch manually
+
+`osm apply`, `osm impact` and `graph update --source-store` accept multiple ordered OSC files. Supply one file per sequence, starting immediately after the retained checkpoint. `--sequence` is the real number of the last file. The CLI verifies the count and an ordered digest of the bytes of each file. The operator or feed client verifies the provider's numbering. An OSC file alone does not establish its upstream sequence. For example, starting at 100:
+
+```sh
+set -- 101.osc.gz 102.osc.gz 103.osc.gz
+reroute osm apply "$src" "$@" --source romania --sequence 103
+reroute graph --store "$graphs" update "$@" --base "$base" --index "$idx" \
+  --source-store "$src" --source romania --sequence 103
+reroute osm checkpoint "$src" routing 103
+```
+
+Refresh the archive and acknowledge tiles at 103 as in the single-file example. Only endpoints 100 and 103 are retained. The next batch starts with 104. A malformed file aborts the whole source publication. Repeating the same batch is safe. Without a shared source store, graph updates still accept a single file per publication.
+
 ## Compact replication changes
 
 Each apply groups edits by OSM ID divided by 268,435,456, regardless of object kind. Only partitions touched by the batch merge runs of the same level. Older runs without a bucket remain a separate tier underneath the partitioned changes. To combine current runs within each partition ahead of time, run `reroute osm compact "$src" --max-mib 4096`. The writer reads sorted records, keeps one pending record per run and emits the most recent version of each typed ID, including deletions. Compaction leaves the base objects and index untouched. The sequence, last batch digest, previous revision and consumer checkpoints stay valid.
@@ -143,6 +193,8 @@ On Linux the graph store records the verified file’s device, inode, length and
 Publishing with a replication source writes an optional `graph-N.summary` beside each immutable RR file. It stores counts of live shape points, segment usage and policy group examples by road class, cell occupancy and the slots of junctions with barrier tags. The server reads only the graph. The updater requires a matching verified graph, source fingerprint and SHA-256 digest of the summary. A missing, damaged or obsolete cache costs a reconstruction on the next update. Cache files count against the graph budget and follow rollback and collection. The writer skips the cache when there is insufficient space.
 
 A class can lose its lowest numbered way while another class still establishes the policy group’s exact example. The cache keeps a lower bound for such a class until the exact example matters again. A bounded search in geographic and OSM order handles replacements. An inconclusive search, shape compaction, a changed speed ceiling or an unproved component split can still trigger full work on the corresponding tables.
+
+When a batch renumbers more than 16,384 turn prefixes, the updater locates changed histories in the packed cell boundaries in order. Smaller shifts use individual arc lookups. A cell can have no saved crossings because no public road crosses it or because a route through it exceeded the price format. A check of all outgoing roads in that cell can rule out overflow if none leave it. The saved occupancy counts must confirm complete coverage. Otherwise the updater keeps the full boundary rebuild for that mode.
 
 With Linux reflinks the writer clones the previous file and relocates aligned sections as necessary. For a tracked table inherited from the verified revision, it updates the section CRC using differences on edited pages and hashes the appended suffix. A lost mapping, different file identity or failed range clone takes the ordinary comparison and checksum path. After syncing, the writer reads back changed chunks. It validates affected references, old and new adjacency endpoints, arc totals, class and group removals, and the remaining compact tables. If it cannot establish which references were inherited, it checks the full graph. Without reflinks publication verifies every section. Use `reroute validate` for a full checksum scrub including inherited pages.
 

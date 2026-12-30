@@ -314,10 +314,25 @@ pub fn update_shared_file(
     file: File,
     options: &BuildOptions<'_>,
 ) -> Result<Graph> {
+    update_shared_files(path, index, base, previous, readers, [file], options)
+}
+
+/// Recut once between the two pinned source snapshots. Files must be the exact
+/// ordered batch checked by the store. Only the initial and final references of
+/// a repeatedly edited object can affect the two published graphs.
+pub fn update_shared_files(
+    path: &Path,
+    index: &Path,
+    base: &str,
+    previous: Graph,
+    readers: &(reroute_osm::Reader, reroute_osm::Reader),
+    files: impl IntoIterator<Item = File>,
+    options: &BuildOptions<'_>,
+) -> Result<Graph> {
     use reroute_osm::Kind;
     let mut dirty = HashSet::new();
     let mut batch = Changes::default();
-    Changes::stream(file, |((kind, id), mut object), _| {
+    Changes::stream_files(files, |((kind, id), mut object), _| {
         match kind {
             Kind::Node => {
                 dirty.insert(id);

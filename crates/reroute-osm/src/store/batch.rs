@@ -66,11 +66,13 @@ fn spill(dir: &Path, rows: Events, left: &mut u64) -> Result<(Events, u64)> {
     Ok((Box::new(iter), size))
 }
 
-fn sorted(dir: &Path, file: File, left: &mut u64, limit: usize) -> Result<Events> {
+fn sorted(dir: &Path, files: Vec<File>, left: &mut u64, limit: usize) -> Result<Events> {
     let mut chunks = Vec::new();
     let mut buffer = Vec::new();
     let mut size = 0;
-    Changes::stream(file, |record, version| {
+    // Keep a single ordered sort across the whole window. Stable ties put the
+    // last object version last, even if an earlier minute spilled to disk.
+    Changes::stream_files(files, |record, version| {
         size += size_of::<Event>()
             + record.1.as_ref().map_or(0, |o| {
                 o.refs.capacity() * 8
@@ -147,8 +149,8 @@ fn size(dir: &Path, run: &Run) -> Result<u64> {
     Ok(bytes)
 }
 
-pub(super) fn apply(dir: &Path, file: File, runs: &[Run], mut left: u64) -> Result<Vec<Run>> {
-    let mut events = latest(sorted(dir, file, &mut left, BUDGET)?).peekable();
+pub(super) fn apply(dir: &Path, files: Vec<File>, runs: &[Run], mut left: u64) -> Result<Vec<Run>> {
+    let mut events = latest(sorted(dir, files, &mut left, BUDGET)?).peekable();
     let mut partitions = groups(runs);
     while let Some(first) = events.next() {
         let first = first?;
@@ -240,7 +242,7 @@ mod tests {
                 &path,
                 format!(r#"<osmChange version="0.6"><delete>{body}</delete></osmChange>"#),
             )?;
-            apply(dir.path(), File::open(&path)?, runs, u64::MAX)
+            apply(dir.path(), vec![File::open(&path)?], runs, u64::MAX)
         };
         let first = write(r#"<way id="1"/><node id="400000000"/>"#, &[])?;
         assert_eq!(first.len(), 2);
@@ -275,16 +277,21 @@ mod tests {
         for v in 1..=16 {
             write!(body, r#"<node id="3" lat="{v}" lon="1" version="{v}"/>"#)?;
         }
+        std::fs::write(
+            &path,
+            format!(r#"<osmChange version="0.6"><modify>{body}</modify></osmChange>"#),
+        )?;
+        let last = dir.path().join("last.osc");
         for end in [17, 15] {
             std::fs::write(
-                &path,
+                &last,
                 format!(
-                    r#"<osmChange version="0.6"><modify>{body}<node id="3" lat="7" lon="2" version="{end}"/></modify></osmChange>"#
+                    r#"<osmChange version="0.6"><modify><node id="3" lat="7" lon="2" version="{end}"/></modify></osmChange>"#
                 ),
             )?;
             let mut left = 1024 * 1024;
-            let rows = latest(sorted(dir.path(), File::open(&path)?, &mut left, 1)?)
-                .collect::<Result<Vec<_>>>();
+            let files = vec![File::open(&path)?, File::open(&last)?];
+            let rows = latest(sorted(dir.path(), files, &mut left, 1)?).collect::<Result<Vec<_>>>();
             if end == 15 {
                 assert!(rows.is_err());
             } else {

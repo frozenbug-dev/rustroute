@@ -4,7 +4,8 @@ mod restriction;
 mod survey;
 
 pub use build::{
-    BuildOptions, build, update, update_shared, update_shared_file, update_with_index,
+    BuildOptions, build, update, update_shared, update_shared_file, update_shared_files,
+    update_with_index,
 };
 pub use reroute_osm::Changes;
 use reroute_osm::spill;

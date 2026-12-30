@@ -185,6 +185,19 @@ impl Changes {
         }
     }
 
+    /// Validate each OSC document separately while preserving event order across files.
+    pub fn stream_files(
+        files: impl IntoIterator<Item = File>,
+        mut emit: impl FnMut(crate::Record, Option<i32>) -> Result<()>,
+    ) -> Result<()> {
+        let mut files = files.into_iter().peekable();
+        ensure!(files.peek().is_some(), "empty replication batch");
+        for file in files {
+            Self::stream(file, &mut emit)?;
+        }
+        Ok(())
+    }
+
     fn parse(
         input: impl BufRead,
         mut emit: impl FnMut(crate::Record, Option<i32>) -> Result<()>,

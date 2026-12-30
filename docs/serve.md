@@ -27,7 +27,7 @@ For whole-file swaps, omit both `--source` and `--sequence` and repeat `publish`
 
 ### Apply OSM changes
 
-Start from an ordinary RR v4 build made with this version of rustroute. Keep the original PBF unchanged until the next full publication. Choose the extract provider's matching replication stream and the sequence represented by **that extract**. Use complete replacement objects in OSM change format 0.6. A global diff applied to a regional graph can introduce out-of-region data or incomplete roads. The tool does no geographic clipping. The source label and sequence on a local batch are supplied by the operator.
+Start from an ordinary RR build made with this version of rustroute. Keep the original PBF unchanged until the next full publication. Choose the extract provider's matching replication stream and the sequence represented by **that extract**. Use complete replacement objects in OSM change format 0.6. A global diff applied to a regional graph can introduce out-of-region data or incomplete roads. The tool does no geographic clipping. The source label and sequence on a local batch are supplied by the operator.
 
 ```sh
 store=data/out/romania-store
@@ -39,7 +39,9 @@ curl -s localhost:8091/health
 
 The updater accepts plain or gzip-compressed XML. It checks the source label, next sequence, original PBF digest and journal identity. Repeating the current sequence with identical input bytes does nothing. Gaps, conflicting duplicates, malformed documents and missing node references on recut roads fail before publication. `--strict` also rejects nonzero import diagnostics, including existing unresolved restrictions. A previously incomplete base can retain its original missing-reference count. Start with complete extracts where possible.
 
-For automatic catch-up, use the replication root URL itself as the source label at publication. [The catch-up example](../examples/updates/catch_up.py) reads a standard numbered HTTPS or local `file://` mirror, checks state files and downloads one batch at a time. It stops at the observed head or the requested limit. Run it again to resume. The first update builds a [reroute osm index](reroute-engine.md) with groups of 16 node IDs. Later batches reuse it automatically. Both the CLI and the script accept `--index PATH` to use a prebuilt index or `--scan` to skip indexing. The same guide covers sharing replication state between consumers.
+For a shared graph and tile replica, use the [15-minute publisher](reroute-engine.md#publish-every-15-minutes). It checks consecutive minute states and advances both consumers to the last sequence in each batch.
+
+For automatic graph-only catch-up, use the replication root URL itself as the source label at publication. [The catch-up example](../examples/updates/catch_up.py) reads a standard numbered HTTPS or local `file://` mirror, checks state files and downloads one batch at a time. It stops at the observed head or the requested limit. Run it again to resume. The first update builds a [reroute osm index](reroute-engine.md) with groups of 16 node IDs. Later batches reuse it automatically. Both the CLI and the script accept `--index PATH` to use a prebuilt index or `--scan` to skip indexing. The same guide covers sharing replication state between consumers.
 
 ```sh
 python3 examples/updates/catch_up.py "$store" data/in/romania.osm.pbf "$REPLICATION_URL" --limit 24

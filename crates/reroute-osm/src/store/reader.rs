@@ -428,11 +428,26 @@ impl Store {
         ensure!(store.base == index.source(), "wrong source index");
         Reader::pin(dir, store.revision(sequence)?)
     }
-    /// Pin both sides of an exact batch under the same manifest lock.
+    /// Pin both sides of a single replication step under the same manifest lock.
     pub fn readers(
         dir: &Path,
         base: &str,
         source: &str,
+        sequence: u64,
+        checksum: &str,
+    ) -> Result<(Reader, Reader)> {
+        let previous = sequence
+            .checked_sub(1)
+            .context("missing previous source revision")?;
+        Self::batch_readers(dir, base, source, previous, sequence, checksum)
+    }
+
+    /// Pin both endpoints of an exact batch, including a multi-file publication.
+    pub fn batch_readers(
+        dir: &Path,
+        base: &str,
+        source: &str,
+        previous: u64,
         sequence: u64,
         checksum: &str,
     ) -> Result<(Reader, Reader)> {
@@ -446,16 +461,15 @@ impl Store {
             store.current.sequence == sequence && store.current.digest.as_deref() == Some(checksum),
             "apply this exact batch to the source store first"
         );
-        Ok((
-            Reader::pin(
-                dir,
-                store
-                    .previous
-                    .as_ref()
-                    .context("missing previous source revision")?,
-            )?,
-            Reader::pin(dir, &store.current)?,
-        ))
+        let before = store
+            .previous
+            .as_ref()
+            .context("missing previous source revision")?;
+        ensure!(
+            before.sequence == previous,
+            "wrong previous source sequence"
+        );
+        Ok((Reader::pin(dir, before)?, Reader::pin(dir, &store.current)?))
     }
     pub fn edit_readers(
         dir: &Path,

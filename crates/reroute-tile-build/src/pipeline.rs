@@ -1338,16 +1338,98 @@ mod tests {
         }
     }
 
-    fn fresh_tiles(profile: &Shortbread, config: &BuildConfig) -> BTreeMap<TileCoord, Vec<u8>> {
+    fn fresh_config(config: &BuildConfig) -> BuildConfig {
         let mut reference = test_config(config.output.with_file_name("fresh.mbtiles"));
         reference.osm.clone_from(&config.osm);
+        reference.format = config.format;
         reference.bounds = config.bounds;
         reference.min_zoom = config.min_zoom;
         reference.max_zoom = config.max_zoom;
         reference.layers = config.layers;
         reference.changes.clone_from(&config.changes);
+        reference
+    }
+
+    fn fresh_tiles(profile: &Shortbread, config: &BuildConfig) -> BTreeMap<TileCoord, Vec<u8>> {
+        let reference = fresh_config(config);
         build(profile, &reference).unwrap();
         contents(&reference.output)
+    }
+
+    #[test]
+    fn shared_quarter_hour_updates_match_fresh_streets_and_indoor_tiles() -> Result<()> {
+        use reroute_osm::{Changes, Index, Store};
+
+        let dir = tempfile::tempdir()?;
+        let mut config = batch_config(dir.path());
+        config.format = TileFormat::Mlt(MltTarget::Web);
+        let profile = Shortbread {
+            indoor: true,
+            ..Shortbread::default()
+        };
+        let index = Index::open(&config.osm, config.index.as_ref().unwrap())?;
+        let state = dir.path().join("state");
+        Store::init(&state, &index, "minute".into(), 0)?;
+        config.reader = Some(Store::reader(&state, &index, 0)?);
+        update(&profile, &config)?;
+        Store::checkpoint(&state, "tiles".into(), Some(0))?;
+
+        // The road crosses several tiles. A door in the west half of the building
+        // sets the floor list for both halves. Neither needs intermediate renders.
+        let mut reference = fresh_config(&config);
+        for last in [15, 30] {
+            let mut paths = Vec::new();
+            for minute in last - 14..=last {
+                let edits = match minute {
+                    1 => r#"<create>
+                        <node id="9001" lat="0.024" lon="0.112"/>
+                        <node id="9002" lat="0.024" lon="0.127"/>
+                        <node id="9003" lat="0.028" lon="0.127"/>
+                        <node id="9004" lat="0.028" lon="0.112"/>
+                        <way id="9005"><nd ref="9001"/><nd ref="9002"/><nd ref="9003"/>
+                            <nd ref="9004"/><nd ref="9001"/><tag k="building" v="yes"/></way>
+                        <node id="9006" lat="0.025" lon="0.114"><tag k="indoor" v="door"/>
+                            <tag k="level" v="1"/></node>
+                        <node id="9007" lat="0.025" lon="0.280"/>
+                        <node id="9008" lat="0.025" lon="0.301"/>
+                        <way id="9009"><nd ref="9007"/><nd ref="9008"/>
+                            <tag k="highway" v="residential"/></way>
+                        </create>"#
+                        .to_owned(),
+                    30 => r#"<delete><way id="9009"/><node id="9006"/></delete>"#.to_owned(),
+                    _ => format!(
+                        r#"<modify>
+                        <node id="9006" lat="0.025" lon="0.114"><tag k="indoor" v="door"/>
+                            <tag k="level" v="{minute}"/></node>
+                        <node id="9008" lat="0.025" lon="0.3{minute:02}"/>
+                        </modify>"#
+                    ),
+                };
+                let path = dir.path().join(format!("{minute}.osc"));
+                std::fs::write(
+                    &path,
+                    format!(r#"<osmChange version="0.6">{edits}</osmChange>"#),
+                )?;
+                reference.changes.merge(Changes::read(&path)?);
+                paths.push(path);
+            }
+            Store::apply_batch(&state, "minute", last, &paths, u64::MAX)?;
+            config.reader = Some(Store::reader(&state, &index, last)?);
+            update(&profile, &config)?;
+            let result = contents(&config.output);
+            if last == 15 {
+                assert!(result.len() > 2);
+            } else {
+                assert_eq!(result.len(), 2, "only the building should remain");
+            }
+            let archive = std::fs::read(&config.output)?;
+            update(&profile, &config)?;
+            assert!(archive == std::fs::read(&config.output)?, "retry at {last}");
+            Store::checkpoint(&state, "tiles".into(), Some(last))?;
+            build(&profile, &reference)?;
+            assert_eq!(result, contents(&reference.output), "minute {last}");
+        }
+        Ok(())
     }
 
     #[test]

@@ -177,6 +177,71 @@ fn shared_runs_keep_old_snapshots_and_reject_bad_publications() {
 }
 
 #[test]
+fn consecutive_minutes_publish_one_replayable_revision() -> anyhow::Result<()> {
+    use flate2::{Compression, write::GzEncoder};
+    use reroute_osm::Store;
+    use std::io::Write;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let pbf = Path::new(FIXTURE);
+    let path = dir.join("index");
+    Index::build(pbf, &path, 1024, 1, RULES, rules)?;
+    let index = Index::open(pbf, &path)?;
+    Store::init(dir, &index, "local".into(), 100)?;
+    Store::checkpoint(dir, "tiles".into(), Some(100))?;
+    let single = dir.join("sequential");
+    Store::init(&single, &index, "local".into(), 100)?;
+    let mut files = Vec::new();
+    for n in 1..=15 {
+        let file = dir.join(format!("{n}.osc"));
+        let edit = format!(
+            r#"<osmChange version="0.6"><modify><node id="3" lat="{n}" lon="1" version="{n}"/></modify><delete><way id="{n}"/></delete></osmChange>"#
+        );
+        if n % 2 == 0 {
+            let mut gzip = GzEncoder::new(fs::File::create(&file)?, Compression::fast());
+            gzip.write_all(edit.as_bytes())?;
+            gzip.finish()?;
+        } else {
+            fs::write(&file, edit)?;
+        }
+        Store::apply(&single, "local", 100 + n, &file)?;
+        files.push(file);
+    }
+
+    let apply =
+        |files: &[std::path::PathBuf]| Store::apply_batch(dir, "local", 115, files, u64::MAX);
+    assert!(apply(&files[1..]).is_err());
+    assert!(Store::apply_batch(dir, "local", 115, &files, 1).is_err());
+    files.swap(0, 1);
+    assert!(apply(&files).is_err()); // Stale version across documents.
+    files.swap(0, 1);
+    let last = fs::read(&files[14])?;
+    fs::write(&files[14], b"<osmChange")?;
+    assert!(apply(&files).is_err());
+    assert_eq!(Store::status(dir)?.current.sequence, 100);
+    fs::write(&files[14], last)?;
+
+    let result = apply(&files)?;
+    assert_eq!(result.previous.unwrap().sequence, 100);
+    assert_eq!(result.current.sequence, 115);
+    assert_eq!(Store::snapshot(dir, &index, 100)?, Changes::default());
+    assert!(Store::snapshot(dir, &index, 114).is_err());
+    assert_eq!(
+        Store::snapshot(dir, &index, 115)?,
+        Store::snapshot(&single, &index, 115)?
+    );
+    let digest = result.current.digest.unwrap();
+    let readers = |start| Store::batch_readers(dir, index.source(), "local", start, 115, &digest);
+    readers(100)?;
+    assert!(readers(114).is_err());
+    assert_eq!(apply(&files)?.current.digest.unwrap(), digest);
+    files.swap(0, 1);
+    assert!(apply(&files).is_err()); // Reordering an already applied batch changes its identity.
+    assert!(Store::apply(dir, "local", 116, &files[0]).is_err()); // Tiles still at 100.
+    Ok(())
+}
+
+#[test]
 fn deleted_geometry_still_reports_old_coverage_and_parents() {
     let dir = tempfile::tempdir().unwrap();
     let pbf = Path::new(FIXTURE);

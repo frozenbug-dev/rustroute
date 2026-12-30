@@ -1,7 +1,8 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Subcommand;
-use reroute_osm::{Index, Keys, Kind, Snapshot, Store};
+use reroute_osm::{Changes, Index, Keys, Kind, Snapshot, Store};
 use std::{
+    fs::File,
     io,
     path::{Path, PathBuf},
     time::Instant,
@@ -19,7 +20,9 @@ pub(super) enum Command {
         pbf: PathBuf,
         index: PathBuf,
         store: PathBuf,
-        change: PathBuf,
+        /// Supply the exact files used by the latest osm apply, oldest first.
+        #[arg(required = true)]
+        change: Vec<PathBuf>,
         #[arg(long, default_value_t = 100000)]
         limit: usize,
         /// Only expand members of these relation types. Repeat for multiple types.
@@ -36,15 +39,18 @@ pub(super) enum Command {
         #[arg(long)]
         sequence: u64,
     },
-    /// Publish the next local OSC or gzipped OSC.
+    /// Publish one revision from consecutive local OSC or gzipped OSC files.
     Apply {
         /// Peak logical size of retained and staged source runs in MiB.
         #[arg(long)]
         max_mib: Option<u64>,
         store: PathBuf,
-        change: PathBuf,
+        /// Supply one file per sequence, oldest first.
+        #[arg(required = true)]
+        change: Vec<PathBuf>,
         #[arg(long)]
         source: String,
+        /// Replication sequence of the last file.
         #[arg(long)]
         sequence: u64,
     },
@@ -142,7 +148,7 @@ pub(super) fn run(command: Command) -> Result<()> {
             change,
             source,
             sequence,
-        } => serde_json::to_value(Store::apply_limited(
+        } => serde_json::to_value(Store::apply_batch(
             &store,
             &source,
             sequence,
@@ -238,13 +244,34 @@ fn export_impact(
     pbf: &Path,
     index: &Path,
     store: &Path,
-    change: &Path,
+    change: &[PathBuf],
     limit: usize,
     relation_type: &[String],
 ) -> Result<()> {
     let mut idx = Index::open(pbf, index)?;
-    let (before, after, batch) = Store::edit_readers(store, &idx, change)?;
-    let edited = batch.entries().map(|(key, _)| key).collect();
+    let status = Store::status(store)?;
+    let sequence = status.current.sequence;
+    let previous = sequence
+        .checked_sub(change.len() as u64)
+        .context("invalid batch length")?;
+    let mut files = change
+        .iter()
+        .map(File::open)
+        .collect::<io::Result<Vec<_>>>()?;
+    let (before, after) = Store::batch_readers(
+        store,
+        idx.source(),
+        &status.source,
+        previous,
+        sequence,
+        &Store::batch_digest(&mut files)?,
+    )?;
+    let mut edited = Keys::new();
+    Changes::stream_files(files, |(key, _), _| {
+        edited.insert(key);
+        anyhow::ensure!(edited.len() <= limit, "too many edits");
+        Ok(())
+    })?;
     let impact = idx.impact(&before, &after, &edited, limit, relation_type)?;
     serde_json::to_writer(io::stdout().lock(), &impact)?;
     Ok(())
