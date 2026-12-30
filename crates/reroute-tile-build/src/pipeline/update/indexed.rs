@@ -3,15 +3,17 @@
 //! small to survive on their own but could join a newly introduced neighbour.
 
 mod detail;
+mod footprints;
+mod indoor;
 mod layers;
 pub(in crate::pipeline) use detail::dependencies;
 use detail::{BUILDINGS, STREETS};
+use footprints::Seeds;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, ensure};
-use reroute_osm::{Index, Keys, Overlay, Snapshot};
+use reroute_osm::{Index, Keys, Snapshot};
 use reroute_tile_archive::MbTilesSink;
 use reroute_tile_archive::mbtiles::update::{Groups, Update};
 use reroute_tile_core::{Profile, TileCoord};
@@ -167,7 +169,7 @@ fn apply<P: Profile>(
             renderer.profile,
         )?);
     }
-    let dirty = affected_layers(
+    let (dirty, seeds) = footprints::plan(
         renderer,
         config,
         work,
@@ -175,7 +177,7 @@ fn apply<P: Profile>(
             index,
             changes: &before,
         },
-        &mut roots,
+        roots,
         coverage,
         db,
     )?;
@@ -199,17 +201,9 @@ fn apply<P: Profile>(
             })
             .collect();
         let dir = tempfile::tempdir_in(work)?;
-        let mut keys = roots.clone();
-        let store = render_batch(
-            renderer,
-            config,
-            dir.path(),
-            &mut view,
-            &mut keys,
-            &batch,
-            db,
-        )?;
-        peak = peak.max(keys.len());
+        let (store, objects) =
+            render_batch(renderer, config, dir.path(), &mut view, &seeds, &batch, db)?;
+        peak = peak.max(objects);
         let mut missing = batch;
         encode_tiles(
             renderer.profile,
@@ -237,70 +231,47 @@ fn render_batch<P: Profile>(
     config: &BuildConfig,
     work: &Path,
     view: &mut Snapshot<'_>,
-    roots: &mut Keys,
+    seeds: &Seeds,
     dirty: &Dirty,
     db: &Update,
-) -> Result<FeatureStore> {
+) -> Result<(FeatureStore, usize)> {
     let mut cached = Vec::new();
+    let mut roots = seeds.shared.clone();
+    // Only the spatial street postings should seed a junction search. A
+    // low-zoom basemap layer in the same batch can cover an entire city.
+    let mut streets = Keys::new();
     for (&id, affected) in dirty {
         let tile = TileCoord::from_tile_id(id);
+        let mut add = |layer, key| {
+            if layer == STREETS {
+                streets.insert(key);
+            } else {
+                roots.insert(key);
+            }
+        };
+        seeds.visit(id, &mut add)?;
         if let Some(data) = db.sources(tile)?
-            && layers::extend(roots, &data, affected)?
+            && layers::visit(&data, affected, add)?
         {
             cached.push(tile);
         }
     }
-    if config.layers.streets() && dirty.values().any(|l| l.contains(&STREETS)) {
-        roots.extend(detail::neighbors(view, roots)?);
+    if dirty.values().any(|l| l.contains(&STREETS)) {
+        streets.extend(&seeds.shared);
+        roots.extend(detail::neighbors(view, &streets)?);
+        roots.extend(streets);
     }
-    let store = render_tiles(renderer, config, work, view, roots, dirty)?;
+    // A room outside this batch can supply a floor of a building inside it.
+    seeds.indoor.extend(dirty, &mut roots);
+    let store = render_tiles(renderer, config, work, view, &roots, dirty)?;
     if !cached.is_empty() {
         let mut writer = store.writer();
         for tile in cached {
             let data = db.sources(tile)?.context("missing cached tile")?;
-            layers::replay(&mut writer, tile, &data, &dirty[&tile.tile_id()], roots)?;
+            layers::replay(&mut writer, tile, &data, &dirty[&tile.tile_id()], &roots)?;
         }
     }
-    Ok(store)
-}
-
-fn footprints<P: Profile>(
-    renderer: &Renderer<'_, P>,
-    config: &BuildConfig,
-    work: &Path,
-    index: &mut Index,
-    before: &dyn Overlay,
-    roots: &Keys,
-    coverage: &Coverage,
-) -> Result<Dirty> {
-    let tiles = Arc::new(Mutex::new(Dirty::new()));
-    let output = tiles.clone();
-    let store =
-        FeatureStore::create(&work.join("footprints"), config.store)?.filter(move |key, _, _| {
-            output
-                .lock()
-                .expect("tile lock")
-                .entry(key_tile_id(key))
-                .or_default()
-                .insert(key_layer(key));
-            false
-        });
-    for changes in [before, config.overlay()] {
-        render_selected(
-            &mut Snapshot { index, changes },
-            roots,
-            renderer,
-            &store,
-            work,
-        )?;
-    }
-    drop(store);
-    let mut ids = Arc::into_inner(tiles)
-        .expect("all writers finished")
-        .into_inner()
-        .expect("tile lock");
-    ids.retain(|&id, _| coverage.contains(TileCoord::from_tile_id(id)));
-    Ok(ids)
+    Ok((store, roots.len()))
 }
 
 fn render_tiles<P: Profile>(
@@ -361,94 +332,4 @@ fn render_tiles<P: Profile>(
         render_selected(view, roots, &selected, &store, work)?;
     }
     Ok(store)
-}
-
-fn affected_layers<P: Profile>(
-    renderer: &Renderer<'_, P>,
-    config: &BuildConfig,
-    work: &Path,
-    previous: Snapshot<'_>,
-    roots: &mut Keys,
-    coverage: &Coverage,
-    db: &Update,
-) -> Result<Dirty> {
-    let Snapshot {
-        index,
-        changes: before,
-    } = previous;
-    let mut dirty = footprints(renderer, config, work, index, before, roots, coverage)?;
-    if renderer.dependencies.is_none() {
-        return Ok(dirty);
-    }
-    let after = config.overlay();
-    if config.layers.streets() {
-        let mut roads = Keys::new();
-        for changes in [before, after] {
-            roads.extend(detail::neighbors(&mut Snapshot { index, changes }, roots)?);
-        }
-        let dir = tempfile::tempdir_in(work)?;
-        for (id, layers) in footprints(
-            renderer,
-            config,
-            dir.path(),
-            index,
-            before,
-            &roads,
-            coverage,
-        )? {
-            if layers.contains(&STREETS) {
-                dirty.entry(id).or_default().insert(STREETS);
-            }
-        }
-        roots.extend(roads);
-    }
-    detail::expand(renderer.profile, &mut dirty);
-    if config.layers.indoor() {
-        // A changed floor can modify a building on another tile. Conversely,
-        // moving an outline can change which building wins for a whole room.
-        let mut visited = Keys::new();
-        for _ in 0..2 {
-            let mut context = Keys::new();
-            for (&id, layers) in &dirty {
-                if layers.contains(&BUILDINGS)
-                    && let Some(data) = db.sources(TileCoord::from_tile_id(id))?
-                {
-                    detail::indoor(renderer.profile, &data, &mut context)?;
-                }
-            }
-            context.retain(|k| !visited.contains(k));
-            if context.is_empty() {
-                break;
-            }
-            visited.extend(&context);
-            let dir = tempfile::tempdir_in(work)?;
-            let mut extra = footprints(
-                renderer,
-                config,
-                dir.path(),
-                index,
-                before,
-                &context,
-                coverage,
-            )?;
-            detail::expand(renderer.profile, &mut extra);
-            for (id, layers) in extra {
-                if layers.contains(&BUILDINGS) {
-                    dirty.entry(id).or_default().insert(BUILDINGS);
-                }
-            }
-            detail::expand(renderer.profile, &mut dirty);
-            roots.extend(context);
-        }
-        // Keep the remaining floor contributors together even when the
-        // building spans a batch boundary.
-        for (&id, layers) in &dirty {
-            if layers.contains(&BUILDINGS)
-                && let Some(data) = db.sources(TileCoord::from_tile_id(id))?
-            {
-                detail::indoor(renderer.profile, &data, roots)?;
-            }
-        }
-    }
-    Ok(dirty)
 }

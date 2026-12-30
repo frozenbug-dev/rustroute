@@ -1299,48 +1299,91 @@ mod tests {
         assert!(contents(&config.output).is_empty());
     }
 
-    #[test]
-    fn indexed_layers_cross_the_cache_threshold_in_both_directions() {
-        use std::fmt::Write as _;
-
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = test_config(dir.path().join("live.mbtiles"));
+    fn batch_config(dir: &Path) -> BuildConfig {
+        let mut config = test_config(dir.join("live.mbtiles"));
         config.osm = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../reroute-cli/tests/fixtures/streets.osm.pbf");
-        config.index = Some(test_index(dir.path(), &config.osm));
-        config.bounds = Some([6., 43., 9., 45.]);
-        config.min_zoom = 14;
-        let path = dir.path().join("points.osc");
-        let mut xml = String::from(r#"<osmChange version="0.6"><create>"#);
-        for id in 0..4096 {
-            write!(
-                xml,
-                r#"<node id="{}" lon="7.411" lat="43.740">
-                <tag k="name" v="Cafe {id}"/><tag k="amenity" v="cafe"/>
-                </node>"#,
-                19_000_000_000_i64 + id
-            )
-            .unwrap();
+        config.index = Some(test_index(dir, &config.osm));
+        config.min_zoom = 15;
+        config.max_zoom = 15;
+        config.layers = Layers::Basemap {
+            streets: true,
+            indoor: true,
+        };
+        config.bounds = Some([0.1, 0.022, 1., 0.032]);
+        config
+    }
+
+    fn cafe(id: i64, lon: i32, lat: i32) -> reroute_osm::Object {
+        reroute_osm::Object {
+            lon,
+            lat,
+            tags: [
+                ("amenity".into(), "cafe".into()),
+                ("name".into(), format!("Cafe {id}")),
+            ]
+            .into(),
+            ..reroute_osm::Object::default()
         }
-        xml.push_str("</create></osmChange>");
-        std::fs::write(&path, xml).unwrap();
-        let profile = Shortbread::default();
-        config.changes = reroute_tile_osm::Changes::read(&path).unwrap();
-        update(&profile, &config).unwrap();
-        let dense = contents(&config.output);
-        assert!(!dense.is_empty());
-        let id = 19_000_000_000;
-        let removed = config.changes.nodes.remove(&id).unwrap();
-        update(&profile, &config).unwrap();
-        let sparse = contents(&config.output);
-        assert_ne!(sparse, dense);
-        let mut reference = test_config(dir.path().join("sparse.mbtiles"));
-        reference.osm = config.osm.clone();
+    }
+
+    // One point per z15 tile, all earlier in Hilbert order than the two tiles around 0.121° E.
+    fn scattered_cafes(config: &mut BuildConfig, count: i64, lat: i32) {
+        for i in 0..count {
+            let lon = 1_815_000 + i as i32 * 110_000;
+            config
+                .changes
+                .nodes
+                .insert(1000 + i, Some(cafe(i, lon, lat)));
+        }
+    }
+
+    fn fresh_tiles(profile: &Shortbread, config: &BuildConfig) -> BTreeMap<TileCoord, Vec<u8>> {
+        let mut reference = test_config(config.output.with_file_name("fresh.mbtiles"));
+        reference.osm.clone_from(&config.osm);
         reference.bounds = config.bounds;
         reference.min_zoom = config.min_zoom;
-        reference.changes = config.changes.clone();
-        build(&profile, &reference).unwrap();
-        assert_eq!(sparse, contents(&reference.output));
+        reference.max_zoom = config.max_zoom;
+        reference.layers = config.layers;
+        reference.changes.clone_from(&config.changes);
+        build(profile, &reference).unwrap();
+        contents(&reference.output)
+    }
+
+    #[test]
+    fn indexed_layers_cross_the_cache_threshold_in_both_directions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = batch_config(dir.path());
+        let profile = Shortbread {
+            indoor: true,
+            ..Shortbread::default()
+        };
+        let id = 19_000_000_000;
+        for i in 0..4096 {
+            config
+                .changes
+                .nodes
+                .insert(id + i, Some(cafe(i, 1_140_000, 270_000)));
+        }
+        update(&profile, &config).unwrap();
+        let dense = contents(&config.output);
+        assert_eq!(dense.len(), 1);
+        let tile = *dense.keys().next().unwrap();
+
+        // The deleted point has no new footprint. Its old footprint must still suppress
+        // replay of the cached feature in the second batch.
+        let removed = config.changes.nodes.remove(&id).unwrap();
+        scattered_cafes(&mut config, 64, 270_000);
+        update(&profile, &config).unwrap();
+        let sparse = contents(&config.output);
+        assert_eq!(sparse.len(), 65);
+        assert_eq!(
+            sparse.keys().map(|t| t.tile_id()).max(),
+            Some(tile.tile_id())
+        );
+        assert_ne!(sparse[&tile], dense[&tile]);
+        assert_eq!(sparse, fresh_tiles(&profile, &config));
+        config.changes.nodes.retain(|&key, _| key >= id);
         config.changes.nodes.insert(id, removed);
         update(&profile, &config).unwrap();
         assert_eq!(dense, contents(&config.output));
@@ -1546,6 +1589,61 @@ mod tests {
             build(&profile, &reference).unwrap();
             assert_eq!(current, contents(&reference.output), "step {step}");
             previous = current;
+        }
+    }
+
+    #[test]
+    fn indexed_floor_changes_cross_a_tile_batch_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = batch_config(dir.path());
+        let profile = Shortbread {
+            indoor: true,
+            ..Shortbread::default()
+        };
+        let path = dir.path().join("building.osc");
+        std::fs::write(
+            &path,
+            r#"<osmChange version="0.6"><create>
+            <node id="9001" lat="0.024" lon="0.112"/>
+            <node id="9002" lat="0.024" lon="0.127"/>
+            <node id="9003" lat="0.028" lon="0.127"/>
+            <node id="9004" lat="0.028" lon="0.112"/>
+            <way id="9005"><nd ref="9001"/><nd ref="9002"/><nd ref="9003"/>
+              <nd ref="9004"/><nd ref="9001"/><tag k="building" v="yes"/></way>
+            <node id="9006" lat="0.025" lon="0.114"><tag k="indoor" v="door"/><tag k="level" v="1"/></node>
+            <node id="9007" lat="0.025" lon="0.124"><tag k="indoor" v="door"/><tag k="level" v="2"/></node>
+            </create></osmChange>"#,
+        )
+        .unwrap();
+        config.changes = reroute_tile_osm::Changes::read(&path).unwrap();
+        let west = config.changes.nodes.remove(&9006).unwrap();
+        update(&profile, &config).unwrap();
+        let mut previous = contents(&config.output);
+        assert_eq!(previous.len(), 2);
+        let building = previous
+            .keys()
+            .map(|t| t.tile_id())
+            .collect::<BTreeSet<_>>();
+
+        // The 63 cafes precede both building tiles in Hilbert order. Adding the west door
+        // must change the east half in batch one. Deleting the east door must then pick up
+        // the west door from the updated contributor list to keep its floor in both halves.
+        config.changes.nodes.insert(9006, west);
+        for lat in [270_000, 280_000] {
+            scattered_cafes(&mut config, 63, lat);
+            update(&profile, &config).unwrap();
+            let current = contents(&config.output);
+            assert_eq!(current.len(), 65);
+            let ids = current.keys().map(|t| t.tile_id()).collect::<BTreeSet<_>>();
+            assert!(ids.iter().skip(63).eq(&building));
+            assert!(
+                current
+                    .iter()
+                    .all(|(t, data)| previous.get(t) != Some(data))
+            );
+            assert_eq!(current, fresh_tiles(&profile, &config));
+            previous = current;
+            config.changes.nodes.remove(&9007);
         }
     }
 

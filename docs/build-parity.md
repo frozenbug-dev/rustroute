@@ -290,3 +290,31 @@ Tile processes read 89.98 GB of compressed objects and 7.24 GB of reverse postin
 There were 1,701 tile writes at 1,559 distinct addresses. Compared with the starting archive, 1,542 payloads changed, 15 tiles appeared and two returned to their starting bytes. All 1,559 final tiles decoded successfully, including 114,887 street parts, 83,263 lane markings, 1,364 lane arrows and 1,898 indoor features. Repeating the final sequence read no source blocks. An independent comparison with the partial starting OSC and all 15 complete files verified the archived changes, including 45,053 distinct object keys and 15,595 tombstones. The earlier Monaco, Romania, Europe and partial planet replays also matched their previous MBTiles files byte for byte after the motorway fix.
 
 For the final cross-check, the ordinary 64-tile cumulative replay was interrupted before committing. A separate validation binary processed all 10,486 candidate addresses in one batch by removing the 64-tile limit in `indexed::apply`. The timed 15-minute run used the normal limit throughout. The single-batch reference took 5 min 19 s and peaked at 5.94 GiB RSS, so budget extra time or memory when validating a large backlog. The two final states agreed on the overlay directory and every tile and contributor byte at all 1,748 locations touched by either replay. The union covered 1,559 tile addresses and 1,634 contributor keys. Internal SQLite payload IDs differed at 1,559 addresses.
+
+### Selecting contributors per batch
+
+The updater used to start each 64-tile batch with the entire edit set, neighboring roads and indoor context. It now records tile, layer and source keys while measuring old and new footprints. Old keys prevent replaying deleted or moved pieces from dense layers. Each batch adds archived contributors for its affected layers. Only street dependency records start a local junction search. This avoids expanding unrelated basemap roads when the batch crosses zoom levels. Tiles that share an indoor element or building in either snapshot form a group. A batch gathers each group it needs once. This keeps floors together across tile boundaries and skips unrelated buildings. The new list of packed pairs is capped at 16 MiB. On saturation, the updater uses the full edit set.
+
+The Monaco, Romania, Europe and partial planet replays matched the previous updater’s MBTiles files byte for byte. On Europe, logical compressed object reads fell from 709,200,577 to 215,735,568 bytes. The 1,758-event partial planet replay fell from 5,240,153,639 to 1,688,136,096 bytes. These replays used the packed version 3 sources and existing archives without rebuilding either.
+
+For the sustained test, both versions replayed the same 15 complete planet minutes above from separate reflinks of the starting archive, using `bench/tile_minutes.py --interval 0` to process each change as soon as the previous checkpoint finished. Both ran with street and indoor detail and the standard 64-tile limit. Each processed 43,539 events across 12,564 candidate tile visits and wrote 1,701 tiles.
+
+| Measurement | Previous updater (`1676963`) | Per-batch selection |
+| --- | ---: | ---: |
+| Compressed object pages read | 2,008,368 | 1,095,451 |
+| Compressed object bytes read | 89.98 GB | 51.57 GB |
+| Reverse index bytes read | 7.24 GB | 5.66 GB |
+| Peak tile process RSS | 1,648 MiB | 915 MiB |
+| Total processing time | 463.06 s | 255.11 s |
+| Median update | 22.89 s | 16.46 s |
+| Slowest update | 94.40 s | 29.34 s |
+
+Every minute read fewer compressed object bytes and fewer reverse index bytes. Together those reads fell by 41.1%. The largest reduction came on 7394313, whose 3,079 candidate tiles required 49 batches. Object reads fell from 18.49 GB to 5.49 GB. On 7394309, the largest batch went from 203,097 root objects to 36,772 and object reads fell from 10.64 GB to 2.48 GB. The largest remaining batch needed 94,877 roots on 7394313.
+
+Across 167 street batches the renderer processed 446,061 road ways, down from 1,172,323. Across 59 indoor batches it processed 10,863 indoor elements, down from 37,739. Both counts include repeated visits. Grouping indoor tiles made the biggest difference on 7394316, where object reads fell from 6.56 GB with a shared indoor set to 3.27 GB with separate groups.
+
+Linux process counters reported 35.48 GB and 13.97 GB of filesystem input, respectively. Cache conditions varied between runs. Some baseline minutes overlapped builds and development tests, including a second replay of 7394313. The optimized run followed earlier replays of the same inputs. Treat elapsed time and filesystem input as observations for this window. The application read counters include operating system cache hits. Sampling scratch files and the journal every 250 ms observed a high of 17.31 MB on the new run. Short peaks can fall between samples.
+
+The sequential runs matched at all 1,559 touched tile addresses and 1,634 contributor keys. All 282,249,506,816 bytes of the final MBTiles files matched. The comparison checked shared uncompressed Btrfs extents and read the other 182,050,816 bytes directly. Retrying the final sequence read no source blocks.
+
+The ordinary 64-tile updater also completed the cumulative check that previously needed a separate single-batch binary. It processed 10,486 candidate addresses in 164 batches, with peak RSS of 1.49 GiB. Retrying, rendering the cumulative update on a fresh reflink and comparing results took 4 min 14 s in total. The cumulative render used a single SQLite transaction for all 15 minutes. Its journal reached at least 87 MB, so allow more space for a backlog than for a single minute. The sequential and cumulative outputs agreed on every tile and contributor byte at all 1,748 locations touched by either run. The two overlay directories matched, and an independent comparison against the starting partial OSC and all 15 minutes verified 45,053 object keys, including 15,595 deletions.

@@ -138,24 +138,14 @@ pub(super) fn neighbors(view: &mut Snapshot<'_>, roots: &Keys) -> Result<Keys> {
 }
 
 pub(super) fn expand(profile: &impl Profile, dirty: &mut Dirty) {
+    let indoor = indoor_layers(profile);
     for layers in dirty.values_mut() {
         if layers.contains(&STREETS) {
             let first = profile.layers().len() as u8;
             layers.extend(first..first + streets::layers().len() as u8);
         }
-        if layers.contains(&BUILDINGS)
-            || profile
-                .layers()
-                .iter()
-                .enumerate()
-                .any(|(i, l)| l.name.starts_with("indoor_") && layers.contains(&(i as u8)))
-        {
-            layers.insert(BUILDINGS);
-            for (i, l) in profile.layers().iter().enumerate() {
-                if l.name.starts_with("indoor_") {
-                    layers.insert(i as u8);
-                }
-            }
+        if !layers.is_disjoint(&indoor) {
+            layers.extend(&indoor);
         }
     }
 }
@@ -167,15 +157,14 @@ pub(super) fn street_tiles(dirty: &Dirty) -> BTreeSet<u64> {
         .collect()
 }
 
-pub(super) fn indoor(profile: &impl Profile, data: &[u8], roots: &mut Keys) -> Result<()> {
+pub(super) fn indoor_layers(profile: &impl Profile) -> BTreeSet<u8> {
     let mut selected = BTreeSet::from([BUILDINGS]);
     for (i, l) in profile.layers().iter().enumerate() {
         if l.name.starts_with("indoor_") {
             selected.insert(i as u8);
         }
     }
-    super::layers::extend(roots, data, &selected)?;
-    Ok(())
+    selected
 }
 
 #[test]

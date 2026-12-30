@@ -141,7 +141,7 @@ fn segments(mut data: &[u8]) -> Result<BTreeMap<u8, Segment<'_>>> {
     Ok(layers)
 }
 
-fn object(id: u64) -> Result<Key> {
+pub(super) fn object(id: u64) -> Result<Key> {
     let kind = match id & 3 {
         0 => Kind::Node,
         1 => Kind::Way,
@@ -151,7 +151,11 @@ fn object(id: u64) -> Result<Key> {
     Ok((kind, (id >> 2) as i64))
 }
 
-pub(super) fn extend(roots: &mut Keys, data: &[u8], affected: &BTreeSet<u8>) -> Result<bool> {
+pub(super) fn visit(
+    data: &[u8],
+    affected: &BTreeSet<u8>,
+    mut add: impl FnMut(u8, Key),
+) -> Result<bool> {
     let mut cached = false;
     for (layer, segment) in segments(data)? {
         if !affected.contains(&layer) {
@@ -167,7 +171,7 @@ pub(super) fn extend(roots: &mut Keys, data: &[u8], affected: &BTreeSet<u8>) -> 
             id = id
                 .checked_add(take(&mut ids)?)
                 .context("invalid source delta")?;
-            roots.insert(object(id)?);
+            add(layer, object(id)?);
         }
     }
     Ok(cached)
@@ -304,7 +308,9 @@ mod tests {
         )?;
         let mut roots = Keys::from([(Kind::Way, 2)]);
         let dirty = BTreeSet::from([0, 1]);
-        assert!(extend(&mut roots, &data, &dirty)?);
+        assert!(visit(&data, &dirty, |_, key| {
+            roots.insert(key);
+        })?);
         assert_eq!(roots, Keys::from([(Kind::Way, 1), (Kind::Way, 2)]));
         let output = FeatureStore::create(&dir.path().join("output"), backend)?;
         replay(&mut output.writer(), tile, &data, &dirty, &roots)?;
