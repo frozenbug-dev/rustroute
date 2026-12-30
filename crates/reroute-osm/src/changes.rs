@@ -252,8 +252,10 @@ impl Changes {
                             "way" => crate::Kind::Way,
                             _ => crate::Kind::Relation,
                         };
+                        // A minute can contain a complete one-node way. Keep its
+                        // reference even though it cannot form a road segment.
                         ensure!(
-                            stack[1] == "delete" || stack[2] != "way" || object.refs.len() >= 2,
+                            stack[1] == "delete" || stack[2] != "way" || !object.refs.is_empty(),
                             "way {id} needs its complete node list"
                         );
                         let version = object.version;
@@ -287,6 +289,30 @@ impl Changes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_one_node_way_can_survive_until_the_next_minute_deletes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("minute.osc");
+        let read = |action: &str| {
+            std::fs::write(
+                &path,
+                format!(r#"<osmChange version="0.6">{action}</osmChange>"#),
+            )
+            .unwrap();
+            Changes::read(&path)
+        };
+        let mut changes = read(
+            r#"<create><way id="42" version="1"><nd ref="7"/><tag k="highway" v="unclassified"/></way></create>"#,
+        )
+        .unwrap();
+        let way = changes.ways[&42].as_ref().unwrap();
+        assert_eq!(way.refs, [7]);
+        assert_eq!(way.tags["highway"], "unclassified");
+        assert!(read(r#"<modify><way id="42" version="2"/></modify>"#).is_err());
+        changes.merge(read(r#"<delete><way id="42" version="2"/></delete>"#).unwrap());
+        assert!(changes.ways[&42].is_none());
+    }
 
     #[test]
     fn compressed_changes_keep_only_the_last_version_and_check_the_trailer() {

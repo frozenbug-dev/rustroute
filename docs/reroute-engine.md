@@ -176,6 +176,8 @@ reroute osm checkpoint "$src" routing 103
 
 Refresh the archive and acknowledge tiles at 103 as in the single-file example. Only endpoints 100 and 103 are retained. The next batch starts with 104. A malformed file aborts the whole source publication. Repeating the same batch is safe. Without a shared source store, graph updates still accept a single file per publication.
 
+The minute feed can contain a way with a single node. The store preserves its node reference and tags until a later change replaces or deletes it. A routing segment needs at least two nodes. Creating or modifying a way without any node references still fails validation.
+
 ## Compact replication changes
 
 Each apply groups edits by OSM ID divided by 268,435,456, regardless of object kind. Only partitions touched by the batch merge runs of the same level. Older runs without a bucket remain a separate tier underneath the partitioned changes. To combine current runs within each partition ahead of time, run `reroute osm compact "$src" --max-mib 4096`. The writer reads sorted records, keeps one pending record per run and emits the most recent version of each typed ID, including deletions. Compaction leaves the base objects and index untouched. The sequence, last batch digest, previous revision and consumer checkpoints stay valid.
