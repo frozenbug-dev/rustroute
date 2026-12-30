@@ -29,7 +29,7 @@ impl Graph {
         rules: Vec<Restriction>,
         slots: &[usize],
     ) -> Result<()> {
-        if slots.len() > crate::reconstruct::MAX_ROWS || self.legacy() {
+        if slots.len() > crate::reconstruct::MAX_RECUT_ROWS || self.legacy() {
             return self.set_restrictions(rules);
         }
         let changed: std::collections::HashSet<_> = slots.iter().copied().collect();
@@ -164,7 +164,7 @@ impl crate::GraphBuilder {
             && old.by_place
             && let Some(prior) = old.data.summaries.as_ref()
             && let Some(s) = self.summaries.as_mut()
-            && changed.len() <= crate::reconstruct::MAX_ROWS
+            && changed.len() <= crate::reconstruct::MAX_RECUT_ROWS
         {
             let slots: std::collections::HashSet<_> = changed.iter().copied().collect();
             // The old spatial index also includes incoming one-way roads.
@@ -207,5 +207,55 @@ impl crate::GraphBuilder {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{ALL, Coord, GraphBuilder, Span, reconstruct, search::Bounds};
+    use std::collections::HashSet;
+
+    fn short_segments(way: i64, n: usize) -> GraphBuilder {
+        let mut builder = GraphBuilder::default();
+        let mut a = builder.vertex(1, Coord::from_degrees(0., 0.), ALL).unwrap();
+        let mut b = builder
+            .vertex(2, Coord::from_degrees(0., 0.000_000_2), ALL)
+            .unwrap();
+        for first in 0..n as u32 {
+            let span = Span {
+                way,
+                first,
+                last: first + 1,
+            };
+            // Only the last 22 mm segment needs a rounding allowance at the
+            // existing 12 km/h ceiling. Losing the tail of the edit is observable.
+            let speed = if first + 1 == n as u32 { 12 } else { 11 };
+            builder
+                .segment(a, b, span, &[], [[0, speed, 0]; 2])
+                .unwrap();
+            std::mem::swap(&mut a, &mut b);
+        }
+        builder
+    }
+
+    #[test]
+    fn recut_bounds_use_every_slot_or_fall_back_to_the_full_graph() {
+        let mut old = short_segments(1, 1).build().unwrap();
+        old.by_place = true;
+        for n in [reconstruct::MAX_ROWS + 2, reconstruct::MAX_RECUT_ROWS + 2] {
+            let graph = short_segments(2, n)
+                .splice(&old, &HashSet::from([2]), &HashSet::new())
+                .unwrap();
+            assert_ne!(graph.bounds, old.bounds);
+            assert_eq!(
+                graph.bounds,
+                Bounds::build(graph.segments(), &graph.data.classes)
+            );
+            // Only a complete edit list can patch the packed index in place.
+            assert_eq!(
+                graph.spatial.get().is_some(),
+                n <= reconstruct::MAX_RECUT_ROWS
+            );
+        }
     }
 }

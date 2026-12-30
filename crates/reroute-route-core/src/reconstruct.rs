@@ -5,7 +5,11 @@ use bytemuck::Pod;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet};
 
-/// Bound both the work per splice and the number of exceptions a reader loads.
+/// A batch can recut many roads without changing their connectivity. The
+/// candidate IDs fit in 512 KiB on a 64-bit machine, plus an overflow marker.
+pub(super) const MAX_RECUT_ROWS: usize = 65_536;
+/// Bound the number of adjacency exceptions a reader loads and the number
+/// of changed edges a connectivity patch keeps per mode.
 pub(super) const MAX_ROWS: usize = 16_384;
 /// Limit the decoded on-disk exceptions to one MiB even for very high degrees.
 const MAX_WORDS: usize = 1 << 18;
@@ -97,6 +101,41 @@ impl Edits {
 
 type Adjacency = (Table<u32>, Table<ArcId>, Edits);
 impl GraphBuilder {
+    /// Once the sparse representation is full, emit the same dense tables
+    /// as a fresh build. Only edited rows need a merge. Every intervening
+    /// run already has the right arc order and a common shift in its offsets.
+    fn repack_adjacency(&self, old: &Graph, rows: &BTreeMap<u32, Vec<ArcId>>) -> Result<Adjacency> {
+        let n = old.vertices().len();
+        let mut total = old.arcs.len() as i64;
+        for (&v, row) in rows {
+            let i = v as usize;
+            if i < n {
+                total -= i64::from(old.offsets[i + 1] - old.offsets[i]);
+            }
+            total += row.len() as i64;
+        }
+        let total = usize::try_from(total)?;
+        ensure!(
+            total as u64 <= self.limits.arcs,
+            "capacity exceeded: arc table"
+        );
+        let mut offsets = Vec::with_capacity(self.vertices.len() + 1);
+        let mut arcs = Vec::with_capacity(total);
+        let edits = rows.iter().map(|(&v, row)| (v as usize, row.as_slice()));
+        for (v, row) in edits.chain(std::iter::once((self.vertices.len(), &[][..]))) {
+            let start = offsets.len().min(n);
+            let end = v.min(n);
+            let prior = old.offsets[start];
+            let base = arcs.len() as u32;
+            offsets.extend(old.offsets[start..end].iter().map(|&x| base + (x - prior)));
+            arcs.extend_from_slice(&old.arcs[prior as usize..old.offsets[end] as usize]);
+            // New vertices without outgoing roads have an empty row.
+            offsets.resize(v + 1, arcs.len() as u32);
+            arcs.extend_from_slice(row);
+        }
+        Ok((offsets.into(), arcs.into(), Edits::default()))
+    }
+
     pub(super) fn updated_adjacency(
         &self,
         old: &Graph,
@@ -107,9 +146,14 @@ impl GraphBuilder {
         else {
             return Ok(None);
         };
-        if changed.len() > MAX_ROWS || self.vertices.len() - old.vertices().len() > MAX_ROWS {
+        let extra = self.vertices.len() - old.vertices().len();
+        if changed.len() > MAX_RECUT_ROWS || extra > MAX_RECUT_ROWS {
             return Ok(None);
         }
+        // Keep the existing dense/sparse decision for byte-stable revisions.
+        // Bound row copies for larger batches even at very high degree.
+        let dense = changed.len() > MAX_ROWS || extra > MAX_ROWS;
+        let mut remaining = MAX_WORDS;
         let mut rows = old.edits.rows.clone();
         for &i in changed {
             for rev in [false, true] {
@@ -121,13 +165,23 @@ impl GraphBuilder {
                 }
                 let arc = SegmentId(i as u32).arc(rev);
                 for v in [before, after].into_iter().flatten() {
-                    let row = rows.entry(v.0).or_insert_with(|| {
-                        if (v.0 as usize) < old.vertices().len() {
-                            old.outgoing(v).to_vec()
-                        } else {
-                            Vec::new()
+                    let row = match rows.entry(v.0) {
+                        std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(slot) => {
+                            let prior = if (v.0 as usize) < old.vertices().len() {
+                                old.outgoing(v)
+                            } else {
+                                &[]
+                            };
+                            if dense {
+                                let Some(left) = remaining.checked_sub(prior.len() + 2) else {
+                                    return Ok(None);
+                                };
+                                remaining = left;
+                            }
+                            slot.insert(prior.to_vec())
                         }
-                    });
+                    };
                     match row.binary_search(&arc) {
                         Ok(k) if Some(v) == before => {
                             row.remove(k);
@@ -138,10 +192,9 @@ impl GraphBuilder {
                 }
             }
         }
-        if rows.len() > MAX_ROWS {
-            return Ok(None);
+        if dense || rows.len() > MAX_ROWS {
+            return self.repack_adjacency(old, &rows).map(Some);
         }
-        let extra = self.vertices.len() - old.vertices().len();
         if extra > 0 {
             offsets = Table::new_in(self.dir.as_deref())?;
             offsets.copy_prefix(&old.offsets)?;
@@ -152,7 +205,7 @@ impl GraphBuilder {
             row[..] != arcs[offsets[i] as usize..offsets[i + 1] as usize]
         });
         if rows.values().map(|row| row.len() + 2).sum::<usize>() > MAX_WORDS {
-            return Ok(None);
+            return self.repack_adjacency(old, &rows).map(Some);
         }
         let edits = Edits::new(rows, &offsets, arcs.len())?;
         ensure!(
@@ -254,11 +307,29 @@ impl Frontier {
         }
         Some(())
     }
+
+    fn island(
+        policy: &Policy<'_>,
+        start: VertexId,
+        budget: &mut usize,
+    ) -> Option<HashSet<VertexId>> {
+        let mut side = Self::new(start, policy.graph.vertices()[start.0 as usize].coord);
+        while !side.queue.is_empty() {
+            side.step(policy, budget)?;
+        }
+        Some(side.seen)
+    }
 }
 
 enum Cut {
     Connected,
     Detached(HashSet<VertexId>),
+}
+
+fn relabel(island: &HashSet<VertexId>, changed: &mut BTreeMap<VertexId, u32>) -> Option<()> {
+    let label = island.iter().min()?.0;
+    changed.extend(island.iter().map(|&v| (v, label)));
+    Some(())
 }
 
 /// Race the searches from both ends of a cut. A short detour proves
@@ -302,10 +373,9 @@ fn repair(
                 ends.pop_last();
             }
             Cut::Detached(vertices) => {
-                let label = vertices.iter().min()?.0;
+                relabel(&vertices, changed)?;
                 for v in vertices {
                     ends.remove(&v);
-                    changed.insert(v, label);
                 }
                 split = true;
             }
@@ -396,7 +466,7 @@ impl Graph {
     }
 
     pub(super) fn reuse_components(&self, old: &Graph, slots: &[usize]) -> Result<()> {
-        if slots.len() > MAX_ROWS || self.vertices().len() - old.vertices().len() > MAX_ROWS {
+        if slots.len() > MAX_RECUT_ROWS || self.vertices().len() - old.vertices().len() > MAX_ROWS {
             tracing::info!(slots = slots.len(), "too many roads to patch connectivity");
             return Ok(());
         }
@@ -446,11 +516,15 @@ impl Graph {
         let mut removed = BTreeMap::<VertexId, Vec<VertexId>>::new();
         let mut changed = BTreeMap::new();
         let mut added = Vec::new();
+        let mut remaining = MAX_ROWS;
         for &i in slots {
             let (a, b) = (edge(&before, i), edge(&after, i));
             if a == b {
                 continue;
             }
+            // Recutting a way often leaves both endpoints and access intact.
+            // Charge the patch budget only for changes to this mode's edges.
+            remaining = remaining.checked_sub(1)?;
             if let Some([a, b]) = a {
                 removed.entry(a).or_default().push(b);
                 removed.entry(b).or_default().push(a);
@@ -465,14 +539,11 @@ impl Graph {
             self.vertices().len(),
             &added,
             |v| {
-                let mut side = Frontier::new(v, old.vertices()[v.0 as usize].coord);
-                while !side.queue.is_empty() {
-                    if side.step(&before, &mut budget).is_none() {
-                        tracing::info!(?mode, ?v, "large components joined by new edges");
-                        return None;
-                    }
+                let side = Frontier::island(&before, v, &mut budget);
+                if side.is_none() {
+                    tracing::info!(?mode, ?v, "large components joined by new edges");
                 }
-                Some(side.seen)
+                side
             },
             &mut changed,
         )?;
@@ -494,10 +565,6 @@ impl Graph {
                 if let Some(neighbors) = removed.remove(&v) {
                     pending.extend(neighbors);
                     if self.vertices()[v.0 as usize].retired() {
-                        if root == v {
-                            tracing::info!(?mode, ?v, "removed the component root");
-                            return None;
-                        }
                         repaired.insert(v, v.0);
                     } else {
                         ends.insert(v);
@@ -506,6 +573,18 @@ impl Graph {
             }
             let mut seen = HashSet::new();
             ends.retain(|v| seen.insert(*joined.get(v).unwrap_or(v)));
+            if self.vertices()[root.0 as usize].retired() {
+                // Every surviving island has a cut endpoint on its former
+                // path to the root. Visit all such islands, even for cuts
+                // disjoint from the root, under the same shared probe budget.
+                for v in ends {
+                    if !repaired.contains_key(&v) {
+                        let island = Frontier::island(&after, v, &mut budget)?;
+                        relabel(&island, &mut repaired)?;
+                    }
+                }
+                continue;
+            }
             let Some(split) = repair(&after, root, &mut ends, &mut repaired, &mut budget) else {
                 tracing::info!(
                     ?mode,
@@ -531,6 +610,118 @@ impl Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn chain(roads: usize, last_car_speed: u8) -> GraphBuilder {
+        let mut b = GraphBuilder::default();
+        for i in 0..=roads {
+            let v = b
+                .vertex(
+                    i as i64 + 1,
+                    crate::Coord {
+                        lon_e7: i as i32 * 100,
+                        lat_e7: 0,
+                    },
+                    crate::ALL,
+                )
+                .unwrap();
+            if i != 0 {
+                let speed = if i == roads { last_car_speed } else { 40 };
+                b.segment(
+                    VertexId(v.0 - 1),
+                    v,
+                    crate::Span {
+                        way: i as i64,
+                        first: 0,
+                        last: 1,
+                    },
+                    &[],
+                    [[speed, 40, 40], [0; 3]],
+                )
+                .unwrap();
+            }
+        }
+        b
+    }
+
+    fn check_patch(graph: &Graph) {
+        for mode in crate::access::MODES {
+            let patched = graph.components[mode as usize].get().unwrap();
+            assert_eq!(&**patched, &*graph.default_policy(mode).components());
+        }
+    }
+
+    #[test]
+    fn dense_merge_matches_a_rebuild_with_prior_edits_and_appended_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("base.rr");
+        let n = MAX_ROWS + 2;
+        chain(n, 40).build().unwrap().save(&file).unwrap();
+        let original = Graph::open(&file).unwrap();
+        let cut = GraphBuilder::default()
+            .splice(&original, &HashSet::from([5]), &HashSet::new())
+            .unwrap();
+        cut.save(&file).unwrap();
+        let old = Graph::verify(&file).unwrap();
+        assert!(!old.edits.is_empty());
+
+        // Keep the earlier deletion untouched. Shift the offsets of several
+        // runs, with blank rows between and after the appended junctions.
+        let mut next = chain(n + 4, 40);
+        let segments = next.segments.make_mut();
+        segments[4] = old.segments()[4];
+        segments[0].speeds = [[0; 3], [40; 3]];
+        segments[7].speeds = [[40; 3]; 2];
+        segments[n + 1].speeds = [[0; 3], [40; 3]];
+        let recut: Vec<_> = (0..segments.len()).filter(|&i| i != 4).collect();
+        let (offsets, arcs, edits) = next.updated_adjacency(&old, &recut).unwrap().unwrap();
+        let (expected_offsets, expected_arcs) = next.adjacency().unwrap();
+        assert!(edits.is_empty());
+        assert_eq!(&*offsets, &*expected_offsets);
+        assert_eq!(&*arcs, &*expected_arcs);
+    }
+
+    #[test]
+    fn recut_limit_counts_edges_that_changed_for_the_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("base.rr");
+        let n = MAX_ROWS + 2;
+        chain(n, 40).build().unwrap().save(&file).unwrap();
+        let old = Graph::open(&file).unwrap();
+        // Only the very last road changes access, beyond the adjacency limit.
+        let recut = (1..=n as i64).collect();
+        let graph = chain(n, 0).splice(&old, &recut, &HashSet::new()).unwrap();
+        check_patch(&graph);
+        assert_eq!(graph.connected(Mode::Car)[n], n as u32);
+        assert_eq!(graph.connected(Mode::Bike)[n], 0);
+    }
+
+    #[test]
+    fn a_large_topology_change_falls_back_to_full_labels() {
+        let n = MAX_ROWS + 1;
+        let old = chain(n, 40).build().unwrap();
+        let mut next = chain(n, 40).build().unwrap();
+        for segment in next.data.segments.make_mut() {
+            segment.speeds[0][Mode::Car as usize] = 0;
+        }
+        let slots: Vec<_> = (0..n).collect();
+        let patch = |mode| next.component_changes(&old, mode, &slots, old.connected(mode));
+        assert!(patch(Mode::Car).is_none());
+        assert!(patch(Mode::Bike).is_some());
+    }
+
+    #[test]
+    fn removed_root_relabels_both_sides_of_a_separate_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("base.rr");
+        chain(6, 40).build().unwrap().save(&file).unwrap();
+        let old = Graph::open(&file).unwrap();
+        // Retire vertex zero and split the survivors after vertex three.
+        let graph = GraphBuilder::default()
+            .splice(&old, &HashSet::from([1, 4]), &HashSet::from([1]))
+            .unwrap();
+        check_patch(&graph);
+        assert_eq!(&graph.connected(Mode::Car)[..], &[0, 1, 1, 1, 4, 4, 4]);
+    }
 
     #[test]
     fn inserted_keys_keep_the_same_tie_order_as_a_complete_sort() {

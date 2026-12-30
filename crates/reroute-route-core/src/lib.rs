@@ -506,7 +506,9 @@ impl GraphBuilder {
             let (offsets, arcs) = self.adjacency()?;
             (offsets, arcs, reconstruct::Edits::default())
         };
-        let local = previous.filter(|_| changed.len() <= reconstruct::MAX_ROWS);
+        // Dense adjacency can be necessary even when the complete recut
+        // list still fits and all speed and geometry deltas are known.
+        let local = previous.filter(|_| changed.len() <= reconstruct::MAX_RECUT_ROWS);
         let bounds = local
             .and_then(|old| search::Bounds::updated(old, &self, changed))
             .unwrap_or_else(|| {

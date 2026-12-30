@@ -128,10 +128,22 @@ pub(super) fn select_raw(raw: &[u8], keys: Option<&Keys>) -> Result<Vec<(Key, Ob
         .split_at_checked(u32::from_le_bytes(len.try_into()?) as usize)
         .context("short object data")?;
     let mut result = Vec::new();
+    // Most parts contain thousands of increasing IDs and just a few hits.
+    // Re-seek if a block is unsorted. Duplicate IDs must still be emitted.
+    let mut previous = None;
+    let mut requested = None;
     let (mut id, mut lat, mut lon, mut node) = (0, 0, 0, 0);
     while !buf.is_empty() {
         let k = unpack(advance(&mut buf, &mut id)?);
-        let wanted = keys.is_none_or(|keys| keys.contains(&k));
+        let wanted = keys.is_none_or(|keys| {
+            if previous.is_none_or(|p| k <= p) {
+                requested = Some(keys.range(k..).peekable());
+            }
+            previous = Some(k);
+            let it = requested.as_mut().expect("range starts with first object");
+            while it.next_if(|&&key| key < k).is_some() {}
+            it.peek().is_some_and(|&&key| key == k)
+        });
         let mut o = Object {
             version: number(&mut buf)?.checked_sub(1).map(|v| v as i32),
             ..Object::default()
@@ -358,4 +370,32 @@ impl Records {
         }
         Ok(())
     }
+}
+
+#[test]
+fn sparse_selection_keeps_duplicates_and_unsorted_objects_in_source_order() -> Result<()> {
+    let n = Kind::Node;
+    let w = Kind::Way;
+    let keys = Keys::from([(n, 2), (n, 5), (w, 2)]);
+    let mut encoder = Encoder::default();
+    for key in [
+        (n, 1),
+        (n, 2),
+        (n, 3),
+        (n, 5),
+        (n, 5),
+        (w, 2),
+        (w, 1),
+        (n, 2),
+    ] {
+        encoder.push(key, &Object::default())?;
+    }
+    let mut bytes = Vec::new();
+    encoder.write(&mut bytes)?;
+    let expected: Vec<_> = select_raw(&bytes, None)?
+        .into_iter()
+        .filter(|(k, _)| keys.contains(k))
+        .collect();
+    assert_eq!(select_raw(&bytes, Some(&keys))?, expected);
+    Ok(())
 }

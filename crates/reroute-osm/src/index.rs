@@ -35,6 +35,10 @@ impl Span {
         f.seek(SeekFrom::Start(self.offset))?;
         let mut bytes = vec![0; usize::try_from(self.len)?];
         f.read_exact(&mut bytes)?;
+        self.checked(bytes)
+    }
+
+    fn checked(&self, bytes: Vec<u8>) -> Result<Vec<u8>> {
         ensure!(
             crc32fast::hash(&bytes) == self.crc,
             "damaged source block at {}",
@@ -43,6 +47,38 @@ impl Span {
         Ok(bytes)
     }
 }
+/// Keep the seek and read together on platforms without positional reads.
+/// On Unix independent misses can be in flight on the same descriptor.
+fn sparse_reader(file: &mut File) -> impl Fn(&Span) -> Result<Vec<u8>> + Sync {
+    #[cfg(not(unix))]
+    let file = std::sync::Mutex::new(file);
+    move |span: &Span| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            let mut bytes = vec![0; usize::try_from(span.len)?];
+            file.read_exact_at(&mut bytes, span.offset)?;
+            span.checked(bytes)
+        }
+        #[cfg(not(unix))]
+        span.read(*file.lock().expect("source cursor poisoned"))
+    }
+}
+
+/// A tile update makes thousands of sparse requests. Share the workers across
+/// them, with a tighter cap on the larger PBF blocks than on packed parts.
+fn workers(slot: &mut Option<rayon::ThreadPool>, packed: bool) -> Result<&rayon::ThreadPool> {
+    if slot.is_none() {
+        let limit = if packed { 8 } else { 4 };
+        *slot = Some(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(rayon::current_num_threads().min(limit))
+                .build()?,
+        );
+    }
+    Ok(slot.as_ref().expect("initialized worker pool"))
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Block {
     span: Span,
@@ -121,6 +157,7 @@ pub struct Index {
     cache: VecDeque<(u64, osmpbf::PrimitiveBlock)>,
     decoded: Decoded,
     records: objects::Records,
+    workers: Option<rayon::ThreadPool>,
 }
 
 /// Inflated object streams avoid re-reading shared geometry during dependency
@@ -511,6 +548,7 @@ impl Index {
             cache: VecDeque::new(),
             decoded: Decoded::default(),
             records: objects::Records::default(),
+            workers: None,
         })
     }
     /// Whether reads use packed object pages instead of PBF blobs.
@@ -598,12 +636,9 @@ impl Index {
             }
             return Ok(());
         }
-        // A decoded block holds many strings. Limit worker-local allocations even when
-        // the application has a large global pool for rendering.
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(rayon::current_num_threads().min(4))
-            .build()?;
         let packed = self.packed();
+        let pool = workers(&mut self.workers, packed)?;
+        let read = sparse_reader(&mut self.base);
         let mut blocks = self
             .dir
             .blocks
@@ -615,33 +650,35 @@ impl Index {
             });
         loop {
             let mut batch = Vec::new();
-            for (block, span) in blocks.by_ref().take(16) {
-                if packed && let Some(raw) = self.decoded.take(span.offset) {
-                    batch.push((block, span.offset, raw, true));
-                    continue;
+            for (block, span) in blocks.by_ref().take(if packed { 32 } else { 16 }) {
+                let hit = packed.then(|| self.decoded.take(span.offset)).flatten();
+                if hit.is_none() {
+                    self.bytes_read += span.len;
+                    self.blocks_read += 1;
                 }
-                let bytes = span.read(&mut self.base)?;
-                self.bytes_read += span.len;
-                self.blocks_read += 1;
-                batch.push((block, span.offset, bytes, false));
+                batch.push((block, span, hit));
             }
             if batch.is_empty() {
                 return Ok(());
             }
+            // Read, check and inflate independent spans concurrently, then
+            // visit callbacks and populate caches in original directory order.
             let results: Vec<_> = pool.install(|| {
                 batch
                     .into_par_iter()
-                    .map(|(block, offset, bytes, hit)| -> Result<_> {
+                    .map(|(block, span, hit)| -> Result<_> {
                         if packed {
-                            let raw = if hit {
-                                bytes
-                            } else {
-                                objects::inflate(&bytes)?
+                            let raw = match hit {
+                                Some(raw) => raw,
+                                None => objects::inflate(&read(&span)?)?,
                             };
                             let rows = objects::select_raw(&raw, Some(keys))?;
-                            Ok((rows, (raw.capacity() <= 4 << 20).then_some((offset, raw))))
+                            Ok((
+                                rows,
+                                (raw.capacity() <= 4 << 20).then_some((span.offset, raw)),
+                            ))
                         } else {
-                            Ok((block.select(keys, &bytes)?, None))
+                            Ok((block.select(keys, &read(&span)?)?, None))
                         }
                     })
                     .collect()

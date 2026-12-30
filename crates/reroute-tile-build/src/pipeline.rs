@@ -832,6 +832,10 @@ fn work_dir(config: &BuildConfig) -> PathBuf {
 /// What the rendered features depend on: the binary, the inputs and the rendering settings.
 /// A checkpoint is reused only when this is unchanged.
 fn fingerprint(profile: &impl Profile, config: &BuildConfig) -> Result<String> {
+    // A rebuild or deployment can replace the binary on disk during a long
+    // transaction. The running image stays the same. A new process computes
+    // its own stamp, so it still invalidates an older build checkpoint.
+    static EXECUTABLE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let file = |path: &Path| -> Result<String> {
         let m = std::fs::metadata(path).with_context(|| format!("reading {}", path.display()))?;
         let modified = m
@@ -842,9 +846,15 @@ fn fingerprint(profile: &impl Profile, config: &BuildConfig) -> Result<String> {
         let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         Ok(format!("{} {} {modified}", path.display(), m.len()))
     };
+    let executable = if let Some(stamp) = EXECUTABLE.get() {
+        stamp
+    } else {
+        let stamp = file(&std::env::current_exe()?)?;
+        EXECUTABLE.get_or_init(|| stamp)
+    };
     let mut lines = vec![
         format!("version {}", env!("CARGO_PKG_VERSION")),
-        format!("exe {}", file(&std::env::current_exe()?)?),
+        format!("exe {executable}"),
         format!("osm {}", file(&reroute_osm::Index::data_path(&config.osm))?),
         format!("profile {}", profile.name()),
         format!(

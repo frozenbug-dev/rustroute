@@ -50,7 +50,7 @@ class LiveUpdates(unittest.TestCase):
 
             publish = [sys.executable, Path(__file__).with_name("replicate.py"), base, state, graph,
                        tiles, feed.as_uri(), "--bin", BIN, BOUNDS]
-            for i in range(1, 31):
+            for i in range(1, 46):
                 (files / f"{i:03}.state.txt").write_text(stamp(i))
                 edit = '<delete><way id="15"/></delete>' if i == 4 else ""
                 body = f'<osmChange version="0.6">{edit}</osmChange>'
@@ -67,12 +67,44 @@ class LiveUpdates(unittest.TestCase):
             self.assertEqual(checkpoints(), dict(routing=0, tiles=0))
             (files / "015.state.txt").write_text(stamp(15))
 
-            # Simulate a crash after ingestion, then a hook failure after replacing the archive.
-            first = [files / f"{i:03}.osc.gz" for i in range(1, 16)]
-            run(BIN, "osm", "apply", state, *first, *label, "--sequence", "15")
+            # Hold routing until the private tile transaction is complete, then
+            # fail the graph. The staged archive must never reach live readers.
+            wrapper = root / "overlap"
+            ready = root / "rendered"
+            wrapper.write_text(f"""#!{sys.executable}
+import os, subprocess, sys, time
+from pathlib import Path
+ready = Path({str(ready)!r})
+if "--sequence" in sys.argv and sys.argv[sys.argv.index("--sequence") + 1] == "45":
+    if sys.argv[1] == "tile":
+        sys.exit(19)
+    os.execv({str(BIN)!r}, [{str(BIN)!r}, *sys.argv[1:]])
+if sys.argv[1] == "graph" and "update" in sys.argv:
+    deadline = time.monotonic() + 10
+    while not ready.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    if ready.exists():
+        ready.rename(ready.with_name("overlapped"))
+    sys.exit(19)
+if sys.argv[1] == "tile":
+    subprocess.run([{str(BIN)!r}, *sys.argv[1:]], check=True)
+    ready.touch()
+    sys.exit(0)
+os.execv({str(BIN)!r}, [{str(BIN)!r}, *sys.argv[1:]])
+""")
+            wrapper.chmod(0o755)
+            with self.assertRaises(subprocess.CalledProcessError):
+                run(*publish, "--bin", wrapper)
+            self.assertTrue((root / "overlapped").exists())
+            self.assertEqual(tiles.read_bytes(), original)
+            self.assertFalse(list(root.glob(".reroute-*")))
+            self.assertEqual(checkpoints(), dict(routing=0, tiles=0))
+            self.assertEqual(revision(), 1)
+
+            # Resume the same files, then simulate a failed serving hook.
             with tiles.open("rb") as reader:
                 with self.assertRaises(subprocess.CalledProcessError):
-                    run(*publish, "--after-tiles", "/bin/false")
+                    run(*publish, "--serial", "--after-tiles", "/bin/false")
                 self.assertEqual(reader.read(), original)
             self.assertNotEqual(tiles.read_bytes(), original)
             self.assertEqual(checkpoints(), dict(routing=15, tiles=0))
@@ -86,6 +118,21 @@ class LiveUpdates(unittest.TestCase):
             run(*publish)
             self.assertEqual(checkpoints(), dict(routing=30, tiles=30))
             self.assertEqual(revision(), 3)
+
+            # A renderer failure still lets routing publish and acknowledge.
+            head.write_text(stamp(45))
+            previous = tiles.read_bytes()
+            with self.assertRaises(subprocess.CalledProcessError):
+                run(*publish, "--bin", wrapper)
+            self.assertEqual(tiles.read_bytes(), previous)
+            self.assertFalse(list(root.glob(".reroute-*")))
+            self.assertEqual(checkpoints(), dict(routing=45, tiles=30))
+            self.assertEqual(revision(), 4)
+            head.unlink()
+            report = json.loads(run(*publish))
+            self.assertTrue(report["resumed"])
+            self.assertEqual(checkpoints(), dict(routing=45, tiles=45))
+            self.assertEqual(revision(), 4)
 
 
 if __name__ == "__main__":

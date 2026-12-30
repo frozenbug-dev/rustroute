@@ -21,7 +21,7 @@ use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BinaryHeap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet},
     ops::Range,
     path::Path,
 };
@@ -267,7 +267,7 @@ impl Boundaries {
         ids: Option<&[u32]>,
         dirty: &mut Open,
         dir: Option<&Path>,
-        no_exit: impl Fn(usize, u32) -> bool,
+        recover: impl Fn(&Overlay, usize, u32) -> Option<Axes>,
     ) -> Result<bool> {
         let mut patches = Vec::new();
         patches.resize_with(overlay.levels.len(), Vec::new);
@@ -276,17 +276,22 @@ impl Boundaries {
             let [a, b] = [current.rows[cell as usize], current.rows[cell as usize + 1]];
             let entries = &current.entries[a.entries as usize..b.entries as usize];
             let exits = &current.exits[a.exits as usize..b.exits as usize];
-            if entries.is_empty()
-                && exits.is_empty()
-                && dirty.contains(level, cell)
-                && !no_exit(level, cell)
-            {
-                // A former overflow has no stored axes to splice into. Recheck
-                // the whole boundary in case the new prices now fit.
-                tracing::info!(level, cell, "rechecking a cell without stored crossings");
-                return Ok(false);
-            }
-            for (prior, next) in [(entries, &mut rows.entries), (exits, &mut rows.exits)] {
+            let recovered;
+            let (old_entries, old_exits) =
+                if entries.is_empty() && exits.is_empty() && dirty.contains(level, cell) {
+                    let Some(axes) = recover(overlay, level, cell) else {
+                        tracing::info!(level, cell, "rechecking a cell without stored crossings");
+                        return Ok(false);
+                    };
+                    recovered = axes;
+                    (recovered.entries.as_slice(), recovered.exits.as_slice())
+                } else {
+                    (entries, exits)
+                };
+            for (prior, next) in [
+                (old_entries, &mut rows.entries),
+                (old_exits, &mut rows.exits),
+            ] {
                 for mut crossing in prior.iter().copied() {
                     if changed.contains(&crossing.arc) {
                         continue;
@@ -477,6 +482,59 @@ fn rows_of(pairs: &[[u32; 2]], key: u32) -> impl Iterator<Item = u32> {
 }
 
 impl Cells {
+    fn leaves(&self, level: usize, cell: u32) -> Range<usize> {
+        if level == 0 {
+            return cell as usize..cell as usize + 1;
+        }
+        let up = &self.up[level - 1];
+        up.partition_point(|&c| c < cell)..up.partition_point(|&c| c <= cell)
+    }
+
+    /// An overflow discards both axes. Recover the old crossings from the
+    /// next finer level before splicing the changed roads. Every internal
+    /// crossing occurs once as an exit and once as an entry, with exactly
+    /// the same arc and turn history even on one-way roads.
+    fn recover_axes(
+        &self,
+        before: &Policy<'_>,
+        overlay: &Overlay,
+        level: usize,
+        cell: u32,
+    ) -> Option<Axes> {
+        if level == 0 {
+            return self.no_public_exit(before, level, cell).then(Axes::default);
+        }
+        let leaves = self.leaves(level, cell);
+        let first = self.cell(level - 1, leaves.start as u32) as usize;
+        let last = self.cell(level - 1, (leaves.end - 1) as u32) as usize;
+        let children = &overlay.levels[level - 1];
+        // An omitted child could hide either side of a crossing. Only use
+        // its empty axes if a price overflow can be ruled out.
+        for i in first..=last {
+            let (a, b) = (children.rows[i], children.rows[i + 1]);
+            if a.entries == b.entries
+                && a.exits == b.exits
+                && !self.no_public_exit(before, level - 1, i as u32)
+            {
+                return self.no_public_exit(before, level, cell).then(Axes::default);
+            }
+        }
+        let (a, b) = (children.rows[first], children.rows[last + 1]);
+        let entries: BTreeSet<_> = children.entries[a.entries as usize..b.entries as usize]
+            .iter()
+            .copied()
+            .collect();
+        let exits: BTreeSet<_> = children.exits[a.exits as usize..b.exits as usize]
+            .iter()
+            .copied()
+            .collect();
+        tracing::debug!(level, cell, "recovered cell boundary from child crossings");
+        Some(Axes {
+            entries: entries.difference(&exits).copied().collect(),
+            exits: exits.difference(&entries).copied().collect(),
+        })
+    }
+
     /// Two empty axes mean either no crossings or a price overflow. A
     /// matrix can overflow only when it has both an entry and an exit.
     /// Check outgoing adjacency alone, including one-way roads.
@@ -485,12 +543,7 @@ impl Cells {
         let Some(summary) = graph.data.summaries.as_ref() else {
             return false;
         };
-        let leaves = if level == 0 {
-            cell as usize..cell as usize + 1
-        } else {
-            let up = &self.up[level - 1];
-            up.partition_point(|&c| c < cell)..up.partition_point(|&c| c <= cell)
-        };
+        let leaves = self.leaves(level, cell);
         let Some(counts) = summary.counts.get(leaves.clone()) else {
             return false;
         };
@@ -802,7 +855,7 @@ impl Graph {
                         numbering.ids.as_deref(),
                         &mut dirty,
                         self.data.dir.as_deref(),
-                        |level, cell| cells.no_public_exit(&before, level, cell),
+                        |overlay, level, cell| cells.recover_axes(&before, overlay, level, cell),
                     )?
             {
                 previous.update_areas(&before, &policy, recut);
@@ -958,9 +1011,8 @@ impl Graph {
         policy: &Policy<'_>,
         dirty: &Open,
     ) -> Result<Overlay> {
-        let mode = policy.mode;
         let levels = std::mem::take(&mut overlay.levels);
-        'levels: for (level, mut current) in levels.into_iter().enumerate() {
+        for (level, mut current) in levels.into_iter().enumerate() {
             let Some(ids) = dirty.0.get(level) else {
                 overlay.levels.push(current);
                 continue;
@@ -968,6 +1020,7 @@ impl Graph {
             let mut ids: Vec<_> = ids.iter().copied().collect();
             ids.sort_unstable();
             let mut local = Local::new(policy, cells, &overlay);
+            let mut overflows = Vec::new();
             for cell in ids {
                 let [a, b] = [current.rows[cell as usize], current.rows[cell as usize + 1]];
                 let entries = &current.entries[a.entries as usize..b.entries as usize];
@@ -977,21 +1030,18 @@ impl Graph {
                 }
                 local.scope(level, cell);
                 let Some(values) = local.matrix(entries, exits, u32::MAX) else {
-                    // This cell now needs wider costs. Rebuild the overlay so its
-                    // parent descends through the cell instead of using stale prices.
-                    tracing::info!(
-                        ?mode,
-                        level,
-                        cell,
-                        "rebuilding overlay after price overflow"
-                    );
-                    overlay = price_mode(self, cells, mode, u32::MAX, None)?;
-                    break 'levels;
+                    // As in price_level, leave this cell to its finer levels.
+                    // Drop its axes before pricing any parent that uses it.
+                    overflows.push((cell, Axes::default()));
+                    continue;
                 };
                 let range = a.prices as usize..b.prices as usize;
                 if current.prices[range.clone()] != values {
                     current.prices.edit_range(range)?.copy_from_slice(&values);
                 }
+            }
+            if !overflows.is_empty() {
+                current.replace_axes(&overflows, self.data.dir.as_deref())?;
             }
             overlay.levels.push(current);
         }
@@ -1869,6 +1919,95 @@ mod tests {
                 assert_eq!(&*a.exits, &*b.exits);
                 assert_eq!(&*a.prices, &*b.prices);
             }
+        }
+    }
+
+    #[test]
+    fn child_crossings_recover_the_same_directed_turn_states_as_full_pricing() {
+        let graph = town(81);
+        let cells = graph.cells.as_ref().unwrap();
+        let mut with_history = false;
+        for mode in MODES {
+            let policy = graph.default_policy(mode);
+            let overlay = &cells.modes[mode as usize];
+            for (level, table) in overlay.levels.iter().enumerate().skip(1) {
+                for (i, pair) in table.rows.windows(2).enumerate() {
+                    let Some(axes) = cells.recover_axes(&policy, overlay, level, i as u32) else {
+                        continue;
+                    };
+                    let (a, b) = (pair[0], pair[1]);
+                    assert_eq!(
+                        axes.entries,
+                        table.entries[a.entries as usize..b.entries as usize]
+                    );
+                    assert_eq!(axes.exits, table.exits[a.exits as usize..b.exits as usize]);
+                    with_history |= axes.entries.iter().any(|c| c.history != 0);
+                }
+            }
+        }
+        assert!(with_history);
+    }
+
+    #[test]
+    fn a_missing_child_can_hide_an_internal_crossing() {
+        let mut graph = long_road(1.);
+        let mut cells = graph.cells.take().unwrap();
+        let overlay = &mut cells.modes[Mode::Car as usize];
+        // All the children have crossings. Dropping one would make its
+        // sibling's internal roads look like crossings of the parent.
+        overlay.levels[1]
+            .replace_axes(&[(0, Axes::default())], None)
+            .unwrap();
+        let policy = graph.default_policy(Mode::Car);
+        assert!(
+            cells
+                .recover_axes(&policy, &cells.modes[Mode::Car as usize], 2, 0)
+                .is_none()
+        );
+    }
+
+    /// Three segments at 13 degrees each on the equator overflow a stored
+    /// distance in millimetres. Each segment and each finer cell still fits.
+    fn long_road(degrees: f64) -> Graph {
+        let mut builder = GraphBuilder::default();
+        for n in 0..16 {
+            let point = Coord::from_degrees(0., (f64::from(n) - 8.) * degrees);
+            let to = builder.vertex(i64::from(n), point, crate::ALL).unwrap();
+            if n > 0 {
+                let span = Span {
+                    way: i64::from(n),
+                    first: 0,
+                    last: 1,
+                };
+                builder
+                    .segment(VertexId(n - 1), to, span, &[], [[80; 3]; 2])
+                    .unwrap();
+            }
+        }
+        builder
+            .build()
+            .unwrap()
+            .with_cells(&[1, 2, 4], u32::MAX)
+            .unwrap()
+    }
+
+    #[test]
+    fn prices_can_overflow_stay_omitted_and_fit_again_during_local_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let recut = (1..16).collect();
+        let mut graph = long_road(1.);
+        let top = |g: &Graph| g.cells.as_ref().unwrap().modes[0].levels[2].entries.len();
+        let full = top(&graph);
+        for (i, degrees) in [13., 13., 1.].into_iter().enumerate() {
+            let next = long_road(degrees);
+            let fresh = dir.path().join(format!("fresh-{i}.rr"));
+            let updated = dir.path().join(format!("update-{i}.rr"));
+            next.save(&fresh).unwrap();
+            graph = next.optimize_update(graph, &recut).unwrap();
+            assert_eq!(top(&graph) < full, degrees > 1.);
+            graph.save(&updated).unwrap();
+            assert!(std::fs::read(fresh).unwrap() == std::fs::read(&updated).unwrap());
+            graph = Graph::verify(&updated).unwrap();
         }
     }
 

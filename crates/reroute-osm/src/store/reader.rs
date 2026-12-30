@@ -1,6 +1,7 @@
 //! An open file pins its immutable run across manifest replacement and collection.
 //! Independent buffered cursors share the handle but never the seek position.
 mod archive;
+mod lookup;
 use super::{
     Changes, File, Index, Kind, Path, Result, Revision, Rows, Store, decode, digest, ensure, io,
     lock, merged, run_path,
@@ -40,25 +41,33 @@ pub trait Overlay: std::fmt::Debug + Sync {
         keys: &mut Keys,
         visit: &mut dyn FnMut(crate::Key, crate::Object) -> Result<()>,
     ) -> Result<()> {
-        let Some(&last) = keys.last() else {
-            return Ok(());
-        };
-        for row in self.candidates(keys)? {
-            let (key, object) = row?;
-            if key > last {
-                break;
-            }
-            if keys.remove(&key)
-                && let Some(o) = object
-            {
-                visit(key, o)?;
-            }
-            if keys.is_empty() {
-                break;
-            }
-        }
-        Ok(())
+        select(self.candidates(keys)?, keys, visit)
     }
+}
+
+fn select(
+    rows: Rows<'_>,
+    keys: &mut Keys,
+    visit: &mut dyn FnMut(crate::Key, crate::Object) -> Result<()>,
+) -> Result<()> {
+    let Some(&last) = keys.last() else {
+        return Ok(());
+    };
+    for row in rows {
+        let (key, object) = row?;
+        if key > last {
+            break;
+        }
+        if keys.remove(&key)
+            && let Some(o) = object
+        {
+            visit(key, o)?;
+        }
+        if keys.is_empty() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn apply_parents(rows: Rows<'_>, keys: &Keys, result: &mut Keys) -> Result<()> {
@@ -231,6 +240,7 @@ pub(super) fn open(run: &super::Run, dir: &Path) -> Result<Records> {
 
 #[derive(Debug, Default)]
 pub struct Reader {
+    lookup: Mutex<lookup::Cache>,
     files: Vec<RunFile>,
     identity: Option<[u8; 32]>,
     cached: std::sync::OnceLock<(String, [u8; 32])>,
@@ -411,13 +421,15 @@ impl Overlay for Reader {
     fn candidates(&self, keys: &Keys) -> Result<Rows<'_>> {
         self.filtered(|p| p.matches(keys))
     }
+    fn select(
+        &self,
+        keys: &mut Keys,
+        visit: &mut dyn FnMut(crate::Key, crate::Object) -> Result<()>,
+    ) -> Result<()> {
+        self.select_rows(keys, visit)
+    }
     fn update_parents(&self, keys: &Keys, result: &mut Keys) -> Result<()> {
-        for file in &self.files {
-            // A newer page can remove a match even if it mentions no children.
-            let rows = file.scan(|p| p.references(keys) || p.matches(result))?;
-            apply_parents(rows, keys, result)?;
-        }
-        Ok(())
+        self.parents(keys, result)
     }
 }
 
@@ -501,6 +513,62 @@ mod tests {
         let mut file = tempfile::tempfile().unwrap();
         Reader::save(changes, &mut file).unwrap();
         Reader::from_records(file).unwrap()
+    }
+
+    #[test]
+    fn cached_queries_share_validated_pages_and_honor_newer_replacements() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let loads = Arc::new(AtomicUsize::new(0));
+        let mut reader = Reader::default();
+        for refs in [[Some(7), Some(7)], [None, Some(9)]] {
+            let mut changes = Changes::default();
+            for (id, child) in [1, 2].into_iter().zip(refs) {
+                changes.ways.insert(
+                    id,
+                    child.map(|node| Object {
+                        refs: vec![node, node],
+                        ..Object::default()
+                    }),
+                );
+            }
+            let mut members = vec![];
+            let mut payloads = std::collections::BTreeMap::new();
+            pages::encode(changes.records().unwrap(), |meta, bytes| {
+                payloads.insert(meta.hash.clone(), bytes.to_vec());
+                members.push(meta);
+                Ok(())
+            })
+            .unwrap();
+            let reads = loads.clone();
+            let run = Reader::from_pages(members, move |hash| {
+                reads.fetch_add(1, Ordering::Relaxed);
+                Ok(payloads[hash].clone())
+            })
+            .unwrap();
+            reader.files.extend(run.files);
+        }
+        for _ in 0..3 {
+            let mut parents = Keys::from([(Way, 1), (Way, 3)]);
+            reader
+                .update_parents(&Keys::from([(Node, 7)]), &mut parents)
+                .unwrap();
+            assert_eq!(parents, Keys::from([(Way, 3)]));
+            reader
+                .update_parents(&Keys::from([(Node, 9)]), &mut parents)
+                .unwrap();
+            assert_eq!(parents, Keys::from([(Way, 2), (Way, 3)]));
+            let mut keys = Keys::from([(Way, 1), (Way, 2), (Way, 3)]);
+            let mut found = Vec::new();
+            reader
+                .select(&mut keys, &mut |key, o| {
+                    found.push((key, o.refs));
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(keys, Keys::from([(Way, 3)]));
+            assert_eq!(found, vec![((Way, 2), vec![9, 9])]);
+        }
+        assert_eq!(loads.load(Ordering::Relaxed), 2);
     }
 
     #[test]

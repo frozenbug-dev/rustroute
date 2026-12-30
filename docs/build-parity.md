@@ -372,3 +372,32 @@ The running server reloaded each graph automatically. The source fingerprints on
 The second render changed 3,473 of 14,427 candidates. Decoding the published archive confirmed all 91,190 changed object keys against the partial OSC and all 30 complete minutes, including 16,376 deletions. The same test tile changed again. Its HTTP response still matched the first window immediately before the second Martin restart, then matched the new archive bytes after restart. The second publication completed on the first attempt. Only the first window had an independent minute-by-minute tile replay for comparison.
 
 After both publications, full `reroute validate` checks passed on the two 92.17 GB graphs in 90.58 s and 93.45 s. Both source hashes matched the independent reconstruction and both graphs reported zero missing references. These offline checks are outside the publication times.
+
+### Eight consecutive windows with parallel updates
+
+Starting from a verified copy at 7394331, the [publisher](reroute-engine.md#publish-every-15-minutes) replayed the next 120 complete planet minutes from the HTTPS feed. The source timestamps cover 01:31:03 to 03:33:33 UTC on 30 November 2026. Each invocation used `--minutes 15`, the packed source, a 1,024 MiB sort budget per command and a single 39 GiB memory limit with swap disabled for the publisher and its children. The running routing server followed the graph store. The tile hook restarted a dedicated Martin container and waited for its catalog after each publication.
+
+The graph and tile columns are the publisher's overlapping `graph_s` and `tiles_s` intervals. Tile time includes the private archive clone and the serving hook. Elapsed time includes fetching and applying the feed, publication and both checkpoints. Separate correctness probes between invocations and offline file comparisons are excluded.
+
+| Minute sequences | OSM events | Roads recut | Changed tiles | Graph | Tiles | Elapsed | Time left out of 15 min |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 7394332–7394346 | 52,761 | 11,202 | 2,928 | 289.29 s | 177.31 s | 310.77 s | 589.23 s |
+| 7394347–7394361 | 56,014 | 10,123 | 2,213 | 410.61 s | 178.98 s | 420.88 s | 479.12 s |
+| 7394362–7394376 | 37,406 | 5,118 | 1,270 | 148.13 s | 172.20 s | 179.32 s | 720.68 s |
+| 7394377–7394391 | 85,001 | 18,194 | 4,459 | 213.68 s | 166.65 s | 224.46 s | 675.54 s |
+| 7394392–7394406 | 74,948 | 14,129 | 2,880 | 208.36 s | 160.51 s | 219.46 s | 680.54 s |
+| 7394407–7394421 | 24,430 | 4,658 | 1,402 | 234.07 s | 146.55 s | 245.35 s | 654.65 s |
+| 7394422–7394436 | 28,040 | 8,776 | 2,263 | 234.57 s | 147.18 s | 255.52 s | 644.48 s |
+| 7394437–7394451 | 90,207 | 20,909 | 5,544 | 170.10 s | 201.03 s | 208.42 s | 691.58 s |
+
+All eight batches completed on the first attempt. The publisher processed 448,807 events in 34 min 24 s, with a median of 234.90 s and a maximum of 420.88 s. The most expensive window, ending at 7394361, previously required 657.26 s for the successful graph command and 368.55 s for the successful tile command alone. Those earlier commands ran sequentially. Even excluding a failed attempt and operator recovery, their combined time exceeded 900 s. This replay measures backlog throughput on one machine. Large component splits, changes that require repartitioning, storage pressure and feed delays can still cause overruns.
+
+The source fingerprint on every published graph and every sampled car, bike and walking route matched an independent reconstruction from the changes. Rustroute reloaded all eight revisions. All 301 sampled car routes on newly created roads used the expected OSM way. Replacing the private test executable during the first render also confirmed that an in-flight update survives a deployment.
+
+All four first-hour RR files matched the previous implementation at the same sequence byte for byte. The first two references were regenerated with `4f80e88` and the last two came from the earlier replay. The comparison covered 368,691,341,496 bytes, reading 256,682,162,360 directly and checking 112,009,179,136 by identical shared, uncompressed Btrfs extents. A separate Romania rebuild produced byte-identical graph files and `bench/routing.py --compare` found no differing answers.
+
+The final 92.18 GB graph passed full `reroute validate` in 90.98 s. It contained 415,754,999 live vertices, 538,015,075 segments and 1,071,328,934 arcs. The diagnostics reported zero missing references, 78,420 unresolved restrictions and 59,077 unsupported restrictions. Both restriction counts were unchanged from the reference at 7394391. See [disk and memory measurements](scale.md#live-replication-in-batches) for the publisher's memory limit and shared storage.
+
+At 7394391 the reference and replay had identical tile payloads and contributor lists at all 15,315 locations in the union of their audit tables. The archived change pages agreed with each other and with 321,513 object keys reconstructed from the feed. SQLite payload IDs can differ. The final archive at 7394451 matched all 538,045 keys since the base snapshot, including 31,432 deletions. Repeating that update read zero source blocks.
+
+Across the additional hour, 11,209 tiles changed, 141 were created and one was removed. Decoding the 11,350 resulting payloads found both street and indoor layers. Ten sampled changed tiles served by Martin matched the final archive byte for byte. The second hour used new feed data and had no separate reference render.

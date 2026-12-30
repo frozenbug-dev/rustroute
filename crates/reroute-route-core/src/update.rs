@@ -132,8 +132,10 @@ impl GraphBuilder {
         if let Some(plan) = plan {
             plan.apply(&mut self, slots.clone())?;
         }
+        // The extra slot marks an incomplete list. Every local update must
+        // fall back at that point, even when the last rows only append.
         let slots = slots
-            .take(crate::reconstruct::MAX_ROWS + 1)
+            .take(crate::reconstruct::MAX_RECUT_ROWS + 1)
             .collect::<Vec<_>>();
         let mut graph = self.finish_build(Some(old), &slots)?;
         let (rules, diagnostics) = resolve(&graph);

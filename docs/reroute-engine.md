@@ -92,6 +92,8 @@ When packing a PBF the packer checks the original SHA-256. When repacking it ver
 
 Each open index caches up to 8 MiB of reverse lookup results, including empty lists. The packed reader also retains up to 32 MiB of selected object data and 32 MiB of decoded pages. The object and reverse lookup caches have separate hash tables capped at 524,288 objects and 262,144 groups. These limits exclude the index directories, working buffers and the caller’s results. Snapshots share only immutable base data. The reader applies replacements and deletions for the requested revision and checks exact membership for grouped node IDs.
 
+Sparse lookups reuse a worker pool per open index, capped at eight workers for packed sources and four for PBF. Workers check and decode independent reads in batches of up to 32 packed blocks or reverse index pages, or 16 PBF blocks. Results are combined in source order, including reverse references that span several pages.
+
 Keep an archival copy of the original extract if you need to reindex or recover editing history. The object file omits that history and cannot reconstruct the original PBF.
 
 ## Update one graph
@@ -128,7 +130,9 @@ Only the current and previous source revisions are retained. Register each consu
 
 ## Publish every 15 minutes
 
-[The live publisher](../examples/updates/replicate.py) follows an HTTPS or local `file://` OSM minute feed. It waits for 15 consecutive files, ingests all of them once, publishes one routing graph, then renders streets and indoor tiles once. Running the two consumers in sequence limits peak memory. A batch closes on the fifteenth sequence, so the exact wall-clock interval follows the upstream timestamps. A change at the beginning of a window waits for the rest of the window plus processing time. When the feed is already ahead the publisher processes consecutive windows immediately.
+[The live publisher](../examples/updates/replicate.py) follows an HTTPS or local `file://` OSM minute feed. It waits for 15 consecutive files and ingests them once. The graph updater and the street and indoor renderer then read the same pinned source revision in parallel. Use `--serial` to finish routing before starting the renderer on machines with less memory or slow storage.
+
+A batch closes on the fifteenth sequence, so the exact wall-clock interval follows the upstream timestamps. A change at the beginning of a window waits for the rest of the window plus processing time. When the feed is already ahead the publisher processes consecutive windows immediately.
 
 Use an extract and a feed covering **the same region**. The first sequence must be the one represented by the extract. If a PBF ends partway through a minute, reconcile the overlapping minute before starting the loop. Do not send planet changes to a regional build. Start from the [shared checkpoint](#share-a-source-checkpoint) above, using the same source label for the graph and OSM store. Register the `routing` and `tiles` checkpoints only after initializing both outputs at that sequence. For example, with a packed source directory, graph store and source store already at the same sequence:
 
@@ -145,7 +149,9 @@ python3 examples/updates/replicate.py "$base" "$src" "$graphs" "$archive" "$feed
   --source "$label" --minutes 15 --follow --after-tiles /path/to/reload-tiles
 ```
 
-Omit `--follow` to process at most one complete batch or resume an interrupted one. With `--follow` the script checks every 30 seconds when there are too few files and retries temporary network failures. Pass `--index PATH` for a separate index. If the initial tile update used `--bounds`, pass the same value here. The example uses the standard indexed, packed-node street and indoor profile. Its default sort budget is 1,024 MiB. The script prints one JSON timing record per completed batch. Use a single publisher for the source, graph and archive.
+Omit `--follow` to process at most one complete batch or resume an interrupted one. With `--follow` the script checks every 30 seconds when there are too few files and retries temporary network failures. Pass `--index PATH` for a separate index. If the initial tile update used `--bounds`, pass the same value here. The example uses the standard indexed, packed-node street and indoor profile. Its default sort budget is 1,024 MiB per command. Use a single publisher for the source, graph and archive.
+
+Each successful batch prints one JSON timing record. Compare `seconds` with the arrival interval to see whether the publisher is keeping up. This includes downloads, source ingestion, both consumers, checkpoints and the optional tile hook. The `graph_s` and `tiles_s` intervals can overlap. Tile time includes staging and publication and excludes time spent waiting for routing.
 
 The graph and tiles activate separately. [Rustroute follows the graph store](serve.md#graph-updates) and reports the active `source_sequence` at `/health`. The script requires Linux with GNU `cp` and a reflink-capable filesystem for MBTiles. It edits a private clone, syncs it and atomically replaces the published file. This keeps the current archive readable during a long transaction. Mount the containing directory in your tile server so new opens see the new file. Give the publisher exclusive write access. It refuses database sidecars such as a WAL.
 
@@ -160,7 +166,7 @@ docker restart "${MARTIN_CONTAINER:?}" >&2
 curl -fsS --retry 8 --retry-all-errors --retry-delay 1 "${MARTIN_URL:?}/catalog" >/dev/null
 ```
 
-Each consumer acknowledges its own durable output. A failed graph update leaves the source ahead. Restart the same command with the same feed to retrieve and verify those exact files. When only tile publication or the hook failed, rerunning finishes tiles before requesting any more files. The hook must tolerate repeated calls for the same sequence. If a process is killed, check for abandoned `.reroute-*` staging directories beside the archive after stopping the writer.
+Each consumer acknowledges its own durable output. A finished render stays private until the graph is published and acknowledged. If routing fails, the publisher waits for the renderer to exit, discards the staged archive and leaves the published tiles in place. Restart the same command with the same feed to retrieve and verify those exact files. If only rendering, tile publication or the hook failed, the graph stays active and rerunning finishes tiles from the local source store before requesting more files. The hook must tolerate repeated calls for the same sequence. If a process is killed, check for abandoned `.reroute-*` staging directories beside the archive after stopping the writer.
 
 ### Apply a batch manually
 
@@ -194,9 +200,11 @@ On Linux the graph store records the verified file’s device, inode, length and
 
 Publishing with a replication source writes an optional `graph-N.summary` beside each immutable RR file. It stores counts of live shape points, segment usage and policy group examples by road class, cell occupancy and the slots of junctions with barrier tags. The server reads only the graph. The updater requires a matching verified graph, source fingerprint and SHA-256 digest of the summary. A missing, damaged or obsolete cache costs a reconstruction on the next update. Cache files count against the graph budget and follow rollback and collection. The writer skips the cache when there is insufficient space.
 
-A class can lose its lowest numbered way while another class still establishes the policy group’s exact example. The cache keeps a lower bound for such a class until the exact example matters again. A bounded search in geographic and OSM order handles replacements. An inconclusive search, shape compaction, a changed speed ceiling or an unproved component split can still trigger full work on the corresponding tables.
+A class can lose its lowest numbered way while another class still establishes the policy group’s exact example. The cache keeps a lower bound for such a class until the exact example matters again. When a local search misses a replacement, the updater probes up to four wider ranges near the affected segments. It scans the remaining gaps in order until the saved segment counts prove that every missing example has been found.
 
-When a batch renumbers more than 16,384 turn prefixes, the updater locates changed histories in the packed cell boundaries in order. Smaller shifts use individual arc lookups. A cell can have no saved crossings because no public road crosses it or because a route through it exceeded the price format. A check of all outgoing roads in that cell can rule out overflow if none leave it. The saved occupancy counts must confirm complete coverage. Otherwise the updater keeps the full boundary rebuild for that mode.
+The updater keeps up to 65,536 recut segment slots for local repairs. Connectivity counts only edges that changed for the mode being repaired, up to 16,384. A small component can be relabeled locally even when it loses its root. If sparse adjacency exceeds its storage limits, the writer can merge changed rows with the existing ordered arc table in one pass. Large edits, shape compaction, a changed speed ceiling or an unproved component split can still trigger full work on the corresponding tables.
+
+When a batch renumbers more than 16,384 turn prefixes, the updater locates changed histories in the packed cell boundaries in order. Smaller shifts use individual arc lookups. A cell can have no saved crossings because no public road crosses it or because a route through it exceeded the price format. The updater can recover a parent boundary by canceling matching internal entries and exits in its children, including the full turn history. A check of all outgoing roads can rule out overflow if none leave the cell and the saved occupancy counts confirm complete coverage. If neither check suffices, the updater rebuilds boundaries for that mode.
 
 With Linux reflinks the writer clones the previous file and relocates aligned sections as necessary. For a tracked table inherited from the verified revision, it updates the section CRC using differences on edited pages and hashes the appended suffix. A lost mapping, different file identity or failed range clone takes the ordinary comparison and checksum path. After syncing, the writer reads back changed chunks. It validates affected references, old and new adjacency endpoints, arc totals, class and group removals, and the remaining compact tables. If it cannot establish which references were inherited, it checks the full graph. Without reflinks publication verifies every section. Use `reroute validate` for a full checksum scrub including inherited pages.
 
@@ -205,6 +213,8 @@ A shared revision also records which ordered change runs produced its source fin
 ### Snapshot reads
 
 `osm probe`, `osm impact`, shared graph updates and indexed tile updates open the compressed runs and verify their directories under a shared lock. They release the lock before processing records. Open file handles keep that revision readable across publication and compaction. Allow disk space for retired runs until the last reader closes them. They may no longer be visible to the writer’s run budget.
+
+Repeated object and parent lookups on one pinned snapshot share up to 64 MiB of validated change page data, including row offsets and reverse references, with a limit of 1,024 pages. Unindexed runs and pages larger than 1 MiB uncompressed use the streaming reader. A full scan or integrity check still reads the underlying data. Allow for separate caches in each process, temporary decode buffers and the largest individual record.
 
 New runs divide version 2 records into independently compressed gzip members. Each page contains one object kind and closes after 2,048 records or after reaching 256 KiB of uncompressed JSON, whichever comes first. The last record can cross the byte threshold. A checksummed gzip extra field describes the typed ID interval, compressed length and the range of referenced IDs for each child kind. The writer also saves a compact `reroute-pages-*.gz` directory alongside each nonempty run. Keep these files together when copying the store. Existing version 2 readers can still stream the concatenated members.
 

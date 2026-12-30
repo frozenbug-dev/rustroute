@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Publish whole batches of OSM minutes to a shared graph store and live MBTiles."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 from http.client import IncompleteRead
 import json
@@ -23,30 +24,34 @@ def check_archive(archive):
             raise ValueError(f"unexpected sidecar {archive}{suffix}, stop other writers")
 
 
-def publish_tiles(args, sequence):
-    # Keep the published file immutable for readers during the transaction.
-    # Refuse a full archive copy or an incomplete SQLite snapshot.
-    archive = args.archive
+def stage_tiles(args, sequence, candidate):
+    # The graph and the renderer can pin the same immutable source revision.
+    # Only the publisher can expose the private tile transaction to readers.
+    start = time.monotonic()
     bounds = [f"--bounds={args.bounds}"] if args.bounds else []
-    with tempfile.TemporaryDirectory(dir=archive.parent, prefix=".reroute-") as work:
-        candidate = Path(work) / archive.name
-        subprocess.run(["cp", "--reflink=always", "--preserve=mode", "--", archive, candidate],
-                       check=True)
-        subprocess.run([
-            args.bin, "tile", "update", "--osm", args.base, "--index", args.index,
-            "--source-store", args.state, "--sequence", str(sequence),
-            "--streets", "--indoor", "--nodes", "packed", "--sort-budget", str(args.sort_mib),
-            *bounds, "-o", candidate,
-        ], check=True)
-        check_archive(candidate)
-        with candidate.open("rb") as f:
-            os.fsync(f.fileno())
-        os.replace(candidate, archive)
-        parent = os.open(archive.parent, os.O_DIRECTORY)
-        try:
-            os.fsync(parent)
-        finally:
-            os.close(parent)
+    subprocess.run(["cp", "--reflink=always", "--preserve=mode", "--", args.archive, candidate],
+                   check=True)
+    subprocess.run([
+        args.bin, "tile", "update", "--osm", args.base, "--index", args.index,
+        "--source-store", args.state, "--sequence", str(sequence),
+        "--streets", "--indoor", "--nodes", "packed", "--sort-budget", str(args.sort_mib),
+        *bounds, "-o", candidate,
+    ], check=True)
+    check_archive(candidate)
+    with candidate.open("rb") as f:
+        os.fsync(f.fileno())
+    return time.monotonic() - start
+
+
+def publish_tiles(args, sequence, candidate):
+    archive = args.archive
+    check_archive(archive)
+    os.replace(candidate, archive)
+    parent = os.open(archive.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(parent)
+    finally:
+        os.close(parent)
     if args.after_tiles:
         # Hooks must be idempotent. A failed hook leaves the tile checkpoint behind.
         subprocess.run([args.after_tiles, archive, str(sequence)], check=True, stdout=sys.stderr)
@@ -92,22 +97,40 @@ def replicate(args, feed):
             source = ["--source", args.source, "--sequence", str(target)]
             downloaded = time.monotonic()
             osm("apply", *changes, *source)
-            applied = time.monotonic()
-            subprocess.run([*graph, "update", *changes, *source, "--base", args.base,
-                            "--index", args.index, "--source-store", args.state,
-                            "--sort-mib", str(args.sort_mib)], check=True, stdout=subprocess.DEVNULL)
+            update = [*graph, "update", *changes, *source, "--base", args.base,
+                      "--index", args.index, "--source-store", args.state,
+                      "--sort-mib", str(args.sort_mib)]
         else:
-            downloaded = applied = time.monotonic()
-        if checkpoints["routing"] != target:
-            osm("checkpoint", "routing", str(target))
-    routed = time.monotonic()
-    if checkpoints["tiles"] != target:
-        publish_tiles(args, target)
-        osm("checkpoint", "tiles", str(target))
+            downloaded = time.monotonic()
+            update = None
+        applied = time.monotonic()
+
+        # Keep the staging directory and inputs alive until both jobs stop.
+        # A graph failure discards any tile work. A tile failure leaves a
+        # published graph acknowledged and resumes offline from this snapshot.
+        needs_tiles = checkpoints["tiles"] != target
+        with tempfile.TemporaryDirectory(dir=args.archive.parent, prefix=".reroute-") as work, \
+                ThreadPoolExecutor(max_workers=1) as pool:
+            candidate = Path(work) / args.archive.name
+            render = None
+            if needs_tiles and update and not args.serial:
+                render = pool.submit(stage_tiles, args, target, candidate)
+            if update:
+                subprocess.run(update, check=True, stdout=subprocess.DEVNULL)
+            if checkpoints["routing"] != target:
+                osm("checkpoint", "routing", str(target))
+            routed = time.monotonic()
+            tile_seconds = 0.0
+            if needs_tiles:
+                tile_seconds = (render.result() if render else stage_tiles(args, target, candidate))
+                ready = time.monotonic()
+                publish_tiles(args, target, candidate)
+                osm("checkpoint", "tiles", str(target))
+                tile_seconds += time.monotonic() - ready
     end = time.monotonic()
     print(json.dumps(dict(sequence=target, resumed=pending, seconds=round(end - start, 3),
                           fetch_s=round(downloaded - start, 3), apply_s=round(applied - downloaded, 3),
-                          graph_s=round(routed - applied, 3), tiles_s=round(end - routed, 3))), flush=True)
+                          graph_s=round(routed - applied, 3), tiles_s=round(tile_seconds, 3))), flush=True)
     return True
 
 
@@ -123,6 +146,7 @@ def main():
     parser.add_argument("--minutes", type=int, default=15, help="minute files per batch")
     parser.add_argument("--sort-mib", type=int, default=1024)
     parser.add_argument("--after-tiles", help="executable to run with ARCHIVE SEQUENCE before acknowledging tiles")
+    parser.add_argument("--serial", action="store_true", help="finish routing before rendering tiles to limit memory contention")
     parser.add_argument("--follow", action="store_true", help="drain backlogs and wait for complete batches")
     args = parser.parse_args()
     if args.minutes < 1 or args.sort_mib < 1:

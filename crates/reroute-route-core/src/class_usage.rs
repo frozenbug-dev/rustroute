@@ -189,11 +189,7 @@ impl<'a> Retained<'a> {
     // we found every reference even when that street crosses cell boundaries.
     fn nearby(&self, old: &Graph, class: u32, budget: &mut usize) -> Option<Vec<usize>> {
         let start = self.first(class);
-        let count = self
-            .touched
-            .get(&class)
-            .unwrap_or(&self.original.classes[class as usize])
-            .count() as usize;
+        let count = self.remaining(class) as usize;
         let anchor = old
             .way_rows(start)
             .find(|&i| old.segments()[i].class == class)?;
@@ -209,6 +205,13 @@ impl<'a> Retained<'a> {
 
     fn first(&self, class: u32) -> i64 {
         self.original.classes[class as usize].first_way
+    }
+
+    fn remaining(&self, class: u32) -> u32 {
+        self.touched
+            .get(&class)
+            .unwrap_or(&self.original.classes[class as usize])
+            .count()
     }
 
     fn survives(&self, old: &Graph, i: usize, class: u32) -> bool {
@@ -238,6 +241,62 @@ impl<'a> Retained<'a> {
             true
         })
         .filter(move |&i| self.survives(old, i, class))
+    }
+
+    // A recut street may straddle a higher-level cell boundary. Try up to
+    // four wider windows (48 MiB each) around its removed segments. Cover
+    // the gaps in file order only if witnesses are still missing. A segment
+    // must count exactly once, including where two windows would overlap.
+    fn recover_examples(
+        &self,
+        old: &Graph,
+        classes: &mut [Class],
+        groups: &mut [crate::policy_groups::Group],
+        mut missing: BTreeMap<u32, (u32, u32)>,
+    ) -> Option<()> {
+        if missing.is_empty() {
+            return Some(());
+        }
+        let mut probes = Vec::new();
+        let mut gaps = Vec::new();
+        let mut end = 0;
+        let radius = 1 << 19;
+        for &i in self.recut {
+            if i < end || !missing.contains_key(&old.segments()[i].class) {
+                continue;
+            }
+            let start = end.max(i.saturating_sub(radius));
+            gaps.push(end..start);
+            end = (i + radius).min(old.segments().len());
+            probes.push(start..end);
+            if probes.len() == 4 {
+                break;
+            }
+        }
+        gaps.push(end..old.segments().len());
+        for range in probes.into_iter().chain(gaps) {
+            for i in range {
+                let s = &old.segments()[i];
+                if let Some((id, left)) = missing.get_mut(&s.class)
+                    && !s.retired()
+                    && self.recut.binary_search(&i).is_err()
+                {
+                    let c = &mut classes[*id as usize];
+                    c.first_way = c.first_way.min(s.span.way);
+                    *left -= 1;
+                    if *left == 0 {
+                        c.segments = c.count();
+                        let group = &mut groups[c.group as usize - 1];
+                        group.first_way = group.first_way.min(c.first_way);
+                        missing.remove(&s.class);
+                        if missing.is_empty() {
+                            return Some(());
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 
     pub(super) fn plan(
@@ -312,6 +371,7 @@ impl<'a> Retained<'a> {
         // deferred classes on every edit, including when another class moves
         // or vanishes, and never publish an unproved example.
         pending.sort_unstable();
+        let mut missing = BTreeMap::new();
         for (lower, prior, id) in pending {
             let c = &mut classes[id as usize];
             let group = &mut groups[c.group as usize - 1];
@@ -322,19 +382,18 @@ impl<'a> Retained<'a> {
                 .nearby(old, prior, &mut nearby)
                 .and_then(|rows| rows.into_iter().min_by_key(|&i| old.segments()[i].span.way))
                 .or_else(|| self.successors(old, prior, &mut budget).next());
+            c.first_way = inserted.get(&id).copied().unwrap_or(i64::MAX);
             let Some(row) = next else {
-                tracing::info!(
-                    class = prior,
-                    first = lower,
-                    "rebuilding road classes to find next way"
-                );
-                return None;
+                // Only the lowest way ID is missing. Keep the relocation
+                // plan and find the remaining examples together.
+                missing.insert(prior, (id, self.remaining(prior)));
+                continue;
             };
-            let first = old.segments()[row].span.way;
-            c.first_way = first.min(inserted.get(&id).copied().unwrap_or(i64::MAX));
+            c.first_way = c.first_way.min(old.segments()[row].span.way);
             c.segments = c.count();
             group.first_way = group.first_way.min(c.first_way);
         }
+        self.recover_examples(old, &mut classes, &mut groups, missing)?;
         let usage = Usage {
             live_points: self.kept + added_points as u64,
             classes,
@@ -414,7 +473,7 @@ mod tests {
         b
     }
 
-    fn check_splice(old: &Graph, new: &Graph, recut: i64, expected: &[Facts]) {
+    fn check_splice(old: &Graph, new: &Graph, recut: &[i64], expected: &[Facts]) {
         let mut rebuilt = TagStore::default();
         for tags in expected {
             rebuilt.add(tags).unwrap();
@@ -427,7 +486,7 @@ mod tests {
 
         let mut reference = new.segments().to_vec();
         for (s, prior) in reference.iter_mut().zip(old.segments()) {
-            s.group = if prior.span.way == recut {
+            s.group = if recut.contains(&prior.span.way) {
                 0
             } else {
                 prior.group
@@ -438,10 +497,9 @@ mod tests {
             bytemuck::cast_slice::<_, u8>(&groups),
             bytemuck::cast_slice::<_, u8>(&new.groups)
         );
-        assert_eq!(
-            bytemuck::cast_slice::<_, u8>(&reference),
-            bytemuck::cast_slice::<_, u8>(new.segments())
-        );
+        for (i, (a, b)) in reference.iter().zip(new.segments()).enumerate() {
+            assert_eq!(bytemuck::bytes_of(a), bytemuck::bytes_of(b), "segment {i}");
+        }
         let mut bytes = vec![];
         new.data
             .summaries
@@ -479,7 +537,7 @@ mod tests {
         assert_eq!(deleted.way_segments(14).next().unwrap().1.class, 1);
         assert_eq!(deleted.way_segments(15).next().unwrap().1.class, 1);
         let mut expected = vec![classes[3].clone(), classes[1].clone(), classes[2].clone()];
-        check_splice(&old, &deleted, 10, &expected);
+        check_splice(&old, &deleted, &[10], &expected);
 
         // A new name shares a policy with an existing class. The old class
         // still exists, but its previous lowest way was just recut.
@@ -489,15 +547,15 @@ mod tests {
             .splice(&deleted, &HashSet::from([11]), &HashSet::new())
             .unwrap();
         expected.push(fresh);
-        check_splice(&deleted, &edited, 11, &expected);
+        check_splice(&deleted, &edited, &[11], &expected);
     }
 
     #[test]
     fn deferred_class_example_cannot_become_a_group_example_after_another_edit() {
         let classes = [road("a", "30"), road("b", "30"), road("c", "60")];
-        let ways = [(10, 1), (20, 2), (40, 2), (55, 1)]
+        let ways = [(10, 1), (20, 2), (80_040, 2), (55, 1)]
             .into_iter()
-            .chain((100..220).map(|id| (id, 3)));
+            .chain((100..66_100).map(|id| (id, 3)));
         let old = network(&classes, ways).build().unwrap();
 
         // Dropping b's first way leaves the group's lower example on a.
@@ -521,14 +579,36 @@ mod tests {
         assert_eq!(second.groups[0].first_way, 20);
         assert!(second.data.summaries.as_ref().unwrap().classes.classes[2].deferred());
 
-        // Losing that witness forces resolution. The newly inserted b way
-        // wins over the surviving one even though both exceed the old bound.
+        // Losing that witness forces resolution. No b segment was recut in
+        // this batch and its survivor is beyond the OSM probe limit. The
+        // inserted b way must still win when scanning the remaining rows.
         let patch = network(&classes[1..2], std::iter::once((30, 1)));
         let third = patch
             .splice(&second, &HashSet::from([20, 30]), &HashSet::new())
             .unwrap();
         assert_eq!(third.groups[0].first_way, 30);
-        check_splice(&second, &third, 20, &classes);
+        check_splice(&second, &third, &[20, 30], &classes);
+    }
+
+    #[test]
+    fn distant_examples_keep_the_relocation_plan_after_both_probe_budgets_run_out() {
+        let classes = [road("a", "30"), road("b", "40"), road("c", "60")];
+        // The surviving ways lie beyond the street's local range and the
+        // bounded scan in OSM order. Neither order gives a usable shortcut.
+        let ways = [(10, 1), (11, 2)]
+            .into_iter()
+            .chain((12..66_000).map(|id| (id, 3)))
+            .chain([(80_100, 1), (70_500, 1), (71_000, 2)]);
+        let old = network(&classes, ways).build().unwrap();
+        let patch = network(&classes[1..2], std::iter::once((70_250, 1)));
+        let new = patch
+            .splice(&old, &HashSet::from([10, 11, 70_250]), &HashSet::new())
+            .unwrap();
+        // The second survivor wins for a, the inserted way for b. A full
+        // reconstruction also knows these minima but discards the summary.
+        assert_eq!(new.groups[0].first_way, 70_500);
+        assert_eq!(new.groups[1].first_way, 70_250);
+        check_splice(&old, &new, &[10, 11, 70_250], &classes);
     }
 
     #[test]
@@ -548,6 +628,6 @@ mod tests {
             .splice(&old, &HashSet::from([10]), &HashSet::new())
             .unwrap();
         assert_eq!(new.groups[0].contextual, 1);
-        check_splice(&old, &new, 10, &[fresh, b]);
+        check_splice(&old, &new, &[10], &[fresh, b]);
     }
 }

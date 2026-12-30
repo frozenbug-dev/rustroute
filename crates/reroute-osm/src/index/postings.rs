@@ -2,6 +2,7 @@
 use super::{Index, Key, Keys, bucket, cache::Cache, number, unpack};
 use anyhow::Result;
 use flate2::read::DeflateDecoder;
+use rayon::prelude::*;
 use std::io::Read;
 
 pub(super) type Buckets = Cache<{ 4 << 20 }, { 1 << 17 }>;
@@ -36,40 +37,47 @@ impl Index {
             }
             values.clear();
         };
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let pool = super::workers(&mut self.workers, self.packed.is_some())?;
+        let read = super::sparse_reader(&mut self.file);
         let mut pages = self.dir.pages.as_slice();
-        let mut data = Vec::new();
-        while let Some(&next) = pending.first() {
-            let skip = pages.partition_point(|p| p.last < next);
-            let Some((page, tail)) = pages[skip..].split_first() else {
-                break;
-            };
-            pages = tail;
-            while let Some((&id, rest)) = pending.split_first()
-                && id < page.first
-            {
-                finish(id, &mut parents);
-                pending = rest;
-            }
-            if pending.first().is_none_or(|&id| id > page.last) {
-                continue;
-            }
-            let bytes = page.span.read(&mut self.file)?;
-            self.posting_bytes_read += page.span.len;
-            data.clear();
-            DeflateDecoder::new(&bytes[..]).read_to_end(&mut data)?;
-            let mut buf = &data[..];
-            let (mut x, mut y) = (0, 0);
-            while !buf.is_empty() {
-                x += number(&mut buf)? as i64;
-                let d = number(&mut buf)?;
-                y += ((d >> 1) as i64) ^ -((d & 1) as i64);
-                while let Some((&id, rest)) = pending.split_first()
-                    && id < x
-                {
-                    finish(id, &mut parents);
-                    pending = rest;
+        let mut search = pending;
+        // Move two cursors independently. An ID can occur on several pages
+        // or across a batch boundary. The cache sees one ordered stream.
+        let mut matches = std::iter::from_fn(|| {
+            loop {
+                let first = *search.first()?;
+                let skip = pages.partition_point(|p| p.last < first);
+                let (page, tail) = pages[skip..].split_first()?;
+                pages = tail;
+                search = &search[search.partition_point(|&id| id < page.first)..];
+                if search.first().is_some_and(|&id| id <= page.last) {
+                    return Some((page, search));
                 }
-                if pending.first() == Some(&x) {
+            }
+        });
+        loop {
+            let batch: Vec<_> = matches.by_ref().take(32).collect();
+            if batch.is_empty() {
+                break;
+            }
+            self.posting_bytes_read += batch.iter().map(|(p, _)| p.span.len).sum::<u64>();
+            let rows: Vec<_> = pool.install(|| {
+                batch
+                    .into_par_iter()
+                    .map(|(page, ids)| select(&read(&page.span)?, ids))
+                    .collect()
+            });
+            for result in rows {
+                for (x, y) in result? {
+                    while let Some((&id, rest)) = pending.split_first()
+                        && id < x
+                    {
+                        finish(id, &mut parents);
+                        pending = rest;
+                    }
                     visit(unpack(y));
                     // Retain one extra ID to signal overflow to the cache.
                     if parents.len() <= Buckets::MAX_ENTRY {
@@ -83,6 +91,26 @@ impl Index {
         }
         Ok(())
     }
+}
+
+fn select(bytes: &[u8], mut ids: &[i64]) -> Result<Vec<(i64, i64)>> {
+    let mut data = Vec::new();
+    DeflateDecoder::new(bytes).read_to_end(&mut data)?;
+    let mut buf = &data[..];
+    let (mut x, mut y) = (0, 0);
+    let mut rows = Vec::new();
+    while !buf.is_empty() {
+        x += number(&mut buf)? as i64;
+        let d = number(&mut buf)?;
+        y += ((d >> 1) as i64) ^ -((d & 1) as i64);
+        while ids.first().is_some_and(|&id| id < x) {
+            ids = &ids[1..];
+        }
+        if ids.first() == Some(&x) {
+            rows.push((x, y));
+        }
+    }
+    Ok(rows)
 }
 
 #[test]
