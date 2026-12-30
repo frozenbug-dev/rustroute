@@ -53,7 +53,7 @@ reroute tile build --osm data/in/monaco.osm.pbf \
 
 ```sh
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/data:/data" \
-  quay.io/frozenbug/reroute-engine:sha-13b1a45 tile build --osm in/monaco.osm.pbf \
+  quay.io/frozenbug/reroute-engine:sha-0663c82 tile build --osm in/monaco.osm.pbf \
   --min-zoom 12 --max-zoom 14 --format mvt -o out/monaco-local.mbtiles
 ```
 
@@ -88,11 +88,11 @@ reroute tile build --osm data/in/monaco.osm.pbf --indoor-only -o data/out/monaco
 
 ```sh
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/data:/data" \
-  quay.io/frozenbug/reroute-engine:sha-13b1a45 tile build --osm in/monaco.osm.pbf -o out/monaco.pmtiles
+  quay.io/frozenbug/reroute-engine:sha-0663c82 tile build --osm in/monaco.osm.pbf -o out/monaco.pmtiles
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/data:/data" \
-  quay.io/frozenbug/reroute-engine:sha-13b1a45 tile build --osm in/monaco.osm.pbf --streets-only -o out/monaco-streets-only.pmtiles
+  quay.io/frozenbug/reroute-engine:sha-0663c82 tile build --osm in/monaco.osm.pbf --streets-only -o out/monaco-streets-only.pmtiles
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/data:/data" \
-  quay.io/frozenbug/reroute-engine:sha-13b1a45 tile build --osm in/monaco.osm.pbf --indoor-only -o out/monaco-indoor-only.pmtiles
+  quay.io/frozenbug/reroute-engine:sha-0663c82 tile build --osm in/monaco.osm.pbf --indoor-only -o out/monaco-indoor-only.pmtiles
 ```
 
 </Tab>
@@ -121,7 +121,7 @@ reroute tile build --osm data/in/monaco.osm.pbf \
 
 ```sh
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/data:/data" \
-  quay.io/frozenbug/reroute-engine:sha-13b1a45 tile build --osm in/monaco.osm.pbf \
+  quay.io/frozenbug/reroute-engine:sha-0663c82 tile build --osm in/monaco.osm.pbf \
   --streets --indoor -o out/monaco-all.pmtiles
 ```
 
@@ -134,4 +134,4 @@ Either flag also works alone. A combined build raises the maximum zoom to 15 and
 
 For static archives, [update reroute](/tiles/setup) on the build host and keep your existing basemap inputs. For a rendering change confined to lane markings, rerun the standalone street command. An OSM road edit can affect both the basemap and the detailed street geometry.
 
-After replacing archives, have Martin reopen them and refresh any tile caches. Check the [catalogue and metadata](/tiles/inspect#check-the-live-source), then request a tile affected by the change. Indexed standalone metadata in the `sha-13b1a45` image can list basemap layers absent from the actual tiles. [Inspect the payloads](/tiles/inspect#inspect-a-local-archive) to confirm the layer set.
+After replacing archives, have Martin reopen them and refresh any tile caches. Check the [catalogue and metadata](/tiles/inspect#check-the-live-source), then request a tile affected by the change. Indexed standalone metadata in the `sha-0663c82` image can list basemap layers absent from the actual tiles. [Inspect the payloads](/tiles/inspect#inspect-a-local-archive) to confirm the layer set.

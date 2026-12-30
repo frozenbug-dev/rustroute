@@ -41,7 +41,7 @@ reroute tile build --osm data/in/monaco.osm.pbf -o data/out/monaco.pmtiles
 
 ```sh
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/data:/data" \
-  quay.io/frozenbug/reroute-engine:sha-13b1a45 tile build --osm in/monaco.osm.pbf -o out/monaco.pmtiles
+  quay.io/frozenbug/reroute-engine:sha-0663c82 tile build --osm in/monaco.osm.pbf -o out/monaco.pmtiles
 ```
 
 </Tab>
@@ -96,9 +96,9 @@ reroute tile inspect data/out/region.pmtiles
 
 ```sh
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/data:/data" \
-  quay.io/frozenbug/reroute-engine:sha-13b1a45 tile build --osm in/region.osm.pbf -o out/region.pmtiles
+  quay.io/frozenbug/reroute-engine:sha-0663c82 tile build --osm in/region.osm.pbf -o out/region.pmtiles
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/data:/data" \
-  quay.io/frozenbug/reroute-engine:sha-13b1a45 tile inspect out/region.pmtiles
+  quay.io/frozenbug/reroute-engine:sha-0663c82 tile inspect out/region.pmtiles
 ```
 
 </Tab>
@@ -132,7 +132,7 @@ reroute tile build --osm data/in/monaco.osm.pbf \
 
 ```sh
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/data:/data" \
-  quay.io/frozenbug/reroute-engine:sha-13b1a45 tile build --osm in/monaco.osm.pbf \
+  quay.io/frozenbug/reroute-engine:sha-0663c82 tile build --osm in/monaco.osm.pbf \
   --tmp-dir tmp --sort-budget 512 --progress 15 -o out/monaco.pmtiles
 ```
 
@@ -160,7 +160,7 @@ reroute tile build --help
 
 ```sh
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/data:/data" \
-  quay.io/frozenbug/reroute-engine:sha-13b1a45 tile build --help
+  quay.io/frozenbug/reroute-engine:sha-0663c82 tile build --help
 ```
 
 </Tab>

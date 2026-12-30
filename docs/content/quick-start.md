@@ -20,7 +20,7 @@ The container mounts the local `data/` directory at `/data`, so the output graph
 
 ```sh
 docker run --rm -v "$PWD/data:/data" --user "$(id -u):$(id -g)" \
-  quay.io/frozenbug/reroute-engine:sha-13b1a45 build in/monaco.osm.pbf -o out/monaco.rr
+  quay.io/frozenbug/reroute-engine:sha-0663c82 build in/monaco.osm.pbf -o out/monaco.rr
 ```
 
 ## 3. Start the server
@@ -31,7 +31,7 @@ One graph supports all three travel modes and remains available across requests.
 docker run --rm --name monaco-router \
   -p 127.0.0.1:8091:8091 -p 127.0.0.1:8090:8090 \
   -v "$PWD/data:/data" \
-  quay.io/frozenbug/reroute-engine:sha-13b1a45 serve out/monaco.rr --listen 0.0.0.0:8091
+  quay.io/frozenbug/reroute-engine:sha-0663c82 serve out/monaco.rr --listen 0.0.0.0:8091
 ```
 
 With the server running in the first terminal, check for `"status": "ok"` in the second.

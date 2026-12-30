@@ -31,7 +31,7 @@ reroute serve data/out/region.rr --listen 127.0.0.1:8091
 
 ```sh
 docker run --rm -p 127.0.0.1:8091:8091 -v "$PWD/data:/data" \
-  quay.io/frozenbug/reroute-engine:sha-13b1a45 serve out/region.rr --listen 0.0.0.0:8091
+  quay.io/frozenbug/reroute-engine:sha-0663c82 serve out/region.rr --listen 0.0.0.0:8091
 ```
 
 Check the graph name and `source_sha256` in [server health](http://localhost:8091/health) if [requests](/reference) still use old map data.

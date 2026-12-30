@@ -38,7 +38,7 @@ You need Docker and an OSM extract in `.osm.pbf` format. [Geofabrik](https://dow
 
 ```sh
 # 1. Pull the engine and download an extract
-image=quay.io/frozenbug/reroute-engine:sha-13b1a45
+image=quay.io/frozenbug/reroute-engine:sha-0663c82
 docker pull "$image"
 mkdir -p data/in data/out
 curl -fL -o data/in/monaco.osm.pbf https://download.geofabrik.de/europe/monaco-latest.osm.pbf
@@ -68,7 +68,7 @@ Coordinates are always `[longitude, latitude]`. The server image runs from `/dat
 | `quay.io/frozenbug/reroute-engine` | The `reroute` binary supports all [commands](#command-line) for graphs, vector tiles and OSM updates |
 | `quay.io/frozenbug/reroute-viewer` | The [route viewer](#see-routes-on-a-map) on Node (about 190 MB), configured with environment variables when it starts |
 
-Both images target `linux/amd64` and `linux/arm64`. The engine examples pin `sha-13b1a45` so graph builds, queries and updates use the same binary. A manually dispatched branch build publishes its own `sha-<commit>` tag. The `latest` tag follows `main`, and versioned releases get tags such as `1.2.3`, `1.2` and `1`.
+Both images target `linux/amd64` and `linux/arm64`. The engine examples pin `sha-0663c82` so graph builds, queries and updates use the same binary. A manually dispatched branch build publishes its own `sha-<commit>` tag. The `latest` tag follows `main`, and versioned releases get tags such as `1.2.3`, `1.2` and `1`.
 
 The engine image contains the static `reroute` executable. For automatic [OSM replication](docs/content/replication.md), run the Python publisher on the host. The guide includes a Docker wrapper for its `--bin` option.
 
@@ -76,7 +76,7 @@ To build locally from this checkout, run `docker buildx build --load -t reroute:
 
 ## Docker Compose
 
-[examples/docker/compose.yaml](examples/docker/compose.yaml) builds the graph and keeps the server and the [route viewer](#see-routes-on-a-map) running. Copy it into a folder that has `data/in/<region>.osm.pbf`. The example tracks `latest` for both images. For the branch build, replace `reroute-engine:latest` with `reroute-engine:sha-13b1a45` in both the `graph` and `rustroute` services.
+[examples/docker/compose.yaml](examples/docker/compose.yaml) builds the graph and keeps the server and the [route viewer](#see-routes-on-a-map) running. Copy it into a folder that has `data/in/<region>.osm.pbf`. The example tracks `latest` for both images. For the branch build, replace `reroute-engine:latest` with `reroute-engine:sha-0663c82` in both the `graph` and `rustroute` services.
 
 ```sh
 docker compose run --rm graph        # build data/out/monaco.rr
@@ -183,7 +183,7 @@ A warm city route takes about 5–12 ms. See [serving](docs/serve.md) for worker
 Everything the server does is also available from the command line, which reads and writes the same JSON. Use the Docker image as the binary, or build it from source with Rust (see [Development](#development)):
 
 ```sh
-alias reroute='docker run --rm -v "$PWD:/data" --user "$(id -u):$(id -g)" quay.io/frozenbug/reroute-engine:sha-13b1a45'
+alias reroute='docker run --rm -v "$PWD:/data" --user "$(id -u):$(id -g)" quay.io/frozenbug/reroute-engine:sha-0663c82'
 reroute route data/out/monaco.rr --mode bike --from 7.4212,43.7379 --to 7.4281,43.7412 --connected
 ```
 
@@ -269,7 +269,7 @@ Next to a server in the same Docker network (this is what the [Compose example](
 ```sh
 docker network create rustroute
 docker run -d --name rustroute --network rustroute -p 8091:8091 -v "$PWD/data:/data" \
-  quay.io/frozenbug/reroute-engine:sha-13b1a45 serve out/monaco.rr --listen 0.0.0.0:8091
+  quay.io/frozenbug/reroute-engine:sha-0663c82 serve out/monaco.rr --listen 0.0.0.0:8091
 docker run -d --name viewer --network rustroute -p 8090:8090 -v viewer-reports:/data \
   -e RUSTROUTE_SERVE=http://rustroute:8091 -e RUSTROUTE_PUBLIC_API=http://localhost:8091 \
   -e RUSTROUTE_BASE=positron quay.io/frozenbug/reroute-viewer

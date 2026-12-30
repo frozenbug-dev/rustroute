@@ -14,7 +14,7 @@ You only need to clone the repository to build the CLI or test your map in the b
 ```sh
 git clone https://github.com/frozenbug-dev/rustroute.git
 cd rustroute
-git switch --detach 13b1a45
+git switch --detach 0663c82
 ```
 
 Create the data directories in your working folder.
@@ -46,8 +46,8 @@ To update, pull the latest source and rerun the install command.
 Start Docker and pull the Linux image for amd64 or arm64. The image includes reroute, so you can skip installing Rust.
 
 ```sh
-docker pull quay.io/frozenbug/reroute-engine:sha-13b1a45
-docker run --rm quay.io/frozenbug/reroute-engine:sha-13b1a45 --version
+docker pull quay.io/frozenbug/reroute-engine:sha-0663c82
+docker run --rm quay.io/frozenbug/reroute-engine:sha-0663c82 --version
 ```
 
 The examples mount `$PWD/data` at `/data`, the container’s working directory. A path like `in/monaco.osm.pbf` inside Docker means `data/in/monaco.osm.pbf` on your machine. The `--user` option keeps output files owned by your account on Linux.

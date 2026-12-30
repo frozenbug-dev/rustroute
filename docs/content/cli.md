@@ -24,8 +24,8 @@ The Quay image contains the static `reroute` binary for Linux on amd64 and arm64
 This alias mounts the working directory at `/data` for file-based commands. Use [separate port mappings](/serve#make-the-graph-available) for the HTTP server and a [host wrapper](/replication#follow-the-minute-feed) for the Python publisher.
 
 ```sh
-docker pull quay.io/frozenbug/reroute-engine:sha-13b1a45
-alias reroute='docker run --rm -v "$PWD:/data" --user "$(id -u):$(id -g)" quay.io/frozenbug/reroute-engine:sha-13b1a45'
+docker pull quay.io/frozenbug/reroute-engine:sha-0663c82
+alias reroute='docker run --rm -v "$PWD:/data" --user "$(id -u):$(id -g)" quay.io/frozenbug/reroute-engine:sha-0663c82'
 reroute --version
 reroute route data/out/monaco.rr --mode walk --from 7.4212,43.7379 --to 7.4281,43.7412 --steps
 ```
@@ -37,7 +37,7 @@ The [source repository](https://github.com/frozenbug-dev/rustroute) is named `ru
 ```sh
 git clone https://github.com/frozenbug-dev/rustroute.git
 cd rustroute
-git switch --detach 13b1a45
+git switch --detach 0663c82
 ```
 
 To build the same revision locally for the host architecture, run `docker buildx build --load -t reroute:local .` here and substitute `reroute:local` for the Quay image in the examples.

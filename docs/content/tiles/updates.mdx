@@ -39,7 +39,7 @@ The store keeps the current and previous revisions. A lagging checkpoint blocks 
 
 Each database commits separately. Readers can see a mix of revisions during the refresh. To switch all three together, update private copies, have a new Martin instance open the complete set and switch traffic before acknowledging `tiles`. In that case run the checkpoint command separately after the switch.
 
-In the `sha-13b1a45` image, indexed standalone archives also list the 36 basemap layers in their metadata. Their tile payloads contain only the selected detail layers. Use [`reroute tile inspect`](/tiles/inspect) to check the actual layers when configuring the style.
+In the `sha-0663c82` image, indexed standalone archives also list the 36 basemap layers in their metadata. Their tile payloads contain only the selected detail layers. Use [`reroute tile inspect`](/tiles/inspect) to check the actual layers when configuring the style.
 
 ## Read only the affected regions
 
@@ -61,7 +61,7 @@ With `--source-store`, the updater compares the archived and requested revisions
 
 Older chunked overlays remain readable. The first changed update converts them in the tile transaction and needs scratch space for one compressed revision. An unchanged update leaves the old format intact. Existing archives with a single compressed JSON map remain readable. That legacy map still needs memory until the first changed update replaces it. Use the new updater for subsequent edits. Ordinary MBTiles readers are unaffected.
 
-If you started from a PBF and a separate index, you can [pack the source](https://github.com/frozenbug-dev/rustroute/blob/13b1a45/docs/reroute-engine.md#pack-the-source-for-offline-updates) after the first render and pass the resulting object file to `--osm` alongside the original `--index`. Indexed refreshes then run without access to the PBF. An ingested directory already contains packed objects. To reduce scattered reads on an older packed source, use `osm pack` again with the old object file as input and a new output path. Keep the existing archive and source store.
+If you started from a PBF and a separate index, you can [pack the source](https://github.com/frozenbug-dev/rustroute/blob/0663c82/docs/reroute-engine.md#pack-the-source-for-offline-updates) after the first render and pass the resulting object file to `--osm` alongside the original `--index`. Indexed refreshes then run without access to the PBF. An ingested directory already contains packed objects. To reduce scattered reads on an older packed source, use `osm pack` again with the old object file as input and a new output path. Keep the existing archive and source store.
 
 With `--changes`, include **all changes since the base PBF** on each refresh. With `--source-store`, the chosen revision supplies the cumulative changes. Omitting both options restores the base extract. Changing the indexed base, switching between update modes or changing rendering options requires a new archive.
 

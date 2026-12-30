@@ -51,12 +51,12 @@ reroute tile update --osm "$base" --index "$idx" --source-store "$src" \
 
 ## Follow the minute feed
 
-Run the [publisher](https://github.com/frozenbug-dev/rustroute/blob/13b1a45/examples/updates/replicate.py) from a matching source checkout on Linux. It uses Python 3, GNU `cp` and a filesystem supporting reflinks for the archive. Keep `catch_up.py` beside `replicate.py`. Use a single writer for these stores and the archive.
+Run the [publisher](https://github.com/frozenbug-dev/rustroute/blob/0663c82/examples/updates/replicate.py) from a matching source checkout on Linux. It uses Python 3, GNU `cp` and a filesystem supporting reflinks for the archive. Keep `catch_up.py` beside `replicate.py`. Use a single writer for these stores and the archive.
 
 With a native build, set `engine=target/release/reroute`. With Docker, run Python on the host. The engine image contains just the static executable. The publisher needs an executable path for `--bin`, so use a wrapper that preserves absolute paths to the temporary files as well as relative paths. Keep the inputs and outputs under the mounted directory.
 
 ```sh
-export REROUTE_IMAGE=quay.io/frozenbug/reroute-engine:sha-13b1a45
+export REROUTE_IMAGE=quay.io/frozenbug/reroute-engine:sha-0663c82
 cat >reroute-docker <<'SH'
 #!/bin/sh
 set -eu
@@ -100,7 +100,7 @@ In another terminal, run `reroute serve --graph-store data/out/graphs` with the 
 
 ```sh
 docker run --rm --user "$(id -u):$(id -g)" -p 127.0.0.1:8091:8091 \
-  -v "$PWD/data:/data" quay.io/frozenbug/reroute-engine:sha-13b1a45 \
+  -v "$PWD/data:/data" quay.io/frozenbug/reroute-engine:sha-0663c82 \
   serve --graph-store out/graphs --listen 0.0.0.0:8091
 ```
 
