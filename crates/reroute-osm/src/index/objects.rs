@@ -1,18 +1,20 @@
-//! Immutable companion to the reverse index. Each compressed page shares a PBF
-//! block's ID ranges, so the existing directory also locates packed objects.
-use super::{Block, Index, Span, append, number, pack, unpack, varint};
+//! Immutable companion to the reverse index. Preserve PBF block boundaries for
+//! scans, but compress smaller ID ranges independently for sparse updates.
+mod pages;
+use super::{Index, append, number, pack, unpack, varint};
 use crate::{Key, Keys, Kind, Object, key, owned};
 use anyhow::{Context, Result, ensure};
-use flate2::{Compression, read::DeflateDecoder, write::DeflateEncoder};
+use flate2::read::DeflateDecoder;
 use osmpbf::BlobReader;
+use pages::{Encoded, MAGIC};
+pub(super) use pages::{Header, open};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, Write};
 use std::path::Path;
 use tempfile::NamedTempFile;
 
-const MAGIC: &[u8; 8] = b"RROSM002";
 const PAGE_LIMIT: u64 = 128 << 20;
 
 fn delta(value: i64, last: &mut i64, buf: &mut Vec<u8>) {
@@ -36,7 +38,7 @@ fn take<'a>(buf: &mut &'a [u8]) -> Result<&'a str> {
     Ok(std::str::from_utf8(s)?)
 }
 
-fn encode(bytes: &[u8]) -> Result<Vec<u8>> {
+fn encode(bytes: &[u8]) -> Result<Encoded> {
     let block = BlobReader::new(bytes)
         .next()
         .context("missing block")??
@@ -44,61 +46,71 @@ fn encode(bytes: &[u8]) -> Result<Vec<u8>> {
     encode_block(&block)
 }
 
-fn encode_block(block: &osmpbf::PrimitiveBlock) -> Result<Vec<u8>> {
-    let mut geometry = Vec::new();
-    let mut raw = Vec::new();
-    let (mut id, mut lat, mut lon, mut node) = (0, 0, 0, 0);
-    for e in block.elements() {
-        let k = key(&e);
-        let o = owned(&e)?;
-        delta(pack(k)?, &mut id, &mut raw);
-        varint(o.version.map_or(0, |v| u64::from(v as u32) + 1), &mut raw);
+#[derive(Debug, Default)]
+struct Encoder {
+    raw: Vec<u8>,
+    geometry: Vec<u8>,
+    id: i64,
+    lat: i64,
+    lon: i64,
+    node: i64,
+}
+
+impl Encoder {
+    fn push(&mut self, k: Key, o: &Object) -> Result<()> {
+        let raw = &mut self.raw;
+        let geometry = &mut self.geometry;
+        delta(pack(k)?, &mut self.id, raw);
+        varint(o.version.map_or(0, |v| u64::from(v as u32) + 1), raw);
         match k.0 {
             Kind::Node => {
-                delta(i64::from(o.lat), &mut lat, &mut geometry);
-                delta(i64::from(o.lon), &mut lon, &mut geometry);
+                delta(i64::from(o.lat), &mut self.lat, geometry);
+                delta(i64::from(o.lon), &mut self.lon, geometry);
                 if let Some([a, b]) = o.precise_lat_lon {
                     raw.push(1);
-                    varint(a as u64, &mut raw);
-                    varint(b as u64, &mut raw);
+                    varint(a as u64, raw);
+                    varint(b as u64, raw);
                 } else {
                     raw.push(0);
                 }
             }
             Kind::Way => {
-                varint(o.refs.len() as u64, &mut raw);
-                for n in o.refs {
-                    delta(n, &mut node, &mut geometry);
+                varint(o.refs.len() as u64, raw);
+                for &n in &o.refs {
+                    delta(n, &mut self.node, geometry);
                 }
             }
             Kind::Relation => {
-                varint(o.members.len() as u64, &mut raw);
-                for (role, kind, member) in o.members {
-                    string(&role, &mut raw);
-                    string(&kind, &mut raw);
-                    varint(member as u64, &mut raw);
+                varint(o.members.len() as u64, raw);
+                for (role, kind, member) in &o.members {
+                    string(role, raw);
+                    string(kind, raw);
+                    varint(*member as u64, raw);
                 }
             }
         }
-        varint(o.tags.len() as u64, &mut raw);
-        for (k, v) in o.tags {
-            string(&k, &mut raw);
-            string(&v, &mut raw);
+        varint(o.tags.len() as u64, raw);
+        for (k, v) in &o.tags {
+            string(k, raw);
+            string(v, raw);
         }
-        ensure!(
-            (raw.len() + geometry.len() + 4) as u64 <= PAGE_LIMIT,
-            "oversized object page"
-        );
+        Ok(())
     }
-    let mut out = DeflateEncoder::new(Vec::new(), Compression::new(4));
-    out.write_all(&(raw.len() as u32).to_le_bytes())?;
-    out.write_all(&raw)?;
-    out.write_all(&geometry)?;
-    Ok(out.finish()?)
+
+    fn len(&self) -> usize {
+        4 + self.raw.len() + self.geometry.len()
+    }
+
+    fn write(&self, out: &mut impl Write) -> Result<()> {
+        out.write_all(&(self.raw.len() as u32).to_le_bytes())?;
+        out.write_all(&self.raw)?;
+        out.write_all(&self.geometry)?;
+        Ok(())
+    }
 }
 
-pub(super) fn select(bytes: &[u8], keys: Option<&Keys>) -> Result<Vec<(Key, Object)>> {
-    select_raw(&inflate(bytes)?, keys)
+fn encode_block(block: &osmpbf::PrimitiveBlock) -> Result<Encoded> {
+    Encoded::from_rows(block.elements().map(|e| Ok((key(&e), owned(&e)?))))
 }
 
 pub(super) fn inflate(bytes: &[u8]) -> Result<Vec<u8>> {
@@ -198,19 +210,20 @@ impl Writer {
         }
         Ok(())
     }
-    fn append(&mut self, page: &[u8]) -> Result<()> {
-        let span = append(&mut self.file, page)?;
+    fn append(&mut self, page: &Encoded) -> Result<()> {
+        let span = append(&mut self.file, &page.bytes)?;
         self.rows
             .extend_from_slice(&u32::try_from(span.len)?.to_le_bytes());
         self.rows.extend_from_slice(&span.crc.to_le_bytes());
+        page.directory(&mut self.rows)?;
         Ok(())
     }
     pub(super) fn finish(mut self, source: &str) -> Result<u64> {
         self.flush()?;
         let mut directory = source.as_bytes().to_vec();
-        directory.extend_from_slice(&serde_json::to_vec(
-            &self.bounds.map(|b| b.map(f64::to_bits)),
-        )?);
+        let bounds = serde_json::to_vec(&self.bounds.map(|b| b.map(f64::to_bits)))?;
+        directory.extend_from_slice(&u16::try_from(bounds.len())?.to_le_bytes());
+        directory.extend_from_slice(&bounds);
         directory.extend_from_slice(&self.rows);
         let footer = append(&mut self.file, &directory)?;
         self.file.write_all(&footer.len.to_le_bytes())?;
@@ -229,7 +242,7 @@ impl Index {
         map: impl Fn(u64, Vec<(Key, Object)>) -> Result<R> + Sync,
         mut visit: impl FnMut(R) -> Result<()>,
     ) -> Result<()> {
-        ensure!(self.packed(), "expected packed objects");
+        let header = self.packed.as_ref().context("expected packed objects")?;
         let mut blocks = self.dir.blocks.iter().filter(|b| {
             kinds.iter().any(|&kind| {
                 let (lo, hi) = b.ranges[kind as usize];
@@ -240,43 +253,70 @@ impl Index {
             let input = blocks
                 .by_ref()
                 .take(16)
-                .map(|b| Ok((b.span.offset + b.span.len, b.span.read(&mut self.base)?)))
+                .map(|b| Ok((&b.span, b.span.read(&mut self.base)?)))
                 .collect::<Result<Vec<_>>>()?;
             if input.is_empty() {
                 return Ok(());
             }
             let output: Vec<_> = input
                 .into_par_iter()
-                .map(|(end, bytes)| map(end, select(&bytes, None)?))
+                .map(|(span, bytes)| map(span.offset + span.len, header.decode(span, &bytes)?))
                 .collect();
             for page in output {
                 visit(page?)?;
             }
         }
     }
-    /// Convert a verified base to compressed object pages, retaining the existing index.
+    /// Pack a PBF or repack an immutable object source, retaining its existing index.
     pub fn pack_objects(pbf: &Path, index: &Path, target: &Path) -> Result<u64> {
         let mut idx = Self::open(pbf, index)?;
-        ensure!(!idx.packed(), "expected original PBF");
+
         let parent = target
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let tmp = NamedTempFile::new_in(parent)?;
         let mut writer = Writer::new(tmp.as_file().try_clone()?)?;
+        if let Some(header) = &idx.packed {
+            writer.bounds = header.bounds;
+            for batch in idx.dir.blocks.chunks(8) {
+                let input = batch
+                    .iter()
+                    .map(|b| Ok((&b.span, b.span.read(&mut idx.base)?)))
+                    .collect::<Result<Vec<_>>>()?;
+                let output: Vec<_> = input
+                    .into_par_iter()
+                    .map(|(span, bytes)| {
+                        Encoded::from_rows(header.decode(span, &bytes)?.into_iter().map(Ok))
+                    })
+                    .collect();
+                for page in output {
+                    writer.append(&page?)?;
+                }
+            }
+        } else {
+            idx.pack_pbf(pbf, &mut writer)?;
+        }
+        let size = writer.finish(idx.source())?;
+        tmp.persist_noclobber(target)?;
+        File::open(parent)?.sync_all()?;
+        Ok(size)
+    }
+
+    fn pack_pbf(&mut self, pbf: &Path, writer: &mut Writer) -> Result<()> {
         writer.bounds = crate::pbf::header_bounds(pbf)?;
         let mut digest = Sha256::new();
-        let header = idx
+        let header = self
             .dir
             .blocks
             .first()
-            .map_or(idx.dir.bytes, |b| b.span.offset);
-        idx.base.rewind()?;
-        std::io::copy(&mut (&mut idx.base).take(header), &mut digest)?;
-        for batch in idx.dir.blocks.chunks(32) {
+            .map_or(self.dir.bytes, |b| b.span.offset);
+        self.base.rewind()?;
+        std::io::copy(&mut (&mut self.base).take(header), &mut digest)?;
+        for batch in self.dir.blocks.chunks(32) {
             let mut input = Vec::new();
             for block in batch {
-                let bytes = block.span.read(&mut idx.base)?;
+                let bytes = block.span.read(&mut self.base)?;
                 digest.update(&bytes);
                 input.push(bytes);
             }
@@ -286,63 +326,36 @@ impl Index {
             }
         }
         ensure!(
-            format!("{:x}", digest.finalize()) == idx.dir.source,
+            format!("{:x}", digest.finalize()) == self.dir.source,
             "source checksum mismatch"
         );
-        let size = writer.finish(idx.source())?;
-        tmp.persist_noclobber(target)?;
-        File::open(parent)?.sync_all()?;
-        Ok(size)
+        Ok(())
     }
 }
 
-#[derive(Debug)]
-pub(super) struct Header {
-    pub(super) bounds: Option<[f64; 4]>,
-}
+/// Keep only selected base rows once the much larger pages leave the decoded
+/// cache. Old and new snapshots can share them because overlays are resolved
+/// before this lookup. Each row is a self-contained, uncompressed object page.
+#[derive(Debug, Default)]
+pub(super) struct Records(super::cache::Cache<{ 16 << 20 }, { 1 << 18 }>);
 
-pub(super) fn open(file: &mut File, source: &str, blocks: &mut [Block]) -> Result<Option<Header>> {
-    let mut magic = [0; 8];
-    file.read_exact(&mut magic)?;
-    if &magic != MAGIC {
-        return Ok(None);
-    }
-    let end = file.seek(SeekFrom::End(-12))?;
-    let mut trailer = [0; 12];
-    file.read_exact(&mut trailer)?;
-    let len = u64::from_le_bytes(trailer[..8].try_into()?);
-    ensure!(
-        (blocks.len() as u64 * 8 + 68..=blocks.len() as u64 * 8 + 512).contains(&len),
-        "invalid object directory"
-    );
-    let footer = Span {
-        offset: end.checked_sub(len).context("short object file")?,
-        len,
-        crc: u32::from_le_bytes(trailer[8..].try_into()?),
-    };
-    let dir = footer.read(file)?;
-    let meta = dir
-        .strip_prefix(source.as_bytes())
-        .context("object store and index have different sources")?;
-    let n = meta
-        .len()
-        .checked_sub(blocks.len() * 8)
-        .context("missing object offsets")?;
-    let (bounds, rows) = meta.split_at(n);
-    let mut offset = 8;
-    for (block, row) in blocks.iter_mut().zip(rows.as_chunks::<8>().0) {
-        let len = u64::from(u32::from_le_bytes(row[..4].try_into()?));
-        ensure!(len <= PAGE_LIMIT * 2, "oversized compressed page");
-        block.span = Span {
-            offset,
-            len,
-            crc: u32::from_le_bytes(row[4..].try_into()?),
+impl Records {
+    pub(super) fn get(&self, key: Key) -> Result<Option<Object>> {
+        let Some(row) = pack(key).ok().and_then(|id| self.0.get(id)) else {
+            return Ok(None);
         };
-        offset += len;
+        let (_, object) = select_raw(row, None)?
+            .pop()
+            .context("missing cached object")?;
+        Ok(Some(object))
     }
-    ensure!(offset == footer.offset, "invalid object offsets");
-    let bits: Option<[u64; 4]> = serde_json::from_slice(bounds)?;
-    Ok(Some(Header {
-        bounds: bits.map(|b| b.map(f64::from_bits)),
-    }))
+
+    pub(super) fn insert(&mut self, key: Key, object: &Object) -> Result<()> {
+        let mut row = Encoder::default();
+        row.push(key, object)?;
+        if let Some(mut space) = self.0.insert(pack(key)?, row.len()) {
+            row.write(&mut space)?;
+        }
+        Ok(())
+    }
 }

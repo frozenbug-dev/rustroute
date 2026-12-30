@@ -25,7 +25,7 @@ With `--source-store`, the updater compares the archived and requested revisions
 
 Older chunked overlays remain readable. The first changed update converts them in the tile transaction and needs scratch space for one compressed revision. An unchanged update leaves the old format intact. Existing archives with a single compressed JSON map remain readable. That legacy map still needs memory until the first changed update replaces it. Use the new updater for subsequent edits. Ordinary MBTiles readers are unaffected.
 
-After initialization, you can [pack the source](https://github.com/frozenbug-dev/reroute-engine/blob/main/docs/reroute-engine.md#pack-the-source-for-offline-updates) and pass the resulting object file to `--osm` alongside the original `--index`. Indexed refreshes then run without access to the PBF.
+After initialization, you can [pack the source](https://github.com/frozenbug-dev/reroute-engine/blob/main/docs/reroute-engine.md#pack-the-source-for-offline-updates) and pass the resulting object file to `--osm` alongside the original `--index`. Indexed refreshes then run without access to the PBF. To reduce scattered reads on an older packed source, use `osm pack` again with the old object file as input and a new output path. Keep the existing archive and source store.
 
 Include **all changes since the base PBF** on each refresh. An identical overlay skips PBF data blocks. Running without any changes restores the base extract. Changing the base PBF, switching between update modes or changing rendering options requires a new archive.
 
@@ -79,7 +79,9 @@ With `--index`, new OSM-only archives record extra contributor IDs during the fi
 
 Street dependencies include roads within the rendering buffer, signals, crossings and areas. The updater looks up connected ways, follows raised sections and turn pockets, and loads lane connectivity relations. Indoor dependencies include building outlines even when no indoor feature was present during initialization. A change to a room or door can update a building on another tile. The archive retains source IDs for these layers so the renderer can repeat the spatial join.
 
-The updater processes up to 64 dirty tiles together and commits the whole change in one transaction. This limits how many tile contributor lists are rendered at once. Memory still grows with the changed objects and connected features. A long road or an edit in a dense city can require many scattered reads. The dependency lists also increase the size of the archive.
+The updater processes up to 64 dirty tiles together and commits the whole change in one transaction. It visits each junction once per street expansion and skips ways already checked. Bounded caches let the old and new snapshots reuse packed objects and parent lists. Memory still grows with the changed objects and connected features. A long road or an edit in a dense city can require many scattered reads. The dependency lists also increase the size of the archive.
+
+The `indexed tile update` log reports compressed source bytes fetched as `bytes` and reverse index reads as `posting_bytes`. These counts exclude directory reads and hits in the updater’s caches. They include reads served by the operating system’s file cache. With packed sources, `blocks` counts page reads. A smaller page can reduce total bytes even when the page count rises.
 
 **Existing detailed archives** with group fingerprints continue to use the scan path. To switch, initialize a separate output file from the desired snapshot with the command above. Verify the replacement before retiring the original. Ordinary MBTiles readers need no changes.
 

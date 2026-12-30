@@ -1,10 +1,12 @@
+mod cache;
 mod objects;
+mod postings;
 use super::{
     Key, Keys, Kind, Objects, key, owned,
     spill::{Sort, SpillStats},
 };
 use anyhow::{Context, Result, ensure};
-use flate2::{Compression, read::DeflateDecoder, write::DeflateEncoder};
+use flate2::{Compression, write::DeflateEncoder};
 use osmpbf::{BlobReader, Element};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -22,7 +24,7 @@ use tempfile::NamedTempFile;
 const PAGE: usize = 8192;
 const MAGIC: &[u8; 8] = b"REROUT01";
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Span {
     offset: u64,
     len: u64,
@@ -113,8 +115,12 @@ pub struct Index {
     file: File,
     pub bytes_read: u64,
     pub blocks_read: u64,
+    /// Compressed bytes read from the reverse membership index, excluding its directory.
+    pub posting_bytes_read: u64,
+    postings: postings::Buckets,
     cache: VecDeque<(u64, osmpbf::PrimitiveBlock)>,
     decoded: Decoded,
+    records: objects::Records,
 }
 
 /// Inflated object streams avoid re-reading shared geometry during dependency
@@ -500,8 +506,11 @@ impl Index {
             file,
             bytes_read: 0,
             blocks_read: 0,
+            posting_bytes_read: 0,
+            postings: cache::Cache::default(),
             cache: VecDeque::new(),
             decoded: Decoded::default(),
+            records: objects::Records::default(),
         })
     }
     /// Whether reads use packed object pages instead of PBF blobs.
@@ -524,9 +533,13 @@ impl Index {
     }
     pub fn verify(&mut self) -> Result<()> {
         self.decoded = Decoded::default();
-        if self.packed() {
+        self.records = objects::Records::default();
+        self.cache.clear();
+        self.postings = cache::Cache::default();
+        if let Some(header) = &self.packed {
             for block in &self.dir.blocks {
-                block.span.read(&mut self.base)?;
+                let bytes = block.span.read(&mut self.base)?;
+                header.verify_parts(&block.span, &bytes)?;
             }
         } else {
             self.base.rewind()?;
@@ -546,6 +559,31 @@ impl Index {
     /// Decode sparse requests in bounded batches. The caller can consume coordinates
     /// immediately instead of materializing a map of tagged objects for every node.
     pub(crate) fn visit_many(
+        &mut self,
+        keys: Keys,
+        mut visit: impl FnMut(Key, super::Object) -> Result<()>,
+    ) -> Result<()> {
+        if !self.packed() {
+            return self.visit_blocks(&keys, visit);
+        }
+        // Resolve every hit before loading misses. An early miss could otherwise
+        // evict hits later in the same sorted request.
+        let mut missing = Keys::new();
+        for key in keys {
+            if let Some(object) = self.records.get(key)? {
+                visit(key, object)?;
+            } else {
+                missing.insert(key);
+            }
+        }
+        let result = self.visit_blocks(&missing, visit);
+        if result.is_err() {
+            self.records = objects::Records::default();
+        }
+        result
+    }
+
+    fn visit_blocks(
         &mut self,
         keys: &Keys,
         mut visit: impl FnMut(Key, super::Object) -> Result<()>,
@@ -570,18 +608,22 @@ impl Index {
             .dir
             .blocks
             .iter()
-            .filter(|block| block.intersects(keys));
+            .filter(|block| block.intersects(keys))
+            .flat_map(|block| {
+                objects::Header::matching(self.packed.as_ref(), &block.span, keys)
+                    .map(move |span| (block, span))
+            });
         loop {
             let mut batch = Vec::new();
-            for block in blocks.by_ref().take(16) {
-                if packed && let Some(raw) = self.decoded.take(block.span.offset) {
-                    batch.push((block, raw, true));
+            for (block, span) in blocks.by_ref().take(16) {
+                if packed && let Some(raw) = self.decoded.take(span.offset) {
+                    batch.push((block, span.offset, raw, true));
                     continue;
                 }
-                let bytes = block.span.read(&mut self.base)?;
-                self.bytes_read += block.span.len;
+                let bytes = span.read(&mut self.base)?;
+                self.bytes_read += span.len;
                 self.blocks_read += 1;
-                batch.push((block, bytes, false));
+                batch.push((block, span.offset, bytes, false));
             }
             if batch.is_empty() {
                 return Ok(());
@@ -589,7 +631,7 @@ impl Index {
             let results: Vec<_> = pool.install(|| {
                 batch
                     .into_par_iter()
-                    .map(|(block, bytes, hit)| -> Result<_> {
+                    .map(|(block, offset, bytes, hit)| -> Result<_> {
                         if packed {
                             let raw = if hit {
                                 bytes
@@ -597,10 +639,7 @@ impl Index {
                                 objects::inflate(&bytes)?
                             };
                             let rows = objects::select_raw(&raw, Some(keys))?;
-                            Ok((
-                                rows,
-                                (raw.capacity() <= 4 << 20).then_some((block.span.offset, raw)),
-                            ))
+                            Ok((rows, (raw.capacity() <= 4 << 20).then_some((offset, raw))))
                         } else {
                             Ok((block.select(keys, &bytes)?, None))
                         }
@@ -613,6 +652,9 @@ impl Index {
                     self.decoded.put(offset, raw);
                 }
                 for (key, object) in rows {
+                    if packed {
+                        self.records.insert(key, &object)?;
+                    }
                     visit(key, object)?;
                 }
             }
@@ -628,7 +670,7 @@ impl Index {
             return self.cached_objects(keys);
         }
         let mut out = Objects::new();
-        self.visit_many(keys, |key, object| {
+        self.visit_many(keys.clone(), |key, object| {
             ensure!(out.insert(key, object).is_none(), "duplicate OSM object");
             Ok(())
         })?;
@@ -674,38 +716,69 @@ impl Index {
         Ok(out)
     }
     pub fn parents(&mut self, keys: &Keys) -> Result<Keys> {
-        let wanted = keys
-            .iter()
-            .map(|&k| bucket(k, self.dir.group))
-            .collect::<Result<std::collections::BTreeSet<_>>>()?;
+        self.matching_parents(keys, |_| true)
+    }
+
+    pub(crate) fn matching_parents(
+        &mut self,
+        keys: &Keys,
+        include: impl Fn(Key) -> bool,
+    ) -> Result<Keys> {
         let mut result = Keys::new();
-        for p in &self.dir.pages {
-            if wanted.range(p.first..=p.last).next().is_none() {
-                continue;
+        self.visit_postings(keys, |parent| {
+            if include(parent) {
+                result.insert(parent);
             }
-            let bytes = p.span.read(&mut self.file)?;
-            let mut data = vec![];
-            DeflateDecoder::new(&bytes[..]).read_to_end(&mut data)?;
-            let mut buf = &data[..];
-            let (mut x, mut y) = (0, 0);
-            while !buf.is_empty() {
-                x += number(&mut buf)? as i64;
-                let d = number(&mut buf)?;
-                y += ((d >> 1) as i64) ^ -((d & 1) as i64);
-                if wanted.contains(&x) {
-                    result.insert(unpack(y));
-                }
-            }
-        }
+        })?;
         // Only nodes share a bucket. Way and relation postings already name exact parents.
         if self.dir.group > 1 && keys.iter().any(|k| k.0 == Kind::Node) {
-            let objects = self.objects(&result)?;
-            result.retain(|k| {
-                objects
-                    .get(k)
-                    .is_some_and(|o| o.children().any(|c| keys.contains(&c)))
-            });
+            let candidates = std::mem::take(&mut result);
+            self.visit_many(candidates, |k, o| {
+                if o.children().any(|c| keys.contains(&c)) {
+                    ensure!(result.insert(k), "duplicate OSM object");
+                }
+                Ok(())
+            })?;
         }
         Ok(result)
     }
+}
+
+#[test]
+fn selected_rows_outlive_pages_without_shadowing_changes() -> Result<()> {
+    use crate::{Changes, Object, Snapshot};
+    let dir = tempfile::tempdir()?;
+    let bundle = dir.path().join("source");
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../reroute-cli/tests/fixtures/streets.osm.pbf");
+    Index::ingest(&source, &bundle, 1024, 16)?;
+    let mut index = Index::bundle(&bundle)?;
+    let keys = Keys::from([(Kind::Node, 1), (Kind::Way, 10), (Kind::Relation, 101)]);
+    let original = index.objects(&keys)?;
+    assert_eq!(original.len(), 3);
+    let read = index.bytes_read;
+    assert!(read > 0);
+    index.decoded = Decoded::default();
+    let mut changes = Changes::default();
+    changes.ways.insert(10, None);
+    changes.nodes.insert(
+        1,
+        Some(Object {
+            lat: 42,
+            ..Object::default()
+        }),
+    );
+    let edited = Snapshot {
+        index: &mut index,
+        changes: &changes,
+    }
+    .objects(&keys)?;
+    assert_eq!(edited[&(Kind::Node, 1)].lat, 42);
+    assert!(!edited.contains_key(&(Kind::Way, 10)));
+    assert_eq!(index.objects(&keys)?, original);
+    assert_eq!(index.bytes_read, read);
+    index.verify()?;
+    assert_eq!(index.objects(&keys)?, original);
+    assert!(index.bytes_read > read);
+    Ok(())
 }

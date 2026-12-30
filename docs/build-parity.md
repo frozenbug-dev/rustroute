@@ -222,3 +222,24 @@ Applying the 1,758 events at sequence 7394301 took 10 min 42.37 s with 964,032 K
 The largest batch had 90,130 root objects. Indexed lookups read 174,208 blocks totaling 229,220,453,841 bytes including repeated reads. The Linux process counters reported about 47.9 GB of filesystem input and 12 MB of output. Block totals measure logical reads, including page cache hits. The remaining cost is gathering scattered contributors and their dependencies, including blocks evicted between lookups. A local update can still read more logical bytes than the size of the packed source.
 
 A separate streaming comparison of the two initial planet databases matched every coordinate and payload ID in all 215,767,541 address rows and every byte of all 128,545,927 deduplicated payload rows. The new dependency records are separate from the public tile data.
+
+## Reducing repeated indexed reads
+
+These runs started with copies of the same indexed street and indoor archives as above and applied the same deletions and the same 1,758-event planet change. The new reader reuses packed objects and reverse lookup results across dependency expansion, old and new footprints and rendering. Street expansion skips junctions and ways already checked. The last column also uses version 3 of the packed source, made directly from version 2 with `osm pack` and the existing index.
+
+| Extract | Original packed bytes read | New reader, original source | New reader, repacked source |
+| --- | ---: | ---: | ---: |
+| Monaco | 672,905 | 672,905 | 684,623 |
+| Romania | 414,071,421 | 205,729,629 | 91,118,121 |
+| Europe | 5,449,560,328 | 2,850,601,292 | 757,114,230 |
+| Planet | 229,220,453,841 | 112,477,934,915 | 5,240,153,639 |
+
+These are compressed object bytes read by the application, including file cache hits and repeated reads after eviction. They exclude reverse postings, directories and SQLite reads. Monaco already fit in the old cache and the smaller pages cost a little extra space. The repacked sources cut logical object reads by 78% in Romania, 86% in Europe and 97.7% on the planet. On Europe the new reader took 14.31 s on the existing source and 7.07 s after repacking, compared with 20.75 s for the original reader.
+
+Repacking the planet took 9 min 12 s with 2,035,304 KiB peak RSS. The object file grew from 75,000,094,411 to 77,066,461,102 bytes (+2.76%). The 11,444,269,925-byte index was reused. The conversion needed space for the new object file alongside the old one and used no PBF or sort runs. On Monaco and Romania, ingesting the PBF, packing it with the original index and repacking version 2 all produced identical version 3 object files. Fresh graph files, tile payloads and contributor rows also matched the earlier full builds on both extracts.
+
+The planet replay with the new reader on version 2 took 6 min 17.78 s with 1,036,664 KiB peak RSS. The earlier reader took 10 min 42.37 s with 964,032 KiB peak RSS. With version 3 the same update read 126,031 object pages and 626,975,503 bytes of reverse postings. A run shortly after verification took 22.83 s with 1,047,576 KiB peak RSS. Repeating the unchanged sequence took 0.21 s with no source block reads.
+
+A second version 3 replay took 32.36 s with 1,004,212 KiB peak RSS. Immediately before the process started, Linux `fincore` reported zero resident pages for both the packed objects and the index. Other files could still be cached. Linux process counters reported 7.46 GB of filesystem input and 11.92 MB of output. Wall times are single runs with different cache states. Some earlier runs overlapped repacking or comparison jobs. One filtered minute does not establish sustained replication throughput.
+
+Each replay on the original and repacked sources matched the previous updater’s MBTiles file byte for byte on all four extracts. The comparison used shared, uncompressed Btrfs extents at identical physical offsets and compared all other bytes directly. A separate SQLite comparison on Europe matched all 22,701,698 address rows, 20,837,118 payloads and 23,268,103 contributor records. On the planet, both version 3 replays considered 102 candidate tiles and changed the same 19. Separate queries matched the metadata, archived changes and all 19 changed payloads. The reference and replay archives were each 282,246,328,320 bytes.

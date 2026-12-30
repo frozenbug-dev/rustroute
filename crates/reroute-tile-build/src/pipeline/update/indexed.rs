@@ -27,6 +27,18 @@ use crate::osm_source::{affected, render_selected};
 
 type Dirty = BTreeMap<u64, BTreeSet<u8>>;
 
+fn indexed_bounds(config: &BuildConfig, index: &Index) -> Result<[f64; 4]> {
+    if let Some(bounds) = config.bounds {
+        return Ok(bounds);
+    }
+    let bounds = if index.packed() {
+        index.packed_bounds()
+    } else {
+        reroute_tile_osm::header_bounds(&config.osm)?
+    };
+    bounds.context("indexed tile updates need --bounds for a PBF without header bounds")
+}
+
 pub(super) fn run<P: Profile>(
     renderer: &Renderer<'_, P>,
     config: &BuildConfig,
@@ -45,14 +57,7 @@ pub(super) fn run<P: Profile>(
         !initial || !index.packed() || config.osm.is_dir(),
         "initialize tiles with an ingested directory or original PBF"
     );
-    let bounds = config
-        .bounds
-        .or(if index.packed() {
-            index.packed_bounds()
-        } else {
-            reroute_tile_osm::header_bounds(&config.osm)?
-        })
-        .context("indexed tile updates need --bounds for a PBF without header bounds")?;
+    let bounds = indexed_bounds(config, &index)?;
     let settings = format!(
         "{} {} {}",
         if detailed { "detail-v1" } else { "layers-v1" },
@@ -133,6 +138,7 @@ pub(super) fn run<P: Profile>(
         packed = index.packed(),
         blocks = index.blocks_read,
         bytes = index.bytes_read,
+        posting_bytes = index.posting_bytes_read,
         "indexed tile update"
     );
     Ok(())

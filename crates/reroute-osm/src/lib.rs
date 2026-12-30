@@ -126,7 +126,7 @@ impl Snapshot<'_> {
         mut visit: impl FnMut(Key, Object) -> Result<()>,
     ) -> Result<()> {
         self.changes.select(&mut keys, &mut visit)?;
-        self.index.visit_many(&keys, visit)
+        self.index.visit_many(keys, visit)
     }
 
     pub fn objects(&mut self, keys: &Keys) -> Result<Objects> {
@@ -142,6 +142,16 @@ impl Snapshot<'_> {
         self.changes.update_parents(keys, &mut result)?;
         Ok(result)
     }
+    /// Find ways touching these nodes. Skip unrelated relations and known ways
+    /// before decoding candidates from grouped node postings.
+    pub fn parent_ways(&mut self, nodes: &Keys, exclude: &Keys) -> Result<Keys> {
+        let include = |key: Key| key.0 == Kind::Way && !exclude.contains(&key);
+        let mut result = self.index.matching_parents(nodes, include)?;
+        self.changes.update_parents(nodes, &mut result)?;
+        result.retain(|&key| include(key));
+        Ok(result)
+    }
+
     pub fn ancestors(&mut self, keys: &Keys, limit: usize) -> Result<Keys> {
         anyhow::ensure!(keys.len() <= limit, "too many edits");
         let mut seen = keys.clone();

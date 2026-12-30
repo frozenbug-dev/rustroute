@@ -11,6 +11,7 @@ use reroute_tile_core::{ElementKind, GeomKind, Profile, SourceFeature};
 use reroute_tile_geom::WorldGeom;
 use reroute_tile_sort::{Writer, pack_key};
 use reroute_tile_streets::{CrossSection, Crossing, PartKind, Signal};
+use std::collections::BTreeSet;
 
 /// Reserved contributor layers, never handed to the encoder.
 pub(super) const BUILDINGS: u8 = 253;
@@ -75,46 +76,48 @@ pub(in crate::pipeline) fn dependencies(
 /// A split changes the adjacent arms and their far junctions. Bridge heights
 /// and pocket offsets can propagate past that neighborhood along linked ways.
 pub(super) fn neighbors(view: &mut Snapshot<'_>, roots: &Keys) -> Result<Keys> {
-    let mut ways = Keys::new();
+    // Node edits have already been expanded to their parent ways. Resolve the
+    // connectivity relations first so their arms join the same initial read.
+    let mut ways: Keys = roots
+        .range((Kind::Way, i64::MIN)..=(Kind::Way, i64::MAX))
+        .copied()
+        .collect();
     let mut nodes = Keys::new();
-    for (key, obj) in view.objects(roots)? {
-        match key.0 {
-            Kind::Relation if obj.tags().contains(&("type", "connectivity")) => {
-                ways.extend(obj.children().filter(|k| k.0 == Kind::Way));
-                nodes.extend(obj.children().filter(|k| k.0 == Kind::Node));
-            }
-            Kind::Way if CrossSection::read(&obj.tags()).is_some() => {
-                ways.insert(key);
-            }
-            _ => {}
+    let relations = roots.range((Kind::Relation, i64::MIN)..).copied().collect();
+    view.visit(relations, |_, obj| {
+        if obj.tags.get("type").is_some_and(|t| t == "connectivity") {
+            ways.extend(obj.children().filter(|k| k.0 == Kind::Way));
+            nodes.extend(obj.children().filter(|k| k.0 == Kind::Node));
         }
-    }
-    let mut seen = Keys::new();
+        Ok(())
+    })?;
+    // A junction is shared across successive hops. Its first parent lookup
+    // already found every arm, including ways rejected by the street profile.
+    let mut queried = ways.clone();
+    let mut expanded = BTreeSet::new();
+    let mut roads = Keys::new();
     for hop in 0.. {
-        let batch = std::mem::take(&mut ways);
-        for (key, obj) in view.objects(&batch)? {
-            let Some(section) = CrossSection::read(&obj.tags()) else {
-                continue;
-            };
-            seen.insert(key);
-            if hop < 2 || section.has_pockets() || streets::raised(&section.structure) {
-                nodes.extend(obj.children());
+        view.visit(ways, |key, obj| {
+            if let Some(section) = CrossSection::read(&obj.tags()) {
+                roads.insert(key);
+                if hop < 2 || section.has_pockets() || streets::raised(&section.structure) {
+                    nodes.extend(obj.children());
+                }
             }
-        }
+            Ok(())
+        })?;
+        nodes.retain(|k| expanded.insert(k.1));
         if nodes.is_empty() {
             break;
         }
-        ways.extend(
-            view.parents(&nodes)?
-                .into_iter()
-                .filter(|k| k.0 == Kind::Way && !seen.contains(k)),
-        );
+        ways = view.parent_ways(&nodes, &queried)?;
         nodes.clear();
         if ways.is_empty() {
             break;
         }
+        queried.extend(&ways);
     }
-    Ok(seen)
+    Ok(roads)
 }
 
 pub(super) fn expand(profile: &impl Profile, dirty: &mut Dirty) {
@@ -140,7 +143,7 @@ pub(super) fn expand(profile: &impl Profile, dirty: &mut Dirty) {
     }
 }
 
-pub(super) fn street_tiles(dirty: &Dirty) -> std::collections::BTreeSet<u64> {
+pub(super) fn street_tiles(dirty: &Dirty) -> BTreeSet<u64> {
     dirty
         .iter()
         .filter_map(|(&id, l)| l.contains(&STREETS).then_some(id))
@@ -148,12 +151,65 @@ pub(super) fn street_tiles(dirty: &Dirty) -> std::collections::BTreeSet<u64> {
 }
 
 pub(super) fn indoor(profile: &impl Profile, data: &[u8], roots: &mut Keys) -> Result<()> {
-    let mut selected = std::collections::BTreeSet::from([BUILDINGS]);
+    let mut selected = BTreeSet::from([BUILDINGS]);
     for (i, l) in profile.layers().iter().enumerate() {
         if l.name.starts_with("indoor_") {
             selected.insert(i as u8);
         }
     }
     super::layers::extend(roots, data, &selected)?;
+    Ok(())
+}
+
+#[test]
+fn street_neighbors_follow_connectivity_and_continue_over_bridges() -> Result<()> {
+    use reroute_osm::{Changes, Index, Object};
+    use std::path::Path;
+
+    let dir = tempfile::tempdir()?;
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../reroute-cli/tests/fixtures/streets.osm.pbf");
+    let path = dir.path().join("streets.idx");
+    Index::build(&source, &path, 1 << 20, 16, "test", |_| false)?;
+    let mut index = Index::open(&source, &path)?;
+    let mut changes = Changes::default();
+    let node = Keys::from([(Kind::Node, 60)]);
+    let lookup = |index: &mut Index, changes: &Changes, roots: &Keys| {
+        neighbors(&mut Snapshot { index, changes }, roots)
+    };
+    assert!(lookup(&mut index, &changes, &node)?.is_empty());
+    assert_eq!(index.blocks_read, 0);
+    // Way 60 is both a direct root and a relation member. The disconnected
+    // arm 15 and the via node on way 30 must also seed the traversal.
+    changes.relations.insert(
+        999,
+        Some(Object {
+            tags: [("type".into(), "connectivity".into())].into(),
+            members: vec![
+                ("from".into(), "way".into(), 60),
+                ("via".into(), "node".into(), 31),
+                ("to".into(), "way".into(), 15),
+            ],
+            ..Object::default()
+        }),
+    );
+    let roots = Keys::from([(Kind::Way, 60), (Kind::Relation, 999)]);
+    let mut expected: Keys = [15, 30, 60, 61, 62, 64].map(|id| (Kind::Way, id)).into();
+    assert_eq!(lookup(&mut index, &changes, &roots)?, expected);
+    // Way 62 normally ends the second hop. Raising it links the far arm.
+    changes.ways.insert(
+        62,
+        Some(Object {
+            refs: vec![62, 63],
+            tags: [
+                ("highway".into(), "residential".into()),
+                ("bridge".into(), "yes".into()),
+            ]
+            .into(),
+            ..Object::default()
+        }),
+    );
+    expected.insert((Kind::Way, 63));
+    assert_eq!(lookup(&mut index, &changes, &roots)?, expected);
     Ok(())
 }

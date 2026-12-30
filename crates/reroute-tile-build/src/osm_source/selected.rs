@@ -33,7 +33,7 @@ pub(crate) fn affected(
     let mut roots = edits.clone();
     let nodes = of_kind(edits, Kind::Node);
     if !nodes.is_empty() {
-        roots.extend(of_kind(&view.parents(&nodes)?, Kind::Way));
+        roots.extend(view.parent_ways(&nodes, edits)?);
     }
     let ways = of_kind(&roots, Kind::Way);
     if !ways.is_empty() {

@@ -76,9 +76,23 @@ reroute osm probe "$objects" "$idx" 6193443330 10699211811
 
 For graph updates pass `--base "$objects" --index "$idx"`. For an existing [indexed basemap](content/tiles/updates.mdx#read-only-the-affected-regions) use `--osm "$objects" --index "$idx"` with the same coverage, rendering options and cumulative changes. The two engines keep their existing change and rollback conventions. The source checkpoint commands also accept the object file in the PBF position.
 
-The packer checks the original SHA-256 before publishing. The object file contains the source identity, original bounds, versions, coordinates, tags, way references and ordered relation members including roles. Each compressed page covers the same IDs as one original block. Coordinates and references use a separate stream of integer differences within each page. The reader checks the directory and touched pages by CRC. With packed input, `osm verify` checks all object pages, reverse postings and rule context. A local change can still require scattered reads from the object file.
+Both `osm ingest` and `osm pack` now write version 3 (`RROSM003`). Version 2 files remain readable and benefit from the lookup caches immediately. To get smaller reads on a version 2 source, repack the existing file or ingested directory into a new file. The original PBF is optional. For example, with an existing ingested directory, run
 
-Keep an archival copy of the original extract if you need to rebuild, reindex or run a sequential scan. The object file omits editing history and cannot reconstruct the original PBF. It is an experimental update format. Budget for both source files during conversion and for new snapshots as changes accumulate.
+```sh
+old=data/out/romania-base
+idx="$old/base.idx"
+objects=data/out/romania-v3.objects
+reroute osm pack "$old" "$idx" "$objects"
+reroute osm verify "$objects" "$idx"
+```
+
+Budget space for both files during conversion. Upgrade readers before switching to the new file and keep the original until verification succeeds. The existing index, source checkpoint, graph and indexed tile archive stay valid. For full builds, put the new file and a copy of the matching index in a new directory as `base.objects` and `base.idx`.
+
+When packing a PBF the packer checks the original SHA-256. When repacking it verifies each original block by CRC and preserves the source identity. The object file stores the bounds, versions, coordinates, tags, way references and ordered relation members including roles. Each block keeps the original object order for sequential builds. Within a block the writer closes a compressed page after about 128 KiB of uncompressed data, keeping the final object whole. Coordinates and references use a separate stream of integer differences within each page. Sparse lookups use typed ID ranges to skip unrelated pages. The reader checks the directory and touched pages by CRC. With packed input, `osm verify` checks all blocks, pages, reverse postings and rule context.
+
+Each open index caches up to 8 MiB of reverse lookup results, including empty lists. The packed reader also retains up to 32 MiB of selected object data and 32 MiB of decoded pages. The object and reverse lookup caches have separate hash tables capped at 524,288 objects and 262,144 groups. These limits exclude the index directories, working buffers and the caller’s results. Snapshots share only immutable base data. The reader applies replacements and deletions for the requested revision and checks exact membership for grouped node IDs.
+
+Keep an archival copy of the original extract if you need to reindex or recover editing history. The object file omits that history and cannot reconstruct the original PBF.
 
 ## Update one graph
 

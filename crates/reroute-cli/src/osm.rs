@@ -86,7 +86,7 @@ pub(super) enum Command {
         #[arg(long, default_value_t = 1)]
         group: i64,
     },
-    /// Pack a PBF into a standalone object source for indexed updates.
+    /// Pack a PBF or an existing object store into independently readable pages.
     Pack {
         pbf: PathBuf,
         index: PathBuf,

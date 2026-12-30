@@ -444,3 +444,55 @@ fn selective_reads_verify_the_directory_and_only_the_pages_they_use() {
     fs::write(find("reroute-pages-"), "damaged").unwrap();
     assert!(Store::reader(dir, &index, 1).is_err());
 }
+
+#[test]
+fn parent_ways_filter_grouped_candidates_and_apply_the_requested_overlay() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("packed");
+    Index::ingest(Path::new(FIXTURE), &source, 1024, 16).unwrap();
+    let mut index = Index::bundle(&source).unwrap();
+    let nodes = Keys::from([(Node, 1), (Node, 2), (Node, 3)]);
+    let base = Changes::default();
+    let mut changes = Changes::default();
+    changes.ways.insert(10, None);
+    changes.ways.insert(
+        11,
+        Some(Object {
+            refs: vec![99],
+            ..Object::default()
+        }),
+    );
+    changes.ways.insert(
+        500,
+        Some(Object {
+            refs: vec![2],
+            ..Object::default()
+        }),
+    );
+    changes.relations.insert(
+        501,
+        Some(Object {
+            members: vec![("via".into(), "node".into(), 1)],
+            ..Object::default()
+        }),
+    );
+    for overlay in [&base, &changes, &base] {
+        let mut view = Snapshot {
+            index: &mut index,
+            changes: overlay,
+        };
+        let all = view.parents(&nodes).unwrap();
+        for exclude in [Keys::new(), Keys::from([(Way, 10), (Way, 500)])] {
+            let expected: Keys = all
+                .difference(&exclude)
+                .copied()
+                .filter(|k| k.0 == Way)
+                .collect();
+            assert_eq!(view.parent_ways(&nodes, &exclude).unwrap(), expected);
+        }
+        let ways = view.parent_ways(&nodes, &Keys::new()).unwrap();
+        let objects = view.objects(&ways).unwrap();
+        assert_eq!(objects.len(), ways.len());
+        assert_eq!(objects.contains_key(&(Way, 500)), !overlay.ways.is_empty());
+    }
+}
