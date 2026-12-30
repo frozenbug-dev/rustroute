@@ -34,7 +34,7 @@ env:
 
 jobs:
   romania:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
@@ -80,13 +80,16 @@ jobs:
           ls -la data/in
 
       - name: Pull images
-        run: docker pull -q "$PLANETILER_IMAGE" && docker pull -q ubuntu:24.04
+        run: |
+          # Match the runner's glibc when running the host-built binary in Docker.
+          . /etc/os-release
+          docker pull -q "$PLANETILER_IMAGE"
+          docker pull -q "ubuntu:$VERSION_ID"
+          echo "RUSTILE_IMAGE=ubuntu:$VERSION_ID" >> "$GITHUB_ENV"
 
       - name: Benchmark
         env:
           RUSTILE_BIN: target/release/reroute
-          # The binary is built on Ubuntu 24.04; run it on the same glibc.
-          RUSTILE_IMAGE: ubuntu:24.04
         run: bench/compare.sh romania "$RUNS"
 
       - name: Diff the outputs (rustile without merging vs Planetiler, MVT)
