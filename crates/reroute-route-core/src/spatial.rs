@@ -50,7 +50,7 @@ fn delta(lon: f64) -> f64 {
 
 impl Graph {
     /// Which vertices the built-in policy of `mode` connects.
-    pub(super) fn connected(&self, mode: Mode) -> &[u32] {
+    pub(super) fn connected(&self, mode: Mode) -> &Table<u32> {
         self.components[mode as usize].get_or_init(|| self.default_policy(mode).components())
     }
 

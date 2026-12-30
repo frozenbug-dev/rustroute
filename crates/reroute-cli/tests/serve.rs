@@ -796,3 +796,72 @@ fn graph_store_fails_closed_and_keeps_mapped_revisions() {
     wait_revision(&server, 4);
     assert_eq!(ways(&server.call("POST", "/route", BIKE).1), [10, 11]);
 }
+
+#[test]
+fn update_summaries_are_disposable_and_collected_with_their_revision() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let g = graph(dir);
+    let file = dir.join("edit.osc");
+    fs::write(
+        &file,
+        r#"<osmChange version="0.6"><delete><way id="11"/></delete></osmChange>"#,
+    )
+    .unwrap();
+    let mut expected = None;
+    for variant in ["warm", "damaged", "missing", "legacy"] {
+        let store = dir.join(variant);
+        let mut published = graph_command(
+            &store,
+            &[
+                "publish",
+                g.to_str().unwrap(),
+                "--source",
+                "fixture",
+                "--sequence",
+                "9",
+            ],
+            true,
+        );
+        let cache = store.join("graph-1.summary");
+        assert!(cache.is_file());
+        match variant {
+            "damaged" => fs::write(&cache, b"wrong graph").unwrap(),
+            "missing" => fs::remove_file(&cache).unwrap(),
+            "legacy" => {
+                published["active"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("summary");
+                fs::write(
+                    store.join("CURRENT"),
+                    serde_json::to_vec(&published).unwrap(),
+                )
+                .unwrap();
+                fs::remove_file(&cache).unwrap();
+            }
+            _ => {}
+        }
+        let updated = graph_command(
+            &store,
+            &[
+                "update",
+                file.to_str().unwrap(),
+                "--source",
+                "fixture",
+                "--base",
+                INPUT,
+                "--sequence",
+                "10",
+            ],
+            true,
+        );
+        assert!(updated["active"]["summary"].is_string());
+        assert!(store.join("graph-2.summary").is_file());
+        let bytes = fs::read(store.join("graph-2.rr")).unwrap();
+        assert_eq!(&bytes, expected.get_or_insert_with(|| bytes.clone()));
+        graph_command(&store, &["publish", g.to_str().unwrap()], true);
+        assert!(!cache.exists());
+        assert!(store.join("graph-2.summary").is_file());
+    }
+}

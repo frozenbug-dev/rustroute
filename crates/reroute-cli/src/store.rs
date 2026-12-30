@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{self, Seek, Write},
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -90,6 +90,8 @@ struct Root {
     id: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     verified: Option<Verified>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     overlay_proof: Option<String>,
     base: String,
@@ -206,6 +208,119 @@ impl Revision {
     }
 }
 
+fn summary_path(dir: &Path, id: u64) -> PathBuf {
+    dir.join(format!("graph-{id}.summary"))
+}
+
+fn summary_digest(file: &mut File) -> Result<String> {
+    file.rewind()?;
+    let mut sha = Sha256::new();
+    io::copy(file, &mut sha)?;
+    Ok(format!("{:x}", sha.finalize()))
+}
+
+/// Consecutive revisions usually touch only a few class and cell counters.
+/// Compare against a private clone in bounded pieces so unchanged pages stay shared.
+struct SummaryWriter<'a> {
+    output: Limited<'a>,
+    buffer: Vec<u8>,
+    cloned: u64,
+    at: u64,
+}
+
+impl Write for SummaryWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.at >= self.cloned {
+            return self.output.write(data);
+        }
+        let len = data
+            .len()
+            .min(self.buffer.len())
+            .min((self.cloned - self.at) as usize);
+        let old = &mut self.buffer[..len];
+        self.output.file.read_exact(old)?;
+        self.output.file.seek_relative(-(len as i64))?;
+        for (prior, next) in old.chunks(4096).zip(data[..len].chunks(4096)) {
+            if prior == next {
+                self.output.file.seek_relative(next.len() as i64)?;
+                self.output.remaining -= next.len() as u64;
+            } else {
+                self.output.write_all(next)?;
+            }
+        }
+        self.at += len as u64;
+        Ok(len)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.output.flush()
+    }
+}
+
+fn seed_summary(file: &File, previous: Option<PathBuf>, limit: u64) -> Result<u64> {
+    #[cfg(target_os = "linux")]
+    if let Some(path) = previous
+        && let Ok(source) = File::open(path)
+        && source.metadata()?.len() <= limit
+        && rustix::fs::ioctl_ficlone(file, &source).is_ok()
+    {
+        return Ok(file.metadata()?.len());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (file, previous, limit);
+    Ok(0)
+}
+
+fn cache_summary(
+    graph: &Graph,
+    dir: &Path,
+    number: u64,
+    budget: Budget,
+    previous: Option<u64>,
+) -> Option<String> {
+    // Leave room for CURRENT even when the optional cache exceeds the budget.
+    let write = || -> Result<String> {
+        let mut tmp = stage(dir)?;
+        let remaining = budget.remaining(dir)?.saturating_sub(4096);
+        let cloned = seed_summary(
+            tmp.as_file(),
+            previous.map(|id| summary_path(dir, id)),
+            remaining,
+        )?;
+        let file = tmp.as_file_mut();
+        graph.write_update_summary(SummaryWriter {
+            output: Limited { file, remaining },
+            buffer: vec![0; 1 << 20],
+            cloned,
+            at: 0,
+        })?;
+        let size = file.stream_position()?;
+        file.set_len(size)?;
+        let digest = summary_digest(tmp.as_file_mut())?;
+        tmp.as_file().sync_all()?;
+        tmp.persist_noclobber(summary_path(dir, number))?;
+        Ok(digest)
+    };
+    write()
+        .map_err(|error| tracing::warn!(%error,"skipping graph update cache"))
+        .ok()
+}
+
+fn restore_summary(graph: &mut Graph, dir: &Path, root: &Root) -> Result<()> {
+    if let Some(expected) = &root.summary
+        && root.verified.is_some()
+        && root.verified == verified(&File::open(path(dir, root.id))?)?
+    {
+        let mut file = File::open(summary_path(dir, root.id))?;
+        ensure!(
+            &summary_digest(&mut file)? == expected,
+            "graph summary checksum mismatch"
+        );
+        file.rewind()?;
+        graph.read_update_summary(file)?;
+    }
+    Ok(())
+}
+
 fn journal(dir: &Path, id: u64) -> PathBuf {
     dir.join(format!("graph-{id}.json.gz"))
 }
@@ -244,14 +359,20 @@ fn collect(dir: &Path, manifest: &Manifest) -> Result<()> {
         let Some(id) = name
             .to_str()
             .and_then(|n| n.strip_prefix("graph-"))
-            .and_then(|n| n.strip_suffix(".rr").or_else(|| n.strip_suffix(".json.gz")))
+            .and_then(|n| {
+                n.strip_suffix(".rr")
+                    .or_else(|| n.strip_suffix(".json.gz"))
+                    .or_else(|| n.strip_suffix(".summary"))
+            })
             .and_then(|n| n.parse::<u64>().ok())
         else {
             continue;
         };
         if id == manifest.active.id
             || manifest.previous.as_ref().is_some_and(|p| p.id == id)
-            || (entry.path() != path(dir, id) && entry.path() != journal(dir, id))
+            || (entry.path() != path(dir, id)
+                && entry.path() != journal(dir, id)
+                && entry.path() != summary_path(dir, id))
             || !entry.file_type()?.is_file()
         {
             continue;
@@ -368,7 +489,7 @@ fn existing(dir: &Path) -> Result<Option<Manifest>> {
     }
 }
 
-fn install(graph: &Path, dir: &Path, number: u64, budget: Budget) -> Result<String> {
+fn install(graph: &Path, dir: &Path, number: u64, budget: Budget) -> Result<Graph> {
     let mut file = File::open(graph)?;
     let mut tmp = stage(dir)?;
     let remaining = budget.remaining(dir)?;
@@ -390,9 +511,36 @@ fn install(graph: &Path, dir: &Path, number: u64, budget: Budget) -> Result<Stri
         )?;
     }
     tmp.as_file().sync_all()?;
-    let hash = Graph::verify(tmp.path())?.source_sha256();
+    let verified_graph = Graph::verify(tmp.path())?;
     tmp.persist_noclobber(path(dir, number))?;
-    Ok(hash)
+    Ok(verified_graph)
+}
+
+fn publish(
+    graph: &Path,
+    dir: &Path,
+    number: u64,
+    budget: Budget,
+    source: Option<String>,
+    sequence: Option<u64>,
+) -> Result<Root> {
+    let installed = install(graph, dir, number, budget)?;
+    let hash = installed.source_sha256();
+    let summary = source
+        .as_ref()
+        .and_then(|_| cache_summary(&installed, dir, number, budget, None));
+    Ok(Root {
+        id: number,
+        summary,
+        overlay_proof: None,
+        verified: verified(&File::open(path(dir, number))?)?,
+        base: hash.clone(),
+        batch: None,
+        shared: false,
+        hash,
+        source,
+        sequence,
+    })
 }
 
 fn writer_lock(dir: &Path) -> Result<File> {
@@ -472,20 +620,7 @@ pub(super) fn run(args: Args) -> Result<()> {
             graph,
             source,
             sequence,
-        } => {
-            let hash = install(&graph, dir, number, budget)?;
-            Root {
-                id: number,
-                overlay_proof: None,
-                verified: verified(&File::open(path(dir, number))?)?,
-                base: hash.clone(),
-                batch: None,
-                shared: false,
-                hash,
-                source,
-                sequence,
-            }
-        }
+        } => publish(&graph, dir, number, budget, source, sequence)?,
     };
     let next = Manifest {
         number,
@@ -500,6 +635,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         {
             let _ = fs::remove_file(path(dir, number));
             let _ = fs::remove_file(journal(dir, number));
+            let _ = fs::remove_file(summary_path(dir, number));
         }
         return Err(e);
     }
@@ -584,7 +720,10 @@ impl Update {
             budget.remaining(dir)? >= 4096,
             "insufficient graph store budget"
         );
-        let revision = manifest.open(dir)?;
+        let mut revision = manifest.open(dir)?;
+        if let Err(error) = restore_summary(&mut revision.graph, dir, root) {
+            tracing::warn!(%error,"rebuilding graph update cache");
+        }
         let scratch = tempfile::Builder::new()
             .prefix(".rr-pending-")
             .tempdir_in(self.tmp_dir.as_deref().unwrap_or(dir))?;
@@ -649,6 +788,7 @@ impl Update {
         ensure!(!output.try_exists()?, "graph output already exists");
         let hash = graph.source_sha256();
         graph.save_checked_revision(&output, &path(dir, root.id), limit)?;
+        let summary = cache_summary(&graph, dir, number, budget, Some(root.id));
         drop(graph);
         if let Some(tmp) = journal_file {
             tmp.persist_noclobber(journal(dir, number))?;
@@ -656,6 +796,7 @@ impl Update {
         Ok(Root {
             id: number,
             verified: verified(&File::open(&output)?)?,
+            summary,
             overlay_proof,
             hash,
             base: root.base.clone(),

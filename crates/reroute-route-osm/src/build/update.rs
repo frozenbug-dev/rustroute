@@ -103,6 +103,7 @@ fn affected(
 
 pub(super) struct Patch {
     blocks: Blocks,
+    pub(super) previous_rules: Option<restriction::Edited>,
     pub(super) dirty: HashSet<i64>,
     pub(super) recut: HashSet<i64>,
     pub(super) needed: HashSet<i64>,
@@ -369,6 +370,7 @@ fn update_history(
     let mut patch = Patch {
         dirty,
         blocks: Blocks::default(),
+        previous_rules: None,
         recut: batch.ways.keys().copied().collect(),
         needed: HashSet::new(),
     };
@@ -440,7 +442,11 @@ fn update_history(
         "recut affected roads"
     );
     let graph = builder.splice_resolved(&previous, &patch.recut, &patch.dirty, |graph| {
-        restriction::resolve_spatial(graph, &restrictions)
+        if let Some(edited) = patch.previous_rules {
+            edited.resolve(&previous, graph, &restrictions, &patch.recut)
+        } else {
+            restriction::resolve_spatial(graph, &restrictions)
+        }
     })?;
     if options.strict {
         ensure!(

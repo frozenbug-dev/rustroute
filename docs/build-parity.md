@@ -203,7 +203,7 @@ The combined street and indoor update for that minute took 2 h 16 min 11 s under
 
 With compressed temporary runs, named scratch files peaked at 202,773,504,239 bytes during the refresh. This is a measurement of a sparse refresh. The full planet build has yet to be measured with compressed runs. Linux disables speculative read-ahead for packed node maps of at least 32 GiB. Even so, the refresh recorded about 5.6 TB of filesystem reads. The detailed renderer still runs the source pipeline twice, once to detect changes and once to rebuild groups, including global building joins and street segment collection. The shared store removes the PBF dependency, but the cost of those scans prevents minute-by-minute detailed rendering.
 
-The final graph writer cloned unchanged ranges even when a growing table shifted later sections. The Europe replay took 2 min 20 s and matched the reference update byte for byte. The planet replay took 15 min 51 s under a 42 GiB limit and matched both the validation report and every byte of the preceding 15 min 6 s replay. The writer skipped 88,982,905,038 of 92,166,748,052 bytes, up from 11,830,268,110 bytes before range cloning. These counts describe graph bytes the writer avoided rewriting. They exclude working files and filesystem overhead. The planet graph still needs global passes, including a scan for restriction ways.
+The final graph writer cloned unchanged ranges even when a growing table shifted later sections. The Europe replay took 2 min 20 s and matched the reference update byte for byte. The planet replay took 15 min 51 s under a 42 GiB limit and matched both the validation report and every byte of the preceding 15 min 6 s replay. The writer skipped 88,982,905,038 of 92,166,748,052 bytes, up from 11,830,268,110 bytes before range cloning. These counts describe graph bytes the writer avoided rewriting. They exclude working files and filesystem overhead. That version still scanned all segments for restriction ways. The [later routing replay](#planet-routing-updates) removed this pass.
 
 ## Local updates with street and indoor dependencies
 
@@ -318,3 +318,30 @@ Linux process counters reported 35.48 GB and 13.97 GB of filesystem input, respe
 The sequential runs matched at all 1,559 touched tile addresses and 1,634 contributor keys. All 282,249,506,816 bytes of the final MBTiles files matched. The comparison checked shared uncompressed Btrfs extents and read the other 182,050,816 bytes directly. Retrying the final sequence read no source blocks.
 
 The ordinary 64-tile updater also completed the cumulative check that previously needed a separate single-batch binary. It processed 10,486 candidate addresses in 164 batches, with peak RSS of 1.49 GiB. Retrying, rendering the cumulative update on a fresh reflink and comparing results took 4 min 14 s in total. The cumulative render used a single SQLite transaction for all 15 minutes. Its journal reached at least 87 MB, so allow more space for a backlog than for a single minute. The sequential and cumulative outputs agreed on every tile and contributor byte at all 1,748 locations touched by either run. The two overlay directories matched, and an independent comparison against the starting partial OSC and all 15 minutes verified 45,053 object keys, including 15,595 deletions.
+
+## Planet routing updates
+
+The [graph update cache](reroute-engine.md#graph-publication) and local table edits keep the existing RR layout. The Monaco and Romania updates matched the pre-change binary byte for byte. The Europe deletion of way 74 matched the 32,373,899,336-byte reference. All three kept connectivity labels for car, bike and walk and checked changed references at publication.
+
+The planet comparison used the same original 92,166,732,036-byte graph, version 2 packed source, shared change store and filtered sequence 7394301 as the earlier range-cloning replay. The updater ran on Btrfs with a 42 GiB memory limit, swap disabled and a 1,024 MiB sort budget. Times include graph publication. They exclude one-time publication of the base graph and the independent byte comparison. The new base publication, including verification and summary generation, took 52.85 s.
+
+| Sequence 7394301 | Previous range-cloning replay | Local update |
+|---|---:|---:|
+| Wall time | 950.82 s | 50.25 s |
+| Peak process RSS | 45.07 GiB | 14.44 GiB |
+| Filesystem input | 616.17 GiB | 17.83 GiB |
+| Filesystem output | 18.00 GiB | 3.11 GiB |
+
+These are single observations from separate runs. The filesystem figures use GNU time’s Linux counters in 512-byte units and depend on page-cache state. Peak RSS includes mapped pages and can count a physical page in multiple mappings. The update recut 355 roads and joined 1,479 nodes without spilling. It retained the partition and marked 12 leaf cells and three cells at each coarser level dirty. The writer inherited 88,982,908,694 bytes and cloned 2,506,813,440 bytes directly from scratch tables. The latter are changed bytes and still undergo read-back verification.
+
+A full `cmp` against the earlier range-cloning replay matched all 92,166,748,052 bytes. A separate replay of 7394301 with a version 3 packed source also matched, including the output of `reroute validate`. Starting from the byte-identical graph produced with version 2, we applied the next two complete minutes in sequence using the version 3 source. Timings below cover `graph update` through publication and exclude `osm apply`, downloading and independent checks. The first row used an earlier writer without direct scratch cloning.
+
+| Version 3 source | Roads recut | Dirty leaf cells | Wall time | Peak process RSS |
+|---|---:|---:|---:|---:|
+| 7394301 (partial) | 355 | 12 | 46.16 s | 14.50 GiB |
+| 7394302 | 412 | 29 | 51.15 s | 29.13 GiB |
+| 7394303 | 281 | 28 | 47.99 s | 16.08 GiB |
+
+Both complete minutes kept connectivity labels for all three modes. In 7394302, a new crossing shifted 5,457,307,892 bytes of packed cell tables. Cloning from scratch reduced filesystem output from 15.73 GiB to 8.26 GiB compared with a replay before that optimization. In 7394303, a removed junction previously triggered a full connectivity pass for each mode. Searching from both ends toward the opposite endpoint and accounting for new links first kept the proof local. Two complete minutes are too short to establish sustained real-time replication.
+
+Both outputs matched their saved replay references byte for byte. For 7394302 the reference was the writer before scratch cloning. For 7394303 it was the replay that rebuilt all three connectivity tables. The comparison checked shared, uncompressed Btrfs extents at identical physical offsets by identity and read all other bytes directly, covering graphs of 92,166,764,680 and 92,166,775,328 bytes respectively.

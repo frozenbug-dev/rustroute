@@ -4,7 +4,9 @@
 //! The file starts with one page: the magic, the version, the file's length, the list of
 //! sections and a CRC of the page. Every section has a CRC as well. [`Graph::open`] checks the
 //! page and the small sections it decodes; [`Graph::verify`] checks every byte.
+mod delta;
 mod old;
+pub(super) use delta::Base;
 
 use crate::table::Mapping;
 use crate::{
@@ -38,7 +40,7 @@ pub(super) const STABLE_VERTICES: u32 = 7;
 /// Retired slots retain OSM keys. Sparse rows override the base adjacency.
 pub(super) const INCREMENTAL: u32 = 8;
 /// Sections start on a page, so that reading one table does not touch another.
-const PAGE: usize = 4096;
+pub(super) const PAGE: usize = 4096;
 const ENTRY: usize = 32;
 /// Magic, version, number of sections and file length come before the list.
 const LIST: usize = 24;
@@ -118,13 +120,153 @@ pub(crate) struct Writer<'a> {
     at: u64,
     entries: Vec<Entry>,
     previous: Option<Previous>,
+    verified: Option<&'a Base>,
     limit: u64,
     shared: u64,
+    from_scratch: u64,
     checks: Vec<(u64, usize, u32)>,
     version: u32,
 }
 
+/// Equal-length replacements cancel the CRC's initial and final offsets.
+/// Combining with an all-zero CRC shifts the difference past the untouched suffix.
+fn shifted_difference(old: &[u8], new: &[u8], suffix: usize) -> u32 {
+    debug_assert_eq!(old.len(), new.len());
+    let mut delta = crc32fast::Hasher::new_with_initial_len(
+        crc32fast::hash(old) ^ crc32fast::hash(new),
+        new.len() as u64,
+    );
+    if suffix > 0 {
+        delta.combine(&crc32fast::Hasher::new_with_initial_len(0, suffix as u64));
+    }
+    delta.finalize()
+}
+
 impl Writer<'_> {
+    /// Reuse a verified section's checksum only when both the mapping and
+    /// the cloned extent refer to exactly the same bytes of the same revision.
+    fn table<T: Pod>(&mut self, kind: Section, part: u32, table: &Table<T>) -> Result<()> {
+        let start = self.at.next_multiple_of(PAGE as u64);
+        let bytes = bytemuck::cast_slice(table);
+        let len = bytes.len() as u64;
+        let Some((source, old)) = self
+            .verified
+            .and_then(|base| base.inherited(table))
+            .and_then(|source| {
+                let prev = &self.previous.as_ref()?.sections;
+                let old = *prev.entry(kind, part)?;
+                (source.map.same_revision(&prev.map)
+                    && old.start == source.start as u64
+                    && old.len == source.bytes as u64
+                    && len >= old.len)
+                    .then_some((source, old))
+            })
+        else {
+            return self.section(kind, part, &table[..]);
+        };
+        ensure!(
+            start.saturating_add(len) <= self.limit,
+            "graph store size limit exceeded"
+        );
+        let prefix = if start == old.start {
+            old.len
+        } else {
+            let (copied, reference) =
+                self.previous
+                    .as_ref()
+                    .unwrap()
+                    .align(self.out.get_ref(), kind, part, start, len);
+            if reference != Some(old.start) {
+                return self.section(kind, part, &table[..]);
+            }
+            copied
+        };
+        self.append(&[0; PAGE][..(start - self.at) as usize], Some(self.at))?;
+        let original = &source.map[source.start..source.start + source.bytes];
+        let mut crc = old.crc;
+        let mut pages = source
+            .pages(size_of::<T>())
+            .filter(|&p| {
+                let lo = p * PAGE;
+                let hi = (lo + PAGE).min(original.len());
+                original[lo..hi] != bytes[lo..hi]
+            })
+            .peekable();
+        while let Some(page) = pages.next() {
+            let lo = page * PAGE;
+            let mut hi = lo + PAGE;
+            // Group consecutive writes and checksum adjustments. Bound each
+            // read-back job even when a sorted lookup table shifts by many rows.
+            while hi - lo < 16 << 20 && pages.next_if_eq(&(hi / PAGE)).is_some() {
+                hi += PAGE;
+            }
+            hi = hi.min(original.len());
+            crc ^= shifted_difference(&original[lo..hi], &bytes[lo..hi], original.len() - hi);
+            if (lo as u64) < prefix {
+                self.skip_to(start + lo as u64)?;
+                self.write_run(table, lo, &bytes[lo..hi.min(prefix as usize)])?;
+            }
+        }
+        self.skip_to(start + prefix)?;
+        // The last incomplete page cannot be relocated. It is included
+        // in the inherited CRC but must be written at its new position.
+        let mut hash = crc32fast::Hasher::new_with_initial_len(crc, old.len);
+        hash.update(&bytes[original.len()..]);
+        for chunk in bytes[prefix as usize..].chunks(1 << 20) {
+            self.write_checked(chunk)?;
+        }
+        self.entries.push(Entry {
+            kind: kind as u32,
+            part,
+            start,
+            len,
+            crc: hash.finalize(),
+        });
+        Ok(())
+    }
+
+    fn skip_to(&mut self, at: u64) -> Result<()> {
+        if at != self.at {
+            self.out.seek(SeekFrom::Start(at))?;
+            self.shared += at - self.at;
+            self.at = at;
+        }
+        Ok(())
+    }
+
+    /// Repacking a growing cell matrix or ID index already put the new
+    /// suffix on disk. Share long runs with the scratch file until it closes.
+    fn write_run<T: Pod>(&mut self, table: &Table<T>, offset: usize, bytes: &[u8]) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if bytes.len() >= 1 << 20
+            && bytes.len().is_multiple_of(PAGE)
+            && let Some(file) = table.scratch_file()
+            && clone_range(
+                file,
+                offset as u64,
+                self.out.get_ref(),
+                self.at,
+                bytes.len() as u64,
+            )
+        {
+            self.checks
+                .push((self.at, bytes.len(), crc32fast::hash(bytes)));
+            self.at += bytes.len() as u64;
+            self.from_scratch += bytes.len() as u64;
+            self.out.seek(SeekFrom::Start(self.at))?;
+            return Ok(());
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (table, offset);
+        self.write_checked(bytes)
+    }
+
+    fn write_checked(&mut self, bytes: &[u8]) -> Result<()> {
+        self.checks
+            .push((self.at, bytes.len(), crc32fast::hash(bytes)));
+        self.append(bytes, None)
+    }
+
     // When the temporary file is a private reflink, skip runs of identical pages.
     // Always write padding too, as the previous section may have been longer.
     fn append(&mut self, bytes: &[u8], reference: Option<u64>) -> Result<()> {
@@ -244,6 +386,7 @@ impl Writer<'_> {
         if self.previous.is_some() {
             tracing::info!(
                 skipped_bytes = self.shared,
+                scratch_bytes = self.from_scratch,
                 file_bytes = self.at,
                 "saved graph using a private reflink"
             );
@@ -330,10 +473,10 @@ impl Sections {
 
 impl TagStore {
     fn write(&self, w: &mut Writer<'_>, kinds: [Section; 4]) -> Result<()> {
-        w.section(kinds[0], 0, &self.ends)?;
-        w.section(kinds[1], 0, &self.tags)?;
-        w.section(kinds[2], 0, &self.pair_ends)?;
-        w.section(kinds[3], 0, &self.bytes)
+        w.table(kinds[0], 0, &self.ends)?;
+        w.table(kinds[1], 0, &self.tags)?;
+        w.table(kinds[2], 0, &self.pair_ends)?;
+        w.table(kinds[3], 0, &self.bytes)
     }
 
     fn read(s: &Sections, kinds: [Section; 4]) -> Result<Self> {
@@ -349,20 +492,20 @@ impl TagStore {
 impl Cells {
     fn write(&self, w: &mut Writer<'_>) -> Result<()> {
         for (level, up) in self.up.iter().enumerate() {
-            w.section(Section::CellsUp, level as u32, up)?;
+            w.table(Section::CellsUp, level as u32, up)?;
         }
         for mode in crate::access::MODES {
             let overlay = &self.modes[mode as usize];
             for (level, l) in overlay.levels.iter().enumerate() {
                 let part = part(mode, level);
-                w.section(Section::CellRows, part, &l.rows)?;
-                w.section(Section::CellEntries, part, &l.entries)?;
-                w.section(Section::CellExits, part, &l.exits)?;
-                w.section(Section::CellPrices, part, &l.prices)?;
+                w.table(Section::CellRows, part, &l.rows)?;
+                w.table(Section::CellEntries, part, &l.entries)?;
+                w.table(Section::CellExits, part, &l.exits)?;
+                w.table(Section::CellPrices, part, &l.prices)?;
             }
             let mode = mode as u32;
-            w.section(Section::AreasByCell, mode, &overlay.areas_by_cell)?;
-            w.section(Section::AreasByArea, mode, &overlay.areas_by_area)?;
+            w.table(Section::AreasByCell, mode, &overlay.areas_by_cell)?;
+            w.table(Section::AreasByArea, mode, &overlay.areas_by_area)?;
         }
         Ok(())
     }
@@ -435,29 +578,36 @@ impl Previous {
             .find(|e| e.kind == kind as u32 && e.part == part)
             && old.start != start
         {
-            use rustix::ioctl::{self, Opcode, Setter};
-            const CLONE: Opcode = linux_raw_sys::ioctl::FICLONERANGE as Opcode;
-            use std::os::fd::AsRawFd;
             let len = old.len.min(size) / PAGE as u64 * PAGE as u64;
-            // A zero length means through EOF to FICLONERANGE.
             if len > 0 {
-                let range = linux_raw_sys::general::file_clone_range {
-                    src_fd: i64::from(self.source.as_raw_fd()),
-                    src_offset: old.start,
-                    src_length: len,
-                    dest_offset: start,
-                };
-
-                // SAFETY: Linux FICLONERANGE reads a file_clone_range through a
-                // pointer. Both descriptors and the request live through the call.
-                let cloned = unsafe { ioctl::ioctl(target, Setter::<CLONE, _>::new(range)) };
-                return (len, cloned.is_ok().then_some(old.start));
+                let cloned = clone_range(&self.source, old.start, target, start, len);
+                return (len, cloned.then_some(old.start));
             }
         }
         #[cfg(not(target_os = "linux"))]
         let _ = (target, kind, part, start, size);
         (0, None)
     }
+}
+
+/// A failed clone may already have copied a prefix. Callers must write
+/// the entire requested interval before publishing in that case.
+#[cfg(target_os = "linux")]
+fn clone_range(source: &File, offset: u64, target: &File, start: u64, len: u64) -> bool {
+    use rustix::ioctl::{self, Opcode, Setter};
+    use std::os::fd::AsRawFd;
+    const CLONE: Opcode = linux_raw_sys::ioctl::FICLONERANGE as Opcode;
+    // A zero length means through EOF to FICLONERANGE.
+    debug_assert!(len > 0);
+    let range = linux_raw_sys::general::file_clone_range {
+        src_fd: i64::from(source.as_raw_fd()),
+        src_offset: offset,
+        src_length: len,
+        dest_offset: start,
+    };
+    // SAFETY: Linux FICLONERANGE reads a file_clone_range through a
+    // pointer. Both descriptors and the request live through the call.
+    unsafe { ioctl::ioctl(target, Setter::<CLONE, _>::new(range)) }.is_ok()
 }
 
 fn clone_pages(target: &File, previous: Option<&Path>, limit: u64) -> Result<Option<Previous>> {
@@ -515,8 +665,10 @@ impl Graph {
             at: PAGE as u64,
             entries: Vec::new(),
             previous,
+            verified: self.data.summaries.as_ref().and_then(|s| s.base.as_deref()),
             limit,
             shared: 0,
+            from_scratch: 0,
             checks: Vec::new(),
             version: self.format_version().max(VERSION),
         };
@@ -541,14 +693,14 @@ impl Graph {
                 &serde_json::to_vec(&self.data.connectivity)?,
             )?;
         }
-        w.section(Section::BarrierUse, 0, &self.barrier_use)?;
+        w.table(Section::BarrierUse, 0, &self.barrier_use)?;
         self.data.barriers.write(&mut w, BARRIERS)?;
-        w.section(Section::RepeatedLights, 0, &self.repeated_lights)?;
-        w.section(Section::Vertices, 0, &self.data.vertices)?;
-        w.section(Section::Offsets, 0, &self.offsets)?;
-        w.section(Section::Arcs, 0, &self.arcs)?;
-        w.section(Section::Segments, 0, &self.data.segments)?;
-        w.section(Section::Points, 0, &self.data.points)?;
+        w.table(Section::RepeatedLights, 0, &self.repeated_lights)?;
+        w.table(Section::Vertices, 0, &self.data.vertices)?;
+        w.table(Section::Offsets, 0, &self.offsets)?;
+        w.table(Section::Arcs, 0, &self.arcs)?;
+        w.table(Section::Segments, 0, &self.data.segments)?;
+        w.table(Section::Points, 0, &self.data.points)?;
         self.data.classes.write(&mut w, CLASSES)?;
         let index = self.index();
         w.chunks(
@@ -557,19 +709,19 @@ impl Graph {
             index.levels.iter().map(|level| &level[..]),
         )?;
         if let Some(ids) = &index.ids {
-            w.section(Section::IndexIds, 0, ids)?;
+            w.table(Section::IndexIds, 0, ids)?;
         }
         for mode in crate::access::MODES {
-            w.section(Section::Components, mode as u32, self.connected(mode))?;
+            w.table(Section::Components, mode as u32, self.connected(mode))?;
         }
         if let Some(cells) = &self.cells {
             cells.write(&mut w)?;
         }
         if let Some(order) = &self.node_order {
-            w.section(Section::NodeOrder, 0, order)?;
+            w.table(Section::NodeOrder, 0, order)?;
         }
         if let Some(order) = &self.way_order {
-            w.section(Section::WayOrder, 0, order)?;
+            w.table(Section::WayOrder, 0, order)?;
         }
         let edits = self.edits.encode();
         if !edits.is_empty() {
@@ -580,7 +732,7 @@ impl Graph {
         file.as_file().sync_all()?;
         if verify {
             if cloned {
-                Self::check_revision(file.path(), &checks)?;
+                self.check_revision(file.path(), &checks)?;
             } else {
                 Self::verify(file.path())?;
             }
@@ -589,7 +741,7 @@ impl Graph {
         Ok(())
     }
 
-    fn check_revision(path: &Path, checks: &[(u64, usize, u32)]) -> Result<()> {
+    fn check_revision(&self, path: &Path, checks: &[(u64, usize, u32)]) -> Result<()> {
         let map = map_file(&File::open(path)?)?;
         checks
             .par_iter()
@@ -605,9 +757,13 @@ impl Graph {
                 Ok(())
             })?;
         let graph = Self::open(path)?;
-        graph.check_references()?;
-        crate::turns::check(&graph, &graph.rules)?;
+        let localized = self.check_changes(&graph)?;
+        if !localized {
+            graph.check_references()?;
+            crate::turns::check(&graph, &graph.rules)?;
+        }
         tracing::info!(
+            localized,
             chunks = checks.len(),
             bytes = checks.iter().map(|c| c.1).sum::<usize>(),
             "verified changed graph chunks"
@@ -761,52 +917,80 @@ impl Graph {
         Ok(graph)
     }
 
-    /// Whether every number that points into another table points inside it.
-    fn check_references(&self) -> Result<()> {
-        let (vertices, segments) = (self.vertices().len(), self.segments().len());
+    fn valid_segment(&self, s: &Segment) -> bool {
+        let vertices = self.vertices().len();
         let points = self.data.points.len();
+
+        if s.retired() {
+            let mut slot = *s;
+            if self.format_version() >= INCREMENTAL {
+                slot.span.way = 0;
+            }
+            return self.format_version() >= STABLE
+                && bytemuck::bytes_of(&slot).iter().all(|&b| b == 0);
+        }
+        s.from.0.max(s.to.0) < vertices as u32
+            && (self.format_version() < STABLE_VERTICES
+                || (!self.vertices()[s.from.0 as usize].retired()
+                    && !self.vertices()[s.to.0 as usize].retired()))
+            && s.span.last > s.span.first
+            && s.offset as usize + ((s.span.last - s.span.first) as usize) < points
+            && s.class as usize <= self.data.classes.len()
+            && s.group as usize <= self.groups.len()
+    }
+
+    fn valid_vertex(&self, i: usize) -> bool {
+        let v = &self.vertices()[i];
+
+        if v.retired() {
+            return self.format_version() >= STABLE_VERTICES
+                && v.pass == 128
+                && (self.format_version() >= INCREMENTAL || v.node == 0)
+                && v.barrier() == 0
+                && v.cell == 0
+                && self.outgoing(crate::VertexId(i as u32)).is_empty();
+        }
+        v.coord.valid() && v.barrier() as usize <= self.data.barriers.len()
+    }
+
+    fn valid_outgoing(&self, i: usize) -> bool {
+        let v = crate::VertexId(i as u32);
+        let row = self.outgoing(v);
+        row.windows(2).all(|p| p[0] < p[1])
+            && row.iter().all(|a| {
+                self.segments()
+                    .get(a.segment().0 as usize)
+                    .is_some_and(|s| {
+                        !s.retired() && s.enabled(a.reverse()) && s.ends(a.reverse()).0 == v
+                    })
+            })
+    }
+
+    fn valid_stores(&self) -> bool {
         let ascending = |ends: &[u32], last: usize| {
             ends.is_sorted() && ends.last().is_none_or(|&end| end as usize == last)
         };
         let inside = |rows: &[u32], len: usize| rows.par_iter().all(|&i| (i as usize) < len);
-        let stores = [&self.data.classes, &self.data.barriers].iter().all(|t| {
+        [&self.data.classes, &self.data.barriers].iter().all(|t| {
             ascending(&t.ends, t.tags.len())
                 && ascending(&t.pair_ends, t.bytes.len())
                 && inside(&t.tags, t.pair_ends.len())
-        });
-        let rows = self.segments().par_iter().all(|s| {
-            if s.retired() {
-                let mut slot = *s;
-                if self.format_version() >= INCREMENTAL {
-                    slot.span.way = 0;
-                }
-                return self.format_version() >= STABLE
-                    && bytemuck::bytes_of(&slot).iter().all(|&b| b == 0);
-            }
-            s.from.0.max(s.to.0) < vertices as u32
-                && (self.format_version() < STABLE_VERTICES
-                    || (!self.vertices()[s.from.0 as usize].retired()
-                        && !self.vertices()[s.to.0 as usize].retired()))
-                && s.span.last > s.span.first
-                && s.offset as usize + ((s.span.last - s.span.first) as usize) < points
-                && s.class as usize <= self.data.classes.len()
-                && s.group as usize <= self.groups.len()
-        });
+        })
+    }
+
+    /// Whether every number that points into another table points inside it.
+    fn check_references(&self) -> Result<()> {
+        let (vertices, segments) = (self.vertices().len(), self.segments().len());
+        let stores = self.valid_stores();
+        let inside = |rows: &[u32], len: usize| rows.par_iter().all(|&i| (i as usize) < len);
+        let rows = self.segments().par_iter().all(|s| self.valid_segment(s));
         ensure!(
-            ascending(&self.offsets, self.arcs.len()) && self.offsets.first() == Some(&0),
+            self.offsets.first() == Some(&0)
+                && self.offsets.is_sorted()
+                && self.offsets.last().map(|&v| v as usize) == Some(self.arcs.len()),
             "invalid adjacency offsets"
         );
-        let barriers = self.vertices().par_iter().enumerate().all(|(i, v)| {
-            if v.retired() {
-                return self.format_version() >= STABLE_VERTICES
-                    && v.pass == 128
-                    && (self.format_version() >= INCREMENTAL || v.node == 0)
-                    && v.barrier() == 0
-                    && v.cell == 0
-                    && self.outgoing(crate::VertexId(i as u32)).is_empty();
-            }
-            v.coord.valid() && v.barrier() as usize <= self.data.barriers.len()
-        });
+        let barriers = (0..vertices).into_par_iter().all(|i| self.valid_vertex(i));
         // Unique, correctly placed arcs and the total together also rule out
         // a missing override that would silently hide a new direction.
         let expected: usize = self
@@ -815,18 +999,9 @@ impl Graph {
             .map(|s| usize::from(s.enabled(false)) + usize::from(s.enabled(true)))
             .sum();
         let arcs = expected == self.arc_count()
-            && (0..vertices).into_par_iter().all(|i| {
-                let v = crate::VertexId(i as u32);
-                let row = self.outgoing(v);
-                row.windows(2).all(|p| p[0] < p[1])
-                    && row.iter().all(|a| {
-                        self.segments()
-                            .get(a.segment().0 as usize)
-                            .is_some_and(|s| {
-                                !s.retired() && s.enabled(a.reverse()) && s.ends(a.reverse()).0 == v
-                            })
-                    })
-            });
+            && (0..vertices)
+                .into_par_iter()
+                .all(|i| self.valid_outgoing(i));
         let orders = [(&self.node_order, vertices), (&self.way_order, segments)]
             .into_iter()
             .all(|(order, len)| order.as_ref().is_none_or(|o| inside(o, len)));

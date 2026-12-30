@@ -15,7 +15,7 @@ pub(crate) enum Table<T: 'static> {
     Heap(Vec<T>),
     Scratch(Scratch<T>),
     Mapped(Mapped<T>),
-    Private(MmapMut),
+    Private(MmapMut, Option<Origin>),
 }
 
 /// Rows in an unlinked temporary file. Under pressure the kernel writes pages back to it
@@ -25,6 +25,7 @@ pub(crate) struct Scratch<T> {
     map: MmapMut,
     len: usize,
     rows: PhantomData<T>,
+    origin: Option<Origin>,
 }
 
 /// A range of rows in a graph file.
@@ -32,7 +33,42 @@ pub(crate) struct Mapped<T: 'static> {
     /// Cut out and checked once, because a search looks up several rows per step. It only
     /// lives as long as `map`, so it never leaves this module with this lifetime.
     rows: &'static [T],
-    map: Arc<Mapping>,
+    origin: Origin,
+}
+
+/// Exact prefix inherited from an immutable graph. Every mutable access
+/// either records the affected pages or discards the proof of inheritance.
+#[derive(Clone)]
+pub(super) struct Origin {
+    pub(super) map: Arc<Mapping>,
+    pub(super) start: usize,
+    pub(super) bytes: usize,
+    pub(super) edits: Vec<std::ops::Range<usize>>,
+}
+
+impl Origin {
+    /// A single insertion can shift gigabytes of packed rows. Store and
+    /// sort just the edited ranges, visiting each inherited page once.
+    pub(super) fn pages(&self, width: usize) -> impl Iterator<Item = usize> {
+        use crate::storage::PAGE;
+        let mut spans: Vec<_> = self
+            .edits
+            .iter()
+            .map(|range| {
+                (
+                    range.start * width / PAGE,
+                    (range.end * width).div_ceil(PAGE),
+                )
+            })
+            .collect();
+        spans.sort_unstable();
+        let mut next = 0;
+        spans.into_iter().flat_map(move |(start, end)| {
+            let range = start.max(next)..end;
+            next = next.max(end);
+            range
+        })
+    }
 }
 
 impl<T: 'static> Default for Table<T> {
@@ -59,7 +95,7 @@ impl<T: 'static> std::fmt::Debug for Table<T> {
             Self::Heap(rows) => ("heap", rows.len()),
             Self::Scratch(rows) => ("scratch", rows.len),
             Self::Mapped(table) => ("mapped", table.rows.len()),
-            Self::Private(map) => ("private", map.len() / size_of::<T>()),
+            Self::Private(map, _) => ("private", map.len() / size_of::<T>()),
         };
         write!(f, "Table({kind}, {len} rows)")
     }
@@ -73,12 +109,55 @@ impl<T: Pod> Deref for Table<T> {
             Self::Heap(rows) => rows,
             Self::Scratch(rows) => bytemuck::cast_slice(&rows.map[..rows.len * size_of::<T>()]),
             Self::Mapped(table) => table.rows,
-            Self::Private(map) => bytemuck::cast_slice(map),
+            Self::Private(map, _) => bytemuck::cast_slice(map),
         }
     }
 }
 
 impl<T: Pod> Table<T> {
+    pub(super) fn origin(&self) -> Option<&Origin> {
+        match self {
+            Self::Mapped(t) => Some(&t.origin),
+            Self::Scratch(t) => t.origin.as_ref(),
+            Self::Private(_, source) => source.as_ref(),
+            Self::Heap(_) => None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn scratch_file(&self) -> Option<&File> {
+        if let Self::Scratch(rows) = self {
+            Some(&rows.file)
+        } else {
+            None
+        }
+    }
+
+    fn tracking(&mut self) -> Option<&mut Option<Origin>> {
+        match self {
+            Self::Scratch(t) => Some(&mut t.origin),
+            Self::Private(_, source) => Some(source),
+            _ => None,
+        }
+    }
+
+    /// Keep a bounded record of which original pages may need publishing.
+    pub(crate) fn edit_range(&mut self, range: std::ops::Range<usize>) -> Result<&mut [T]> {
+        self.privatize()?;
+        if let Some(track) = self.tracking()
+            && let Some(source) = track
+        {
+            if source.edits.len() >= 1 << 17 {
+                *track = None;
+            } else if range.start * size_of::<T>() < source.bytes && !range.is_empty() {
+                source
+                    .edits
+                    .push(range.start..range.end.min(source.bytes / size_of::<T>()));
+            }
+        }
+        Ok(&mut self.mutable()[range])
+    }
+
     /// An empty table that grows on the heap, or in `dir` when given.
     pub(crate) fn new_in(dir: Option<&Path>) -> Result<Self> {
         Ok(match dir {
@@ -99,7 +178,12 @@ impl<T: Pod> Table<T> {
         let rows = unsafe { std::slice::from_raw_parts(rows.as_ptr(), rows.len()) };
         Ok(Self::Mapped(Mapped {
             rows,
-            map: Arc::clone(map),
+            origin: Origin {
+                map: Arc::clone(map),
+                start,
+                bytes,
+                edits: Vec::new(),
+            },
         }))
     }
 
@@ -120,9 +204,30 @@ impl<T: Pod> Table<T> {
                 rows.map[rows.len * size..end * size].copy_from_slice(bytemuck::cast_slice(new));
                 rows.len = end;
             }
-            Self::Mapped(_) | Self::Private(_) => {
+            Self::Mapped(_) | Self::Private(..) => {
                 anyhow::bail!("a table in a graph file cannot grow")
             }
+        }
+        Ok(())
+    }
+
+    /// Shorten a newly constructed table. A subsequent append can overwrite
+    /// bytes inherited from the source without going through `edit_range`.
+    pub(super) fn truncate(&mut self, len: usize) -> Result<()> {
+        anyhow::ensure!(len <= self.len(), "cannot grow by truncating a table");
+        match self {
+            Self::Heap(rows) => rows.truncate(len),
+            Self::Scratch(rows) => {
+                if rows
+                    .origin
+                    .as_ref()
+                    .is_some_and(|s| len * size_of::<T>() < s.bytes)
+                {
+                    rows.origin = None;
+                }
+                rows.len = len;
+            }
+            Self::Mapped(_) | Self::Private(..) => anyhow::bail!("cannot truncate a mapped table"),
         }
         Ok(())
     }
@@ -132,7 +237,7 @@ impl<T: Pod> Table<T> {
         match self {
             Self::Heap(rows) => rows.try_reserve_exact(len)?,
             Self::Scratch(rows) => rows.reserve(rows.len + len)?,
-            Self::Mapped(_) | Self::Private(_) => (),
+            Self::Mapped(_) | Self::Private(..) => (),
         }
         Ok(())
     }
@@ -142,12 +247,15 @@ impl<T: Pod> Table<T> {
     pub(crate) fn read_in_order(&self) -> Result<()> {
         match self {
             Self::Heap(_) => (),
-            Self::Private(map) => map.advise(Advice::Sequential)?,
+            Self::Private(map, _) => map.advise(Advice::Sequential)?,
             Self::Scratch(rows) => rows.map.advise(Advice::Sequential)?,
             Self::Mapped(table) => {
-                let start = table.rows.as_ptr() as usize - table.map.as_ptr() as usize;
+                let start = table.rows.as_ptr() as usize - table.origin.map.as_ptr() as usize;
                 let len = size_of_val(table.rows);
-                table.map.advise_range(Advice::Sequential, start, len)?;
+                table
+                    .origin
+                    .map
+                    .advise_range(Advice::Sequential, start, len)?;
             }
         }
         Ok(())
@@ -179,14 +287,16 @@ impl<T: Pod> Table<T> {
     pub(super) fn seed(&mut self, source: &Self) -> Result<usize> {
         #[cfg(target_os = "linux")]
         if let (Self::Scratch(out), Self::Mapped(input)) = (self, source) {
+            out.origin = None;
             out.reserve(input.rows.len())?;
-            let mut start = (input.rows.as_ptr() as usize - input.map.as_ptr() as usize) as u64;
+            let mut start =
+                (input.rows.as_ptr() as usize - input.origin.map.as_ptr() as usize) as u64;
             let mut end = 0;
             let bytes = size_of_val(input.rows);
             while (end as usize) < bytes {
                 let left = bytes - end as usize;
                 match rustix::fs::copy_file_range(
-                    &input.map.file,
+                    &input.origin.map.file,
                     Some(&mut start),
                     &out.file,
                     Some(&mut end),
@@ -209,7 +319,11 @@ impl<T: Pod> Table<T> {
         if let Self::Scratch(out) = self {
             out.len = copied;
         }
-        self.extend(&source[copied..])
+        self.extend(&source[copied..])?;
+        if let Self::Scratch(out) = self {
+            out.origin = source.origin().cloned();
+        }
+        Ok(())
     }
 
     /// Avoid dirtying a shared extent when the reconstructed row is identical.
@@ -231,30 +345,42 @@ impl<T: Pod> Table<T> {
         };
         Some(Self::Mapped(Mapped {
             rows: table.rows,
-            map: Arc::clone(&table.map),
+            origin: table.origin.clone(),
         }))
     }
 
     /// A sparse update gets a private mapping of this section. Only pages that
     /// actually change consume anonymous memory, and none go to the scratch disk.
     pub(crate) fn edit(&mut self) -> Result<&mut [T]> {
+        self.privatize()?;
+        Ok(self.make_mut())
+    }
+
+    fn privatize(&mut self) -> Result<()> {
         if let Self::Mapped(table) = self
             && !table.rows.is_empty()
         {
-            let offset = table.rows.as_ptr() as usize - table.map.as_ptr() as usize;
+            let offset = table.rows.as_ptr() as usize - table.origin.map.as_ptr() as usize;
             let mut options = memmap2::MmapOptions::new();
             options.offset(offset as u64).len(size_of_val(table.rows));
             // SAFETY: the retained handle denotes the same immutable published inode
             // as the checked section. Writes are private to this new mapping.
-            let map = unsafe { options.map_copy(&table.map.file) }?;
-            *self = Self::Private(map);
+            let map = unsafe { options.map_copy(&table.origin.map.file) }?;
+            *self = Self::Private(map, Some(table.origin.clone()));
         }
-        Ok(self.make_mut())
+        Ok(())
     }
 
     /// Rows to change in place. A graph file is never written through its mapping: its rows
     /// are copied to the heap first.
     pub(crate) fn make_mut(&mut self) -> &mut [T] {
+        if let Some(source) = self.tracking() {
+            *source = None;
+        }
+        self.mutable()
+    }
+
+    fn mutable(&mut self) -> &mut [T] {
         if let Self::Mapped(_) = self {
             *self = Self::Heap(self.to_vec());
         }
@@ -263,7 +389,7 @@ impl<T: Pod> Table<T> {
             Self::Scratch(rows) => {
                 bytemuck::cast_slice_mut(&mut rows.map[..rows.len * size_of::<T>()])
             }
-            Self::Private(map) => bytemuck::cast_slice_mut(map),
+            Self::Private(map, _) => bytemuck::cast_slice_mut(map),
             Self::Mapped(_) => unreachable!("copied above"),
         }
     }
@@ -279,6 +405,7 @@ impl<T: Pod> Scratch<T> {
             file,
             len: 0,
             rows: PhantomData,
+            origin: None,
         })
     }
 
@@ -302,10 +429,42 @@ fn map_scratch(file: &File) -> Result<MmapMut> {
     Ok(unsafe { MmapMut::map_mut(file) }?)
 }
 
+#[cfg(target_os = "linux")]
+#[derive(PartialEq, Eq)]
+struct Identity(u64, u64, u64, i64, i64);
+
+#[cfg(target_os = "linux")]
+fn identity(file: &File) -> Result<Identity> {
+    use std::os::unix::fs::MetadataExt;
+    let m = file.metadata()?;
+    Ok(Identity(
+        m.dev(),
+        m.ino(),
+        m.len(),
+        m.ctime(),
+        m.ctime_nsec(),
+    ))
+}
+
 pub(crate) struct Mapping {
+    #[cfg(target_os = "linux")]
+    id: Identity,
     map: Mmap,
     file: File,
 }
+impl Mapping {
+    pub(super) fn same_revision(&self, other: &Self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.id == other.id
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            std::ptr::eq(self, other)
+        }
+    }
+}
+
 impl Deref for Mapping {
     type Target = Mmap;
     fn deref(&self) -> &Mmap {
@@ -323,6 +482,8 @@ pub(crate) fn map_file(file: &File) -> Result<Arc<Mapping>> {
     Ok(Arc::new(Mapping {
         map,
         file: file.try_clone()?,
+        #[cfg(target_os = "linux")]
+        id: identity(file)?,
     }))
 }
 

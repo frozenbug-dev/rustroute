@@ -10,7 +10,7 @@
 //! The costs come from `Policy::transition` and hold for the built-in rules alone. A search with
 //! other rules does not use them, and one with live data stays off the cells it affects.
 use crate::{
-    ArcId, Graph, Mode, Policy, VertexId,
+    ArcId, Graph, Mode, Policy, SegmentId, VertexId,
     access::MODES,
     policy::{Approach, Phase},
     search::{Cost, Position},
@@ -21,7 +21,9 @@ use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
 use std::{
     cmp::Reverse,
-    collections::{BinaryHeap, HashMap, HashSet},
+    collections::{BTreeMap, BinaryHeap, HashMap, HashSet},
+    ops::Range,
+    path::Path,
 };
 
 /// The most vertices in a cell of each level, finest first.
@@ -123,34 +125,303 @@ pub(crate) struct Cells {
     pub modes: [Overlay; 3],
 }
 
-impl Overlay {
-    /// Translate both axes in place only if no crossing disappears or changes
-    /// order. Otherwise the general pass rebuilds axes and matches clean cells.
-    fn translate(&mut self, ids: Option<&[u32]>) -> Result<bool> {
-        let Some(ids) = ids else { return Ok(true) };
-        let translated = |c: &Crossing| ids.get(c.history as usize).copied().unwrap_or(u32::MAX);
-        for level in &self.levels {
-            for axis in [&level.entries, &level.exits] {
-                if axis.iter().any(|c| translated(c) == u32::MAX)
-                    || axis
-                        .windows(2)
-                        .any(|p| p[0].arc == p[1].arc && translated(&p[0]) >= translated(&p[1]))
-                {
-                    return Ok(false);
-                }
+/// Changes to the two sorted axes of a cell's matrix. An empty list still
+/// removes previous crossings on the changed roads and translates histories.
+#[derive(Default)]
+struct Axes {
+    entries: Vec<Crossing>,
+    exits: Vec<Crossing>,
+}
+
+/// Built-in modes normally share the same two turn tries. Conditional
+/// restrictions can give an individual policy a different numbering.
+#[derive(Default)]
+struct Numbering {
+    ids: Option<Vec<u32>>,
+    renamed: Vec<ArcId>,
+    histories: HashMap<ArcId, Vec<u32>>,
+}
+
+impl Numbering {
+    fn new(
+        before: &Policy<'_>,
+        after: &Policy<'_>,
+        changed_rules: bool,
+        changed: &HashSet<ArcId>,
+    ) -> Self {
+        let mut numbering = Self::default();
+        if changed_rules {
+            numbering.ids = Some(
+                before
+                    .turns()
+                    .translate(after.turns(), &mut numbering.renamed),
+            );
+        }
+        if !changed.is_empty() {
+            numbering.histories = after.turns().histories_for(|arc| changed.contains(&arc));
+        }
+        numbering
+    }
+}
+
+#[derive(Default)]
+struct Boundaries {
+    rows: BTreeMap<(usize, u32), Axes>,
+}
+
+impl Boundaries {
+    fn mark(&mut self, cells: &Cells, graph: &Graph, arc: ArcId, add: &[u32]) {
+        let Some(s) = graph.segments().get(arc.segment().0 as usize) else {
+            return;
+        };
+        if s.retired() {
+            return;
+        }
+        let (from, to) = graph.crossed(arc);
+        for level in 0..cells.levels() {
+            let (a, b) = (cells.cell(level, from), cells.cell(level, to));
+            if a == b {
+                break;
+            }
+            let values = add.iter().map(|&history| Crossing { arc, history });
+            self.rows
+                .entry((level, a))
+                .or_default()
+                .exits
+                .extend(values.clone());
+            self.rows
+                .entry((level, b))
+                .or_default()
+                .entries
+                .extend(values);
+        }
+    }
+
+    /// Only changed roads, changed restrictions and renumbered prefixes
+    /// can change an axis. The other boundary roads survive in their slots.
+    fn plan(
+        cells: &Cells,
+        policy: &Policy<'_>,
+        before: &Policy<'_>,
+        changed: &HashSet<ArcId>,
+        numbering: &Numbering,
+    ) -> Self {
+        let mut plan = Self::default();
+        for &arc in &numbering.renamed {
+            plan.mark(cells, before.graph, arc, &[]);
+        }
+        for &arc in changed {
+            if let Some(s) = before.graph.segments().get(arc.segment().0 as usize)
+                && !s.retired()
+                && before.public(arc)
+            {
+                plan.mark(cells, before.graph, arc, &[]);
+            }
+            if let Some(s) = policy.graph.segments().get(arc.segment().0 as usize)
+                && !s.retired()
+                && policy.public(arc)
+            {
+                let add = numbering
+                    .histories
+                    .get(&arc)
+                    .map_or(&[0][..], Vec::as_slice);
+                plan.mark(cells, policy.graph, arc, add);
             }
         }
-        for level in &mut self.levels {
-            for axis in [&mut level.entries, &mut level.exits] {
-                for c in axis.edit()? {
-                    let id = translated(c);
-                    if c.history != id {
-                        c.history = id;
+        plan
+    }
+
+    /// Check every replacement before writing. A change in the length of
+    /// either axis also moves the following matrices in the packed section.
+    fn patch(
+        self,
+        overlay: &mut Overlay,
+        changed: &HashSet<ArcId>,
+        ids: Option<&[u32]>,
+        dirty: &mut Open,
+        dir: Option<&Path>,
+    ) -> Result<bool> {
+        let mut patches = Vec::new();
+        patches.resize_with(overlay.levels.len(), Vec::new);
+        for ((level, cell), mut rows) in self.rows {
+            let current = &overlay.levels[level];
+            let [a, b] = [current.rows[cell as usize], current.rows[cell as usize + 1]];
+            let entries = &current.entries[a.entries as usize..b.entries as usize];
+            let exits = &current.exits[a.exits as usize..b.exits as usize];
+            if entries.is_empty() && exits.is_empty() && dirty.contains(level, cell) {
+                // A former overflow has no stored axes to splice into. Recheck
+                // the whole boundary in case the new prices now fit.
+                tracing::info!(level, cell, "rechecking a cell without stored crossings");
+                return Ok(false);
+            }
+            for (prior, next) in [(entries, &mut rows.entries), (exits, &mut rows.exits)] {
+                for mut crossing in prior.iter().copied() {
+                    if changed.contains(&crossing.arc) {
+                        continue;
                     }
+                    if let Some(ids) = ids {
+                        let id = ids
+                            .get(crossing.history as usize)
+                            .copied()
+                            .unwrap_or(u32::MAX);
+                        if id == u32::MAX {
+                            tracing::info!(
+                                level,
+                                cell,
+                                ?crossing,
+                                "turn history could not be translated"
+                            );
+                            return Ok(false);
+                        }
+                        crossing.history = id;
+                    }
+                    next.push(crossing);
+                }
+                if !next.is_sorted() || next.len() != prior.len() {
+                    next.sort_unstable();
+                    // A pure renumbering can swap two histories of the same
+                    // road. Only the cell with a reordered axis needs pricing.
+                    dirty.0.resize_with(overlay.levels.len(), HashSet::new);
+                    dirty.0[level].insert(cell);
                 }
             }
+            if rows.entries != entries || rows.exits != exits {
+                patches[level].push((cell, rows));
+            }
+        }
+        for (level, changes) in overlay.levels.iter_mut().zip(patches) {
+            level.replace_axes(&changes, dir)?;
         }
         Ok(true)
+    }
+}
+
+/// A replacement in a packed axis or matrix table. New matrices only need
+/// space reserved here, as their prices are recomputed from the new axes.
+struct Replacement<'a, T> {
+    range: Range<usize>,
+    len: usize,
+    values: Option<&'a [T]>,
+}
+
+impl<'a, T> Replacement<'a, T> {
+    fn axis(start: u32, end: u32, values: &'a [T]) -> Self {
+        Self {
+            range: start as usize..end as usize,
+            len: values.len(),
+            values: Some(values),
+        }
+    }
+}
+
+fn repack<T: Pod + PartialEq>(
+    table: &mut Table<T>,
+    changes: &[Replacement<'_, T>],
+    dir: Option<&Path>,
+) -> Result<()> {
+    if changes.iter().all(|c| c.len == c.range.len()) {
+        for c in changes {
+            if let Some(values) = c.values
+                && table[c.range.clone()] != *values
+            {
+                table.edit_range(c.range.clone())?.copy_from_slice(values);
+            }
+        }
+        return Ok(());
+    }
+
+    // One insertion can move a long suffix. Share the unshifted ranges and
+    // write shifted runs directly into the scratch file, never a heap copy.
+    let mut next = Table::new_in(dir)?;
+    next.copy_prefix(table)?;
+    let len = changes
+        .iter()
+        .try_fold(table.len(), |len, c| {
+            len.checked_sub(c.range.len())?.checked_add(c.len)
+        })
+        .context("packed cell table overflow")?;
+    if len < next.len() {
+        next.truncate(len)?;
+    } else {
+        next.reserve_exact(len - next.len())?;
+        let zeros = [T::zeroed(); 1024];
+        while next.len() < len {
+            next.extend(&zeros[..zeros.len().min(len - next.len())])?;
+        }
+    }
+    let (mut src, mut dst) = (0, 0);
+    let mut moved = 0;
+    for c in changes {
+        let gap = c.range.start - src;
+        if src != dst && gap > 0 {
+            next.edit_range(dst..dst + gap)?
+                .copy_from_slice(&table[src..c.range.start]);
+            moved += gap;
+        }
+        dst += gap;
+        if let Some(values) = c.values {
+            next.edit_range(dst..dst + c.len)?.copy_from_slice(values);
+        }
+        dst += c.len;
+        src = c.range.end;
+    }
+    if src != dst && src < table.len() {
+        next.edit_range(dst..len)?.copy_from_slice(&table[src..]);
+        moved += table.len() - src;
+    }
+    tracing::info!(
+        before = table.len(),
+        after = len,
+        moved_bytes = moved * size_of::<T>(),
+        "repacked cell table"
+    );
+    *table = next;
+    Ok(())
+}
+
+impl Level {
+    fn replace_axes(&mut self, changes: &[(u32, Axes)], dir: Option<&Path>) -> Result<()> {
+        let (mut entries, mut exits, mut prices) = (Vec::new(), Vec::new(), Vec::new());
+        for (cell, axes) in changes {
+            let i = *cell as usize;
+            let (a, b) = (self.rows[i], self.rows[i + 1]);
+            entries.push(Replacement::axis(a.entries, b.entries, &axes.entries));
+            exits.push(Replacement::axis(a.exits, b.exits, &axes.exits));
+            prices.push(Replacement {
+                range: a.prices as usize..b.prices as usize,
+                len: axes
+                    .entries
+                    .len()
+                    .checked_mul(axes.exits.len())
+                    .context("cell matrix overflow")?,
+                values: None,
+            });
+        }
+        let mut delta = [0_i64; 3];
+        for (i, (cell, _)) in changes.iter().enumerate() {
+            delta[0] += entries[i].len as i64 - entries[i].range.len() as i64;
+            delta[1] += exits[i].len as i64 - exits[i].range.len() as i64;
+            delta[2] += prices[i].len as i64 - prices[i].range.len() as i64;
+            if delta != [0; 3] {
+                let end = changes
+                    .get(i + 1)
+                    .map_or(self.rows.len(), |&(next, _)| next as usize + 1);
+                for row in self.rows.edit_range(*cell as usize + 1..end)? {
+                    row.entries = u32::try_from(i64::from(row.entries) + delta[0])?;
+                    row.exits = u32::try_from(i64::from(row.exits) + delta[1])?;
+                    row.prices = row
+                        .prices
+                        .checked_add_signed(delta[2])
+                        .context("cell matrix overflow")?;
+                }
+            }
+        }
+        repack(&mut self.entries, &entries, dir)?;
+        repack(&mut self.exits, &exits, dir)?;
+        // An axis may only have renamed histories, with its prices still
+        // reusable. Move those matrices with the unmodified runs.
+        prices.retain(|c| c.range.len() != c.len);
+        repack(&mut self.prices, &prices, dir)
     }
 }
 
@@ -199,7 +470,10 @@ impl Cells {
 
     /// Whether every number that points into another table points inside it.
     pub(crate) fn fits(&self, graph: &Graph) -> bool {
-        let finest = finest_cells(graph);
+        self.fits_with_count(graph, finest_cells(graph))
+    }
+
+    pub(super) fn fits_with_count(&self, graph: &Graph, finest: usize) -> bool {
         self.up
             .iter()
             .all(|up| up.len() == finest && up.windows(2).all(|w| w[0] == w[1] || w[0] + 1 == w[1]))
@@ -215,7 +489,7 @@ impl Cells {
     }
 }
 
-fn finest_cells(graph: &Graph) -> usize {
+pub(super) fn finest_cells(graph: &Graph) -> usize {
     // Only needed during construction and full verification. Updated graphs can append
     // junctions to any cell without renumbering the untouched roads.
     if graph.format_version() >= crate::storage::PATCHED {
@@ -233,6 +507,9 @@ impl Graph {
     /// Number the graph by cells and price the ways through them. Vertices within a cell are in
     /// Morton order, so that neighbours in space are neighbours in the tables at every scale.
     pub(super) fn with_cells(mut self, sizes: &[u32], limit: u32) -> Result<Self> {
+        if let Some(summary) = self.data.summaries.as_mut() {
+            summary.counts.clear();
+        }
         // Worked out again for the new numbers, and too big to keep for nothing.
         let preserve = self.format_version() >= crate::storage::PATCHED;
         if !preserve {
@@ -350,17 +627,40 @@ impl Graph {
     }
 
     fn fit_update(&mut self, old: &Self) -> Result<bool> {
-        if !old.by_place || old.cells.is_none() {
+        let prefix = old.vertices().len();
+        if !old.by_place || old.cells.is_none() || self.vertices().len() < prefix {
             return Ok(false);
         }
-        let mut counts = vec![0_u32; finest_cells(old)];
+        // A splice keeps every surviving junction in its previous slot and
+        // cell. Account for retirements before placing any new junctions.
+        let (mut counts, start) = if let Some(old_counts) = old.data.summaries.as_ref()
+            && !old_counts.counts.is_empty()
+        {
+            let mut counts = old_counts.counts.clone();
+            let changed: HashSet<_> = self.data.changed_vertices.iter().copied().collect();
+            for id in changed {
+                let i = id.0 as usize;
+                if i < prefix && !old.vertices()[i].retired() && self.vertices()[i].retired() {
+                    let Some(n) = counts.get_mut(old.finest_cell(id) as usize) else {
+                        return Ok(false);
+                    };
+                    *n = n.checked_sub(1).context("inconsistent cell counts")?;
+                }
+            }
+            (counts, prefix)
+        } else {
+            (vec![0_u32; finest_cells(old)], 0)
+        };
         let mut pending = Vec::new();
-        for (i, v) in self.active_vertices() {
+        for (i, v) in self.vertices().iter().enumerate().skip(start) {
+            if v.retired() {
+                continue;
+            }
             if let Some(n) = counts.get_mut(v.cell as usize)
                 && *n < SIZES[0]
             {
                 *n += 1;
-            } else if i >= old.vertices().len() && pending.len() < SIZES[0] as usize {
+            } else if i >= prefix && pending.len() < SIZES[0] as usize {
                 pending.push(i);
             } else {
                 return Ok(false);
@@ -370,10 +670,16 @@ impl Graph {
             let Some(cell) = old.nearby_cell(self.vertices()[i].coord, &counts) else {
                 return Ok(false);
             };
-            self.data.vertices.edit()?[i].cell = cell;
+            self.data.vertices.edit_range(i..i + 1)?[0].cell = cell;
             counts[cell as usize] += 1;
         }
-        Ok(!counts.contains(&0))
+        if counts.contains(&0) {
+            return Ok(false);
+        }
+        if let Some(summary) = self.data.summaries.as_mut() {
+            summary.counts = counts;
+        }
+        Ok(true)
     }
 
     /// Reuse the old partition after splicing. Searches need nested, contiguous
@@ -388,32 +694,54 @@ impl Graph {
         };
         self.by_place = true;
         let mut dirty = Open::default();
-        let fixed = self.internal_edits(&old, &cells, recut, &mut dirty);
+        let mut changed = HashSet::new();
+        let stable = self.internal_edits(&old, &cells, recut, &mut dirty, &mut changed);
         let changed_rules = self.rules != old.rules;
-        let fixed = self.control_edits(&old, &cells, &mut dirty, changed_rules) && fixed;
-        tracing::info!(fixed, changed_rules, dirty_cells=?dirty.0.iter().map(HashSet::len).collect::<Vec<_>>(), "retained graph partition");
+        self.control_edits(&old, &cells, &mut dirty, changed_rules, &mut changed);
+        tracing::info!(stable, changed_rules, crossings = changed.len(), dirty_cells=?dirty.0.iter().map(HashSet::len).collect::<Vec<_>>(), "retained graph partition");
+        let mut shared = None;
         for mode in MODES {
             let mut previous = std::mem::take(&mut cells.modes[mode as usize]);
-            let ids = changed_rules.then(|| {
-                old.default_policy(mode)
-                    .turns()
-                    .translate(self.default_policy(mode).turns())
-            });
-            if fixed && previous.translate(ids.as_deref())? {
-                let mut overlay = self.reprice_cells(&cells, previous, mode, &dirty)?;
-                // A new destination-only link can join areas across other cells.
-                (overlay.areas_by_cell, overlay.areas_by_area) =
-                    areas(&self, &self.default_policy(mode));
-                cells.modes[mode as usize] = overlay;
+            let policy = self.default_policy(mode);
+            let before = old.default_policy(mode);
+            let mut private = None;
+            let cache = if std::ptr::eq(before.turns(), &raw const old.turns)
+                && std::ptr::eq(policy.turns(), &raw const self.turns)
+            {
+                &mut shared
+            } else {
+                &mut private
+            };
+            let numbering = cache
+                .get_or_insert_with(|| Numbering::new(&before, &policy, changed_rules, &changed));
+            let mut dirty = dirty.clone();
+            tracing::debug!(
+                ?mode,
+                histories = numbering.renamed.len(),
+                "checking edited cell boundaries"
+            );
+            if stable
+                && Boundaries::plan(&cells, &policy, &before, &changed, numbering).patch(
+                    &mut previous,
+                    &changed,
+                    numbering.ids.as_deref(),
+                    &mut dirty,
+                    self.data.dir.as_deref(),
+                )?
+            {
+                previous.update_areas(&before, &policy, recut);
+                cells.modes[mode as usize] =
+                    self.reprice_cells(&cells, previous, &policy, &dirty)?;
                 continue;
             }
+            tracing::info!(?mode, "repacking cell boundaries");
             cells.modes[mode as usize] = price_mode(
                 &self,
                 &cells,
                 mode,
                 u32::MAX,
                 Some(Reuse {
-                    ids: ids.as_deref(),
+                    ids: numbering.ids.as_deref(),
                     previous: &previous,
                     dirty: &dirty,
                     old: &old,
@@ -432,8 +760,8 @@ impl Graph {
         cells: &Cells,
         dirty: &mut Open,
         changed_rules: bool,
-    ) -> bool {
-        let mut fixed = true;
+        changed: &mut HashSet<ArcId>,
+    ) {
         for (graph, other) in [(old, self), (self, old)] {
             let mut mark = |arc| {
                 let (from, to) = graph.crossed(arc);
@@ -441,21 +769,35 @@ impl Graph {
                 cells.open(dirty, to);
                 from == to
             };
-            for &arc in graph.repeated_lights.iter() {
-                if other.repeated_lights.binary_search(&arc).is_err() {
-                    mark(arc);
+            if graph.repeated_lights[..] != other.repeated_lights[..] {
+                for &arc in graph.repeated_lights.iter() {
+                    if other.repeated_lights.binary_search(&arc).is_err() {
+                        mark(arc);
+                    }
                 }
             }
             if changed_rules {
-                let known: HashSet<_> = other.rules.iter().collect();
-                for rule in graph.rules.iter().filter(|r| !known.contains(r)) {
+                // Matching positions cancel immediately. Only moved or
+                // changed restrictions need hashing to distinguish the two.
+                let known = other
+                    .rules
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, rule)| graph.rules.get(i) != Some(rule))
+                    .map(|(_, rule)| rule)
+                    .collect::<HashSet<_>>();
+                for (i, rule) in graph.rules.iter().enumerate() {
+                    if other.rules.get(i) == Some(rule) || known.contains(rule) {
+                        continue;
+                    }
                     for &arc in &rule.arcs {
-                        fixed &= mark(arc);
+                        if !mark(arc) {
+                            changed.insert(arc);
+                        }
                     }
                 }
             }
         }
-        fixed
     }
 
     /// Splicing emits untouched segments in their original order. If the recut
@@ -467,6 +809,7 @@ impl Graph {
         cells: &Cells,
         recut: &HashSet<i64>,
         dirty: &mut Open,
+        changed: &mut HashSet<ArcId>,
     ) -> bool {
         let prefix = self.segments().len().min(old.segments().len());
         let mut fixed = true;
@@ -478,7 +821,9 @@ impl Graph {
                     let to = graph.finest_cell(s.to);
                     cells.open(dirty, from);
                     cells.open(dirty, to);
-                    fixed &= from == to;
+                    if from != to {
+                        changed.extend([false, true].map(|rev| SegmentId(i as u32).arc(rev)));
+                    }
                     if i < prefix {
                         let prior = &other.segments()[i];
                         fixed &= prior.retired() || recut.contains(&prior.span.way);
@@ -524,7 +869,8 @@ impl Graph {
         // Only car costing reads maxspeed. Turn restrictions and controls are unchanged.
         let mode = Mode::Car;
         let overlay = std::mem::take(&mut cells.modes[mode as usize]);
-        cells.modes[mode as usize] = self.reprice_cells(&cells, overlay, mode, &dirty)?;
+        cells.modes[mode as usize] =
+            self.reprice_cells(&cells, overlay, &self.default_policy(mode), &dirty)?;
         self.cells = Some(cells);
         Ok(())
     }
@@ -533,10 +879,10 @@ impl Graph {
         &self,
         cells: &Cells,
         mut overlay: Overlay,
-        mode: Mode,
+        policy: &Policy<'_>,
         dirty: &Open,
     ) -> Result<Overlay> {
-        let policy = self.default_policy(mode);
+        let mode = policy.mode;
         let levels = std::mem::take(&mut overlay.levels);
         'levels: for (level, mut current) in levels.into_iter().enumerate() {
             let Some(ids) = dirty.0.get(level) else {
@@ -545,7 +891,7 @@ impl Graph {
             };
             let mut ids: Vec<_> = ids.iter().copied().collect();
             ids.sort_unstable();
-            let mut local = Local::new(&policy, cells, &overlay);
+            let mut local = Local::new(policy, cells, &overlay);
             for cell in ids {
                 let [a, b] = [current.rows[cell as usize], current.rows[cell as usize + 1]];
                 let entries = &current.entries[a.entries as usize..b.entries as usize];
@@ -557,12 +903,18 @@ impl Graph {
                 let Some(values) = local.matrix(entries, exits, u32::MAX) else {
                     // This cell now needs wider costs. Rebuild the overlay so its
                     // parent descends through the cell instead of using stale prices.
+                    tracing::info!(
+                        ?mode,
+                        level,
+                        cell,
+                        "rebuilding overlay after price overflow"
+                    );
                     overlay = price_mode(self, cells, mode, u32::MAX, None)?;
                     break 'levels;
                 };
                 let range = a.prices as usize..b.prices as usize;
                 if current.prices[range.clone()] != values {
-                    current.prices.edit()?[range].copy_from_slice(&values);
+                    current.prices.edit_range(range)?.copy_from_slice(&values);
                 }
             }
             overlay.levels.push(current);
@@ -751,6 +1103,90 @@ fn price_level(
     })
 }
 
+/// Destination-only links form undirected components. Only components
+/// meeting an endpoint of a changed link can gain or lose cells.
+fn area_rows(policy: &Policy<'_>, ends: &HashSet<VertexId>) -> Option<Vec<[u32; 2]>> {
+    let graph = policy.graph;
+    let mut seen = HashSet::new();
+    let mut rows = Vec::new();
+    for &start in ends {
+        if graph
+            .vertices()
+            .get(start.0 as usize)
+            .is_none_or(crate::Vertex::retired)
+            || !seen.insert(start)
+        {
+            continue;
+        }
+        let mut pending = vec![start];
+        let mut root = start.0;
+        let mut cells = HashSet::new();
+        while let Some(v) = pending.pop() {
+            if seen.len() > crate::reconstruct::MAX_ROWS {
+                return None;
+            }
+            root = root.min(v.0);
+            cells.insert(graph.finest_cell(v));
+            for id in graph.incident(v) {
+                let s = &graph.segments()[id.0 as usize];
+                let to = if s.from == v { s.to } else { s.from };
+                if !seen.contains(&to) && policy.destination_only(id) {
+                    seen.insert(to);
+                    pending.push(to);
+                }
+            }
+        }
+        if cells.len() > 1 {
+            rows.extend(cells.into_iter().map(|cell| [root, cell]));
+        }
+    }
+    rows.sort_unstable();
+    Some(rows)
+}
+
+impl Overlay {
+    fn update_areas(&mut self, before: &Policy<'_>, after: &Policy<'_>, recut: &HashSet<i64>) {
+        let edges = |policy: &Policy<'_>| {
+            recut
+                .iter()
+                .flat_map(|&way| policy.graph.way_segments(way))
+                .filter(|&(i, _)| policy.destination_only(SegmentId(i as u32)))
+                .map(|(_, s)| [s.from.min(s.to), s.from.max(s.to)])
+                .collect::<HashSet<_>>()
+        };
+        let (old, new) = (edges(before), edges(after));
+        let ends = old
+            .symmetric_difference(&new)
+            .flatten()
+            .copied()
+            .collect::<HashSet<_>>();
+        if ends.is_empty() {
+            return;
+        }
+        let (Some(remove), Some(add)) = (area_rows(before, &ends), area_rows(after, &ends)) else {
+            // An exceptionally large component needs a complete union-find.
+            tracing::info!("rebuilding large destination-only area");
+            (self.areas_by_cell, self.areas_by_area) = areas(after.graph, after);
+            return;
+        };
+        if remove == add {
+            return;
+        }
+        let mut by_area = self
+            .areas_by_area
+            .iter()
+            .copied()
+            .filter(|p| remove.binary_search(p).is_err())
+            .chain(add)
+            .collect::<Vec<_>>();
+        by_area.sort_unstable();
+        let mut by_cell = by_area.iter().map(|&[a, c]| [c, a]).collect::<Vec<_>>();
+        by_cell.sort_unstable();
+        self.areas_by_cell = by_cell.into();
+        self.areas_by_area = by_area.into();
+    }
+}
+
 /// The destination-only areas in more than one cell, by cell and by area.
 fn areas(graph: &Graph, policy: &Policy<'_>) -> (Table<[u32; 2]>, Table<[u32; 2]>) {
     fn root(parent: &mut HashMap<u32, u32>, v: u32) -> u32 {
@@ -770,7 +1206,7 @@ fn areas(graph: &Graph, policy: &Policy<'_>) -> (Table<[u32; 2]>, Table<[u32; 2]
     }
     let mut parent = HashMap::new();
     for (i, s) in graph.segments().iter().enumerate() {
-        if policy.destination_only(crate::SegmentId(i as u32)) {
+        if policy.destination_only(SegmentId(i as u32)) {
             let (a, b) = (root(&mut parent, s.from.0), root(&mut parent, s.to.0));
             parent.insert(a.max(b), a.min(b));
         }
@@ -1381,10 +1817,15 @@ mod tests {
             rules.remove(changed);
             next.set_restrictions(rules).unwrap();
             let mut dirty = Open::default();
-            assert_eq!(
-                next.control_edits(&old, old.cells.as_ref().unwrap(), &mut dirty, true),
-                internal
+            let mut changed = HashSet::new();
+            next.control_edits(
+                &old,
+                old.cells.as_ref().unwrap(),
+                &mut dirty,
+                true,
+                &mut changed,
             );
+            assert_eq!(changed.is_empty(), internal);
             assert!(!dirty.0[0].is_empty() && dirty.0[0].len() < finest_cells(&old));
             let next = next.optimize_update(old, &HashSet::new()).unwrap();
             check_prices(&next);
@@ -1411,7 +1852,15 @@ mod tests {
         lights.sort_unstable();
         next.repeated_lights = lights.into();
         let mut dirty = Open::default();
-        assert!(next.control_edits(&old, old.cells.as_ref().unwrap(), &mut dirty, false));
+        let mut changed = HashSet::new();
+        next.control_edits(
+            &old,
+            old.cells.as_ref().unwrap(),
+            &mut dirty,
+            false,
+            &mut changed,
+        );
+        assert!(changed.is_empty());
         assert!(dirty.contains(0, old.crossed(arc).1));
         let next = next.optimize_update(old, &HashSet::new()).unwrap();
         check_prices(&next);
@@ -1547,6 +1996,9 @@ mod tests {
         let mut old = Graph::verify(&base).unwrap();
         let recut = HashSet::from([5000]);
         for add in [true, false] {
+            let mut summary = Vec::new();
+            old.write_update_summary(&mut summary).unwrap();
+            old.read_update_summary(summary.as_slice()).unwrap();
             let mut patch = GraphBuilder::new_in(dir.path()).unwrap();
             let mut changed = HashSet::from([5000]);
             if add {
@@ -1582,9 +2034,15 @@ mod tests {
                 &old,
                 old.cells.as_ref().unwrap(),
                 &recut,
-                &mut Open::default()
+                &mut Open::default(),
+                &mut HashSet::new()
             ));
             let updated = graph.optimize_update(old, &recut).unwrap();
+            let mut counts = vec![0_u32; finest_cells(&updated)];
+            for (_, v) in updated.active_vertices() {
+                counts[v.cell as usize] += 1;
+            }
+            assert_eq!(updated.data.summaries.as_ref().unwrap().counts, counts);
             let path = dir.path().join(if add { "added.rr" } else { "removed.rr" });
             updated.save(&path).unwrap();
             old = Graph::verify(&path).unwrap();
@@ -1604,6 +2062,49 @@ mod tests {
             Graph::verify(&base).unwrap().restrictions(),
             old.restrictions()
         );
+    }
+
+    #[test]
+    fn destination_only_link_merges_and_splits_areas_across_cells() {
+        let mut old = town(11);
+        let recut = HashSet::from([5_000]);
+        for add in [true, false] {
+            let mut patch = GraphBuilder::default();
+            if add {
+                let [a, b] = [old.vertices()[0], *old.vertices().last().unwrap()]
+                    .map(|v| patch.vertex(v.node, v.coord, v.pass).unwrap());
+                let class = patch
+                    .add_class(&Facts::from([
+                        ("highway".into(), "service".into()),
+                        ("access".into(), "destination".into()),
+                    ]))
+                    .unwrap();
+                patch
+                    .classified_segment(
+                        a,
+                        b,
+                        Span {
+                            way: 5_000,
+                            first: 0,
+                            last: 1,
+                        },
+                        &[],
+                        class,
+                    )
+                    .unwrap();
+            }
+            let mut next = patch.splice(&old, &recut, &HashSet::new()).unwrap();
+            next.set_restrictions(old.rules.clone()).unwrap();
+            let previous = old.cells.as_ref().unwrap().modes[Mode::Car as usize]
+                .areas_by_area
+                .to_vec();
+            old = next.optimize_update(old, &recut).unwrap();
+            assert_ne!(
+                old.cells.as_ref().unwrap().modes[Mode::Car as usize].areas_by_area[..],
+                previous
+            );
+            check_prices(&old);
+        }
     }
 
     #[test]

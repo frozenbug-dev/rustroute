@@ -4,6 +4,7 @@ use reroute_route_core::access::{MODES, Tags, modes};
 use reroute_route_core::{
     ArcId, Diagnostics, Graph, Mode, Restriction, SegmentId, TurnCondition, VertexId,
 };
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug)]
 pub(super) struct Raw {
@@ -181,6 +182,14 @@ fn head(graph: &Graph, a: ArcId) -> VertexId {
 }
 
 impl Raw {
+    fn resolve(&self, graph: &Graph, out: &mut Vec<Restriction>) -> bool {
+        let starts = self
+            .from
+            .iter()
+            .flat_map(|&way| candidate_starts(graph, way));
+        resolve_one(graph, self, starts, out)
+    }
+
     fn emit(&self, arcs: Vec<ArcId>) -> Restriction {
         Restriction {
             relation: self.id,
@@ -282,11 +291,7 @@ fn resolve_one(
         })
 }
 
-fn report_unresolved(
-    r: &Raw,
-    d: &mut Diagnostics,
-    unresolved: &mut std::collections::HashSet<i64>,
-) {
+fn report_unresolved(r: &Raw, d: &mut Diagnostics, unresolved: &mut HashSet<i64>) {
     if unresolved.insert(r.id) {
         if d.unresolved_restrictions < 5 {
             tracing::warn!(
@@ -302,14 +307,132 @@ fn report_unresolved(
 pub(super) fn resolve(graph: &Graph, raw: &[Raw]) -> (Vec<Restriction>, Diagnostics) {
     let mut out = vec![];
     let mut d = graph.diagnostics().clone();
-    let mut unresolved = std::collections::HashSet::new();
+    let mut unresolved = HashSet::new();
     for r in raw {
-        let starts = r.from.iter().flat_map(|&way| candidate_starts(graph, way));
-        if resolve_one(graph, r, starts, &mut out) {
+        if r.resolve(graph, &mut out) {
             report_unresolved(r, &mut d, &mut unresolved);
         }
     }
     (out, d)
+}
+
+/// Include deleted relations and replacements that are no longer turn rules.
+/// The graph only stores a count of unresolved relations, not their IDs.
+pub(super) struct Edited {
+    ids: HashSet<i64>,
+    before: Vec<Raw>,
+}
+
+impl Edited {
+    pub(super) fn capture(batch: &crate::Changes, old: &reroute_osm::Objects) -> Self {
+        let mut before = Vec::new();
+        for &id in batch.relations.keys() {
+            if let Some(o) = old.get(&(reroute_osm::Kind::Relation, id)) {
+                collect(
+                    id,
+                    o.members(),
+                    Tags(&o.tags()),
+                    &mut before,
+                    &mut Diagnostics::default(),
+                );
+            }
+        }
+        Self {
+            ids: batch.relations.keys().copied().collect(),
+            before,
+        }
+    }
+
+    pub(super) fn resolve(
+        &self,
+        previous: &Graph,
+        graph: &Graph,
+        raw: &[Raw],
+        recut: &HashSet<i64>,
+    ) -> (Vec<Restriction>, Diagnostics) {
+        // Splicing preserves all untouched arc IDs. Only a recut member way
+        // or an edited relation can change the set of paths or its completeness.
+        let affected = |r: &Raw| {
+            r.from
+                .iter()
+                .chain(&r.via)
+                .chain(&r.to)
+                .any(|way| recut.contains(way))
+        };
+        let mut scratch = Vec::new();
+        let mut removed = HashSet::new();
+        let before = self.before.iter().chain(
+            raw.iter()
+                .filter(|r| affected(r) && !self.ids.contains(&r.id)),
+        );
+        for r in before {
+            scratch.clear();
+            if r.resolve(previous, &mut scratch) {
+                removed.insert(r.id);
+            }
+        }
+        let Some(retained) = previous
+            .diagnostics()
+            .unresolved_restrictions
+            .checked_sub(removed.len() as u64)
+        else {
+            return resolve(graph, raw);
+        };
+
+        let mut out = Vec::with_capacity(previous.restrictions().len());
+        let mut d = graph.diagnostics().clone();
+        let mut unresolved = HashSet::new();
+        let rules = previous.restrictions();
+        let mut prior = HashMap::with_capacity(rules.len());
+        for (index, rule) in rules.iter().enumerate() {
+            prior.entry(rule.relation).or_insert(index);
+        }
+        // A replaced relation moves from the base to the overlay. Follow the
+        // new source order even when most restrictions are unchanged.
+        for group in raw.chunk_by(|a, b| a.id == b.id) {
+            let first = &group[0];
+            if self.ids.contains(&first.id) || affected(first) {
+                for r in group {
+                    if r.resolve(graph, &mut out) {
+                        report_unresolved(r, &mut d, &mut unresolved);
+                    }
+                }
+            } else if let Some(&start) = prior.get(&first.id) {
+                let mut end = start + 1;
+                while end < rules.len() && rules[end].relation == first.id {
+                    end += 1;
+                }
+                if end == start + 1 {
+                    out.push(rules[start].clone());
+                } else {
+                    replay_starts(graph, group, &rules[start..end], &mut out);
+                }
+            }
+        }
+        d.unresolved_restrictions += retained;
+        (out, d)
+    }
+}
+
+/// Spatial numbering can change the order of paths within a relation.
+/// Revisit only starts that produced a path. Unchanged members guarantee
+/// that all other starts still yield nothing, including any unresolved modes.
+fn replay_starts(graph: &Graph, group: &[Raw], rules: &[Restriction], out: &mut Vec<Restriction>) {
+    for r in group {
+        let mut starts: Vec<_> = rules
+            .iter()
+            .filter(|rule| rule.modes == r.modes)
+            .map(|rule| rule.arcs[0])
+            .collect();
+        starts.sort_unstable();
+        starts.dedup();
+        let ordered = r.from.iter().flat_map(|&way| {
+            starts.iter().copied().filter(move |arc| {
+                r.from.len() == 1 || graph.segments()[arc.segment().0 as usize].span.way == way
+            })
+        });
+        resolve_one(graph, r, ordered, out);
+    }
 }
 
 /// Published graphs are in geographic order. Binary searches for millions of
@@ -319,7 +442,7 @@ pub(super) fn resolve_spatial(graph: &Graph, raw: &[Raw]) -> (Vec<Restriction>, 
     if raw.is_empty() {
         return resolve(graph, raw);
     }
-    let mut starts = std::collections::HashMap::<i64, Vec<ArcId>>::new();
+    let mut starts = HashMap::<i64, Vec<ArcId>>::new();
     // Reject most unrelated ways before touching the larger hash table.
     let mut filter = vec![0u64; raw.len().next_power_of_two().clamp(64, 1 << 19)];
     let bit = |way: i64| 1u64 << (way as u32 & 63);
@@ -361,7 +484,7 @@ pub(super) fn resolve_spatial(graph: &Graph, raw: &[Raw]) -> (Vec<Restriction>, 
     drop(starts);
     // Restore relation, member and direction order for reproducible graph files.
     let mut d = graph.diagnostics().clone();
-    let mut unresolved = std::collections::HashSet::new();
+    let mut unresolved = HashSet::new();
     let mut out = Vec::with_capacity(resolved.iter().map(Vec::len).sum());
     for ((r, missing), rules) in raw.iter().zip(incomplete).zip(resolved) {
         if missing {
@@ -386,4 +509,153 @@ fn supported(value: &str) -> bool {
             | "only_straight_on"
             | "only_u_turn"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reroute_osm::{Kind, Object, Objects};
+    use reroute_route_core::{ALL, Coord, GraphBuilder, Span};
+
+    fn graph(roads: &[(i64, usize, usize)]) -> Graph {
+        let mut builder = GraphBuilder::default();
+        let nodes: Vec<_> = (0..=8)
+            .map(|node| {
+                builder
+                    .vertex(
+                        node,
+                        Coord {
+                            lat_e7: 0,
+                            lon_e7: node as i32 * 10000,
+                        },
+                        ALL,
+                    )
+                    .unwrap()
+            })
+            .collect();
+        for &(way, from, to) in roads {
+            builder
+                .segment(
+                    nodes[from],
+                    nodes[to],
+                    Span {
+                        way,
+                        first: 0,
+                        last: 1,
+                    },
+                    &[],
+                    [[30; 3], [0; 3]],
+                )
+                .unwrap();
+        }
+        builder.build().unwrap()
+    }
+
+    fn turn(id: i64, way: i64) -> Raw {
+        Raw {
+            id,
+            from: vec![10],
+            to: vec![way],
+            via_node: Some(2),
+            via: vec![],
+            only: false,
+            u_turn: false,
+            modes: 3,
+            condition: None,
+        }
+    }
+
+    #[test]
+    fn indexed_restrictions_keep_unresolved_counts_and_current_source_order() {
+        let mut previous = graph(&[(10, 1, 2), (11, 2, 3), (12, 2, 4)]);
+        let new = graph(&[(10, 1, 2), (11, 2, 3), (13, 2, 5)]);
+        let mut partial = turn(6, 11);
+        partial.to.push(13);
+        let mut before = vec![
+            turn(1, 99),
+            turn(2, 11),
+            turn(3, 99),
+            turn(4, 12),
+            turn(5, 11),
+            partial,
+        ];
+        let (rules, diagnostics) = resolve_spatial(&previous, &before);
+        assert_eq!(diagnostics.unresolved_restrictions, 3);
+        previous.set_diagnostics(diagnostics);
+        previous.set_restrictions(rules).unwrap();
+        let old_relation = |to| Object {
+            tags: [
+                ("type".into(), "restriction".into()),
+                ("restriction".into(), "no_left_turn".into()),
+            ]
+            .into(),
+            members: vec![
+                ("from".into(), "way".into(), 10),
+                ("via".into(), "node".into(), 2),
+                ("to".into(), "way".into(), to),
+            ],
+            ..Object::default()
+        };
+        let old = Objects::from([
+            ((Kind::Relation, 1), old_relation(99)),
+            ((Kind::Relation, 2), old_relation(11)),
+        ]);
+        let mut batch = crate::Changes::default();
+        batch.relations.insert(1, None);
+        batch.relations.insert(2, Some(old_relation(13)));
+        batch.relations.insert(7, Some(old_relation(99)));
+        let edited = Edited::capture(&batch, &old);
+        before.drain(0..2);
+        let mut after = before;
+        after.extend([turn(2, 13), turn(7, 99)]);
+        let expected = resolve_spatial(&new, &after);
+        assert_eq!(expected.1.unresolved_restrictions, 3);
+        assert_eq!(
+            edited.resolve(&previous, &new, &after, &[12, 13].into()),
+            expected,
+        );
+    }
+
+    #[test]
+    fn indexed_restrictions_restore_spatial_path_order_per_member_and_mode() {
+        let roads = [
+            (10, 1, 2),
+            (10, 3, 2),
+            (11, 2, 4),
+            (12, 2, 5),
+            (14, 8, 2),
+            (15, 2, 6),
+            (16, 6, 7),
+            (17, 6, 8),
+        ];
+        let mut previous = graph(&roads);
+        let new = graph(&roads);
+        let mut via = turn(2, 16);
+        via.via_node = None;
+        via.via.push(15);
+        via.to.push(17);
+        let mut node = turn(1, 11);
+        node.to.push(12);
+        node.from = vec![14, 10, 99];
+        let mut bike = turn(1, 11);
+        bike.from.clone_from(&node.from);
+        bike.to.clone_from(&node.to);
+        node.modes = 1;
+        bike.modes = 2;
+        bike.only = true;
+        let raw = [node, bike, via];
+        let expected = resolve_spatial(&new, &raw);
+        assert_eq!(expected.0.len(), 16);
+        assert_eq!(expected.1.unresolved_restrictions, 1);
+        let mut rules = expected.0.clone();
+        // Spatial numbering changes arc IDs without reordering old paths.
+        rules.reverse();
+        previous.set_restrictions(rules).unwrap();
+        previous.set_diagnostics(expected.1.clone());
+        let edited = Edited::capture(&crate::Changes::default(), &Objects::new());
+        assert_eq!(
+            edited.resolve(&previous, &new, &raw, &HashSet::new()),
+            expected
+        );
+    }
 }

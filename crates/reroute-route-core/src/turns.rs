@@ -75,7 +75,7 @@ pub(super) fn check(graph: &Graph, rules: &[Restriction]) -> Result<()> {
 impl Turns {
     /// Translate prefix numbers by their arc sequences. Inserting a rule early
     /// in the trie can renumber every unrelated prefix that follows it.
-    pub(super) fn translate(&self, new: &Self) -> Vec<u32> {
+    pub(super) fn translate(&self, new: &Self, renamed: &mut Vec<ArcId>) -> Vec<u32> {
         let mut edges = vec![(0, ArcId(0)); self.nodes.len()];
         for (&edge, &child) in &self.next {
             edges[child as usize] = edge;
@@ -88,6 +88,9 @@ impl Turns {
                 .get(&(ids[parent as usize], arc))
                 .copied()
                 .unwrap_or(u32::MAX);
+            if ids[i] != i as u32 && ids[i] != u32::MAX {
+                renamed.push(arc);
+            }
         }
         ids
     }
@@ -164,9 +167,16 @@ impl Turns {
 
     /// Every prefix that can be under way on the last arc it names, `0` included where none is.
     pub(super) fn histories(&self) -> HashMap<ArcId, Vec<u32>> {
+        self.histories_for(|_| true)
+    }
+
+    /// Keep a local edit from allocating vectors for every restricted road.
+    pub(super) fn histories_for(&self, keep: impl Fn(ArcId) -> bool) -> HashMap<ArcId, Vec<u32>> {
         let mut all = HashMap::<_, Vec<_>>::new();
         for (&(_, arc), &id) in &self.next {
-            all.entry(arc).or_default().push(id);
+            if keep(arc) {
+                all.entry(arc).or_default().push(id);
+            }
         }
         for (&arc, ids) in &mut all {
             // A prefix of just this arc is under way whenever no longer one is.

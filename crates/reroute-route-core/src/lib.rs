@@ -2,10 +2,12 @@
 pub mod access;
 mod arrange;
 mod cells;
+mod class_usage;
 mod condition;
 mod connectivity;
 pub mod export;
 pub mod guidance;
+mod incremental;
 pub mod lanes;
 pub mod live;
 mod matrix;
@@ -296,12 +298,16 @@ fn capacity(table: &'static str, used: usize, limit: u64) -> Result<()> {
 
 #[derive(Debug, Default)]
 pub struct GraphBuilder {
+    summaries: Option<incremental::Summaries>,
+    changed_vertices: Vec<VertexId>,
     // Ordinary builds use RR v4. A patched graph may append vertices outside cell order.
     format: Option<u32>,
     limits: Limits,
     // Where the tables grow. On the heap without one.
     dir: Option<PathBuf>,
     classes: TagStore,
+    // Assigned in advance when reusing the previous graph's class counts.
+    prepared_groups: Option<Vec<policy_groups::Group>>,
     // Speeds by class, needed only while segments are added.
     potentials: Vec<Speeds>,
     // Tags of nodes whose access depends on the trip, by node ID.
@@ -485,16 +491,10 @@ impl GraphBuilder {
         self.classes.finish();
         self.barriers.finish();
         self.potentials = Vec::new();
-        for v in self.vertices.make_mut() {
-            if v.retired() {
-                continue;
-            }
-            let set = self.nodes.get(&v.node).copied().unwrap_or_default();
-            if v.barrier() != set {
-                v.barrier.copy_from_slice(&set.to_le_bytes()[..3]);
-            }
-        }
-        let groups = policy_groups::group(&self.classes, self.segments.make_mut(), previous);
+        self.set_barriers(previous, changed)?;
+        let groups = self.prepared_groups.take().unwrap_or_else(|| {
+            policy_groups::group(&self.classes, self.segments.make_mut(), previous)
+        });
         let (offsets, arcs, edits) = if let Some(old) = previous
             && let Some(tables) = self.updated_adjacency(old, changed)?
         {
@@ -506,7 +506,15 @@ impl GraphBuilder {
             let (offsets, arcs) = self.adjacency()?;
             (offsets, arcs, reconstruct::Edits::default())
         };
-        let bounds = search::Bounds::build(&self.segments, &self.classes);
+        let local = previous.filter(|_| changed.len() <= reconstruct::MAX_ROWS);
+        let bounds = local
+            .and_then(|old| search::Bounds::updated(old, &self, changed))
+            .unwrap_or_else(|| {
+                if previous.is_some() {
+                    tracing::info!("recomputing speed ceilings and rounding bounds");
+                }
+                search::Bounds::build(&self.segments, &self.classes)
+            });
         let mut barrier_use = vec![BarrierUse::default(); self.barriers.len()];
         for (&node, &set) in &self.nodes {
             let used = &mut barrier_use[set as usize - 1];
@@ -522,12 +530,14 @@ impl GraphBuilder {
                 &self.vertices,
                 |v| v.node,
                 previous.map(|g| (g.vertices().len(), g.node_order.as_ref())),
-            ),
+                self.dir.as_deref(),
+            )?,
             way_order: reconstruct::order(
                 &self.segments,
                 |s| s.span.way,
                 previous.map(|g| (g.segments().len(), g.way_order.as_ref())),
-            ),
+                self.dir.as_deref(),
+            )?,
             defaults: Default::default(),
             groups,
             bounds,
@@ -543,7 +553,14 @@ impl GraphBuilder {
             repeated_lights: Table::default(),
             cells: None,
         };
-        graph.repeated_lights = graph.find_repeated_lights().into();
+        graph.repeated_lights =
+            if let Some(old) = local.filter(|g| g.by_place && g.index().ids.is_none()) {
+                graph.patch_index(old, changed)?;
+                graph.updated_lights(old, changed)
+            } else {
+                graph.find_repeated_lights()
+            }
+            .into();
         Ok(graph)
     }
 
@@ -611,6 +628,17 @@ fn rows_with<'a, T: Pod>(
     rows: &'a [T],
     order: Option<&'a Table<u32>>,
     wanted: i64,
+    id: impl Fn(&T) -> i64 + Copy + 'a,
+) -> impl Iterator<Item = usize> + 'a {
+    rows_starting_at(rows, order, wanted, id).take_while(move |&i| id(&rows[i]) == wanted)
+}
+
+/// The sorted suffix also lets an update find the next example of a road
+/// class when the way formerly used as its example is removed.
+fn rows_starting_at<'a, T: Pod>(
+    rows: &'a [T],
+    order: Option<&'a Table<u32>>,
+    wanted: i64,
     id: impl Fn(&T) -> i64 + 'a,
 ) -> impl Iterator<Item = usize> + 'a {
     let row = move |k: usize| order.map_or(k, |o| o[k] as usize);
@@ -623,9 +651,7 @@ fn rows_with<'a, T: Pod>(
             high = middle;
         }
     }
-    (low..rows.len())
-        .map(row)
-        .take_while(move |&i| id(&rows[i]) == wanted)
+    (low..rows.len()).map(row)
 }
 
 /// The nodes sharing one set of barrier tags, for coverage reports.

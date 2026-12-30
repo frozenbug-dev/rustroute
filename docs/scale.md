@@ -297,3 +297,11 @@ The same Ballards Lane deletion used the prebuilt Europe index, a 4 GiB sort bud
 | Peak process RSS | 49.96 GiB | 55.11 GiB |
 
 The base adjacency offsets, arcs and both OSM lookup sections kept their positions, sizes and checksums. The replacement adjacency section used 72 bytes. All three modes reused connectivity labels. Every surviving vertex and segment kept its ID. All 318 route results and 12 matrices matched. The London detour differed only in the reported graph format. Peak process RSS includes mapped pages and can count shared pages multiple times. It rose in this run even though the same cgroup memory limit held. The storage savings depend on reflinks and the layout of the particular edit.
+
+### Local verification of routing updates
+
+A graph store published with a replication source keeps a [disposable summary](reroute-engine.md#graph-publication) for each revision. Budget 16 bytes per road class including the reserved slot, four bytes per finest cell and four bytes per active junction with a barrier tag set, plus a small header. The 92,166,732,036-byte planet graph used 519,084,436 bytes for this cache. On Btrfs, after the first partial minute the new summary had 5.01 MiB of exclusive extents and the new graph had 2.96 GiB. Logical store limits still count the full files.
+
+The [planet replay](build-parity.md#planet-routing-updates) used a shared OSM store and kept the graph and scratch files on one Btrfs volume. Plan for larger temporary files when a new crossing shifts the packed cell price tables or when new OSM IDs sort early in the node and way indexes. Reflinks let the writer share aligned, shifted runs directly with the scratch file. Repacking the suffix still takes space and time. The graph updater also processes summary rows, interned tag dictionaries, the rule context and the cumulative edit fingerprint on each mixed update.
+
+For the Romania regression check, the previous and updated binaries built byte-identical graphs from the same PBF with a 512 MiB sort budget. Fresh builds took 14.84 s and 14.30 s respectively. The warm server comparison with `bench/routing.py --short 10 --long 4 --load 50 --matrices 2 --repeat 2` found no differences in route or matrix answers across the three modes.

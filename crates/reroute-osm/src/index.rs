@@ -527,9 +527,9 @@ impl Index {
     pub fn context(&mut self, profile: &str) -> Result<super::Changes> {
         ensure!(self.dir.profile == profile, "index profile mismatch");
         let b = self.dir.context.read(&mut self.file)?;
-        Ok(serde_json::from_reader(flate2::read::GzDecoder::new(
-            &b[..],
-        ))?)
+        // serde_json reads a byte at a time. Inflate the rule context in blocks.
+        let decoder = flate2::read::GzDecoder::new(&b[..]);
+        Ok(serde_json::from_reader(BufReader::new(decoder))?)
     }
     pub fn verify(&mut self) -> Result<()> {
         self.decoded = Decoded::default();

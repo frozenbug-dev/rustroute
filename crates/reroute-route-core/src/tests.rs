@@ -918,7 +918,7 @@ fn check_reconstructed_tables(graph: &Graph) {
     }
     for mode in access::MODES {
         assert_eq!(
-            graph.connected(mode),
+            &graph.connected(mode)[..],
             &*graph.default_policy(mode).components()
         );
     }
@@ -977,24 +977,27 @@ fn mapped_edits_match_full_tables_over_deletion_recreation_and_mode_split() {
         let changed = patch
             .splice(&graph, &HashSet::from([14]), &HashSet::new())
             .unwrap();
-        assert!(changed.components[Mode::Car as usize].get().is_none());
+        // The isolated end of the bridge is the sole label to patch in each direction.
+        let labels = changed.components[Mode::Car as usize].get().unwrap();
+        assert_eq!(&**labels, &*changed.default_policy(Mode::Car).components());
         assert!(changed.components[Mode::Bike as usize].get().is_some());
         graph = reopen(&changed);
     }
 }
 
+fn chain(n: i32) -> Graph {
+    let mut b = GraphBuilder::default();
+    let mut a = vertex(&mut b, 1, 0, 0);
+    for i in 1..n {
+        let z = vertex(&mut b, i64::from(i) + 1, i * 1000, 0);
+        link(&mut b, a, z, i64::from(i), 40);
+        a = z;
+    }
+    b.build().unwrap()
+}
+
 #[test]
 fn revision_reuses_displaced_tables_without_changing_their_bytes() {
-    fn chain(n: i32) -> Graph {
-        let mut b = GraphBuilder::default();
-        let mut a = vertex(&mut b, 1, 0, 0);
-        for i in 1..n {
-            let z = vertex(&mut b, i64::from(i) + 1, i * 1000, 0);
-            link(&mut b, a, z, i64::from(i), 40);
-            a = z;
-        }
-        b.build().unwrap()
-    }
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().join("base.rr");
     let next = dir.path().join("next.rr");
@@ -1016,4 +1019,69 @@ fn revision_reuses_displaced_tables_without_changing_their_bytes() {
         std::fs::read(&plain).unwrap(),
         std::fs::read(&base).unwrap()
     );
+}
+
+#[test]
+fn sparse_revision_checksums_cover_edits_suffixes_and_other_bases() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base.rr");
+    let other = dir.path().join("other.rr");
+    let next = dir.path().join("next.rr");
+    let plain = dir.path().join("plain.rr");
+    let mut initial = chain(1503);
+    let point = initial.data.points[0];
+    initial.data.points.extend(&vec![point; 160_000]).unwrap();
+    initial.save(&base).unwrap();
+    let mut graph = Graph::verify(&base).unwrap();
+    let mut cache = Vec::new();
+    graph.write_update_summary(&mut cache).unwrap();
+    graph.read_update_summary(cache.as_slice()).unwrap();
+    // Adjacent pages, a row crossing a page, and the last partial page.
+    for i in [85, 0, 127, 256, 85, 1501] {
+        graph.data.segments.edit_range(i..i + 1).unwrap()[0].length_mm += 10;
+    }
+    let mut points = Table::new_in(Some(dir.path())).unwrap();
+    points.copy_prefix(&graph.data.points).unwrap();
+    // A shifted packed suffix can be cloned from scratch directly.
+    let replacement = points[1];
+    points.edit_range(4096..159_000).unwrap().fill(replacement);
+    points.extend(&[points[0]; 1100]).unwrap();
+    graph.data.points = points;
+    graph.save(&plain).unwrap();
+    let mut different = Graph::verify(&base).unwrap();
+    different.data.vertices.edit().unwrap()[511].node += 10;
+    different.save(&other).unwrap();
+    for previous in [&base, &other] {
+        graph
+            .save_checked_revision(&next, previous, u64::MAX)
+            .unwrap();
+        Graph::verify(&next).unwrap();
+        assert_eq!(
+            std::fs::read(&next).unwrap(),
+            std::fs::read(&plain).unwrap()
+        );
+    }
+    graph.data.segments.edit_range(1..2).unwrap()[0].to = VertexId(u32::MAX);
+    assert!(graph.save_checked_revision(&next, &base, u64::MAX).is_err());
+    assert_eq!(
+        std::fs::read(&next).unwrap(),
+        std::fs::read(&plain).unwrap()
+    );
+}
+
+#[test]
+fn inherited_cell_counts_do_not_hide_an_invalid_changed_vertex() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base.rr");
+    let next = dir.path().join("invalid.rr");
+    chain(600).optimize().unwrap().save(&base).unwrap();
+    let mut graph = Graph::verify(&base).unwrap();
+    let mut summary = Vec::new();
+    graph.write_update_summary(&mut summary).unwrap();
+    graph.read_update_summary(summary.as_slice()).unwrap();
+    let count = graph.data.summaries.as_ref().unwrap().counts.len();
+    assert!(count > 0 && count < graph.vertices().len());
+    graph.data.vertices.edit_range(0..1).unwrap()[0].cell = count as u32;
+    assert!(graph.save_checked_revision(&next, &base, u64::MAX).is_err());
+    assert!(!next.exists());
 }

@@ -2,7 +2,8 @@
 use crate::{ArcId, Graph, GraphBuilder, Mode, Policy, SegmentId, Table, VertexId};
 use anyhow::{Result, ensure};
 use bytemuck::Pod;
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet};
 
 /// Bound both the work per splice and the number of exceptions a reader loads.
 pub(super) const MAX_ROWS: usize = 16_384;
@@ -54,6 +55,10 @@ impl Edits {
             return None;
         }
         self.rows.get(&(i as u32)).map(Vec::as_slice)
+    }
+
+    pub(super) fn vertices(&self) -> impl Iterator<Item = u32> + '_ {
+        self.rows.keys().copied()
     }
 
     pub(super) fn encode(&self) -> Vec<u32> {
@@ -164,67 +169,149 @@ pub(super) fn order<T: Pod + Sync>(
     rows: &[T],
     key: impl Fn(&T) -> i64 + Sync,
     previous: Option<(usize, Option<&Table<u32>>)>,
-) -> Option<Table<u32>> {
+    dir: Option<&std::path::Path>,
+) -> Result<Option<Table<u32>>> {
     let Some((n, order)) = previous else {
-        return crate::order_unless_sorted(rows, key);
+        return Ok(crate::order_unless_sorted(rows, key));
     };
     if rows.len() == n {
-        return order.map(|o| o.share_mapping().unwrap_or_else(|| o.to_vec().into()));
+        return Ok(order.map(|o| o.share_mapping().unwrap_or_else(|| o.to_vec().into())));
     }
     if order.is_none() && rows[n.saturating_sub(1)..].is_sorted_by_key(&key) {
-        return None;
+        return Ok(None);
     }
     let mut extra: Vec<_> = (n..rows.len()).map(|i| (key(&rows[i]), i as u32)).collect();
     extra.sort_unstable();
-    let mut out = Vec::with_capacity(rows.len());
-    let mut start = 0;
-    for (id, slot) in extra {
-        if let Some(o) = order {
+    let mut out = Table::new_in(dir)?;
+    // Most edits append IDs near the end. Share the untouched prefix through
+    // the same range copy used for vertex and segment tables.
+    if let Some(o) = order {
+        out.copy_prefix(o)?;
+        out.extend(&vec![0; extra.len()])?;
+        let mut start = 0;
+        for (shift, (id, slot)) in extra.into_iter().enumerate() {
             let end = o.partition_point(|&i| key(&rows[i as usize]) <= id);
-            out.extend_from_slice(&o[start..end]);
-            start = end;
-        } else {
-            let end = rows[..n].partition_point(|r| key(r) <= id);
-            out.extend(start as u32..end as u32);
+            if shift > 0 && end > start {
+                out.edit_range(start + shift..end + shift)?
+                    .copy_from_slice(&o[start..end]);
+            }
+            out.edit_range(end + shift..end + shift + 1)?[0] = slot;
             start = end;
         }
-        out.push(slot);
-    }
-    if let Some(o) = order {
-        out.extend_from_slice(&o[start..]);
+        let shift = rows.len() - n;
+        if start < n {
+            out.edit_range(start + shift..rows.len())?
+                .copy_from_slice(&o[start..]);
+        }
     } else {
-        out.extend(start as u32..n as u32);
+        let mut extras = extra.into_iter().peekable();
+        out.reserve_exact(rows.len())?;
+        for (i, row) in rows[..n].iter().enumerate() {
+            while let Some((_, slot)) = extras.next_if(|&(id, _)| id < key(row)) {
+                out.push(slot)?;
+            }
+            out.push(i as u32)?;
+        }
+        for (_, slot) in extras {
+            out.push(slot)?;
+        }
     }
-    Some(out.into())
+    Ok(Some(out))
 }
 
-/// A changed weak edge can only split a component at its surviving ends.
-/// Prove those ends still meet using a subset of the undirected graph. A
-/// missing reverse arc can make the proof fail, never make it unsound.
-fn connected(policy: &Policy<'_>, mut ends: BTreeSet<VertexId>, budget: &mut usize) -> bool {
-    let Some(start) = ends.pop_first() else {
-        return true;
-    };
-    let mut queue = VecDeque::from([start]);
-    let mut seen = HashSet::from([start]);
-    while !ends.is_empty() {
-        let Some(v) = queue.pop_front() else {
-            return false;
-        };
-        for &a in policy.graph.outgoing(v) {
-            if *budget == 0 {
-                return false;
+/// Explore the weak graph, including one-way roads entering a sink.
+struct Frontier {
+    // Distances only order the probes. A positive result always has a real
+    // path, and a negative result requires exhausting the entire island.
+    target: crate::Coord,
+    queue: BinaryHeap<Reverse<(u64, VertexId)>>,
+    seen: HashSet<VertexId>,
+}
+
+impl Frontier {
+    fn new(start: VertexId, target: crate::Coord) -> Self {
+        Self {
+            target,
+            queue: BinaryHeap::from([Reverse((0, start))]),
+            seen: HashSet::from([start]),
+        }
+    }
+
+    fn step(&mut self, policy: &Policy<'_>, budget: &mut usize) -> Option<()> {
+        let Reverse((_, v)) = self.queue.pop()?;
+        let edges = policy.graph.incident(v);
+        *budget = budget.checked_sub(edges.len())?;
+        for id in edges {
+            let s = &policy.graph.segments()[id.0 as usize];
+            let to = if s.from == v { s.to } else { s.from };
+            if !self.seen.contains(&to) && policy.eligible(id) {
+                self.seen.insert(to);
+                let distance = policy.graph.vertices()[to.0 as usize]
+                    .coord
+                    .distance_mm(self.target);
+                self.queue.push(Reverse((distance, to)));
             }
-            *budget -= 1;
-            let to = policy.graph.segment(a).ends(a.reverse()).1;
-            if !seen.contains(&to) && policy.eligible(a.segment()) {
-                seen.insert(to);
-                ends.remove(&to);
-                queue.push_back(to);
+        }
+        Some(())
+    }
+}
+
+enum Cut {
+    Connected,
+    Detached(HashSet<VertexId>),
+}
+
+/// Race the searches from both ends of a cut. A short detour proves
+/// connectivity. Exhausting either side proves an entire island is known.
+/// The side with the previous minimum ID already has the right label.
+fn probe(
+    policy: &Policy<'_>,
+    root: VertexId,
+    a: VertexId,
+    b: VertexId,
+    budget: &mut usize,
+) -> Option<Cut> {
+    let towards = |v: VertexId| policy.graph.vertices()[v.0 as usize].coord;
+    let (mut left, mut right) = (Frontier::new(a, towards(b)), Frontier::new(b, towards(a)));
+    loop {
+        if let Some(&Reverse((_, v))) = left.queue.peek() {
+            if right.seen.contains(&v) {
+                return Some(Cut::Connected);
+            }
+            left.step(policy, budget)?;
+        } else if !left.seen.contains(&root) {
+            return Some(Cut::Detached(left.seen));
+        }
+        std::mem::swap(&mut left, &mut right);
+    }
+}
+
+/// Leave at most one representative of an unresolved side in `ends`. All
+/// other ends either reach it or belong to an island labelled in full.
+fn repair(
+    policy: &Policy<'_>,
+    root: VertexId,
+    ends: &mut BTreeSet<VertexId>,
+    changed: &mut BTreeMap<VertexId, u32>,
+    budget: &mut usize,
+) -> Option<bool> {
+    let mut split = false;
+    while ends.len() > 1 {
+        match probe(policy, root, *ends.first()?, *ends.last()?, budget)? {
+            Cut::Connected => {
+                ends.pop_last();
+            }
+            Cut::Detached(vertices) => {
+                let label = vertices.iter().min()?.0;
+                for v in vertices {
+                    ends.remove(&v);
+                    changed.insert(v, label);
+                }
+                split = true;
             }
         }
     }
-    true
+    Some(split)
 }
 
 fn edge(policy: &Policy<'_>, i: usize) -> Option<[VertexId; 2]> {
@@ -233,49 +320,60 @@ fn edge(policy: &Policy<'_>, i: usize) -> Option<[VertexId; 2]> {
         .then(|| [s.from.min(s.to), s.from.max(s.to)])
 }
 
-/// New vertices are numbered above every old root. Traverse just the new
-/// subgraph and reject any connection between two distinct previous labels.
-fn appended(labels: &[u32], n: usize, added: &[[VertexId; 2]]) -> Option<Vec<u32>> {
-    let base = labels.len();
-    let mut links = vec![Vec::new(); n - base];
+/// A recut road can replace an entire chain of edges. Endpoints joined by
+/// the new pieces already have a path, even if a junction in between was
+/// retired. Keep one representative per such path before exploring detours.
+fn replacements(added: &[[VertexId; 2]]) -> BTreeMap<VertexId, VertexId> {
+    let mut links = BTreeMap::<VertexId, Vec<VertexId>>::new();
     for &[a, b] in added {
-        let (i, j) = (a.0 as usize, b.0 as usize);
-        if j < base {
-            if labels[i] != labels[j] {
-                return None;
-            }
-        } else {
-            links[j - base].push(i);
-            if i >= base {
-                links[i - base].push(j);
+        links.entry(a).or_default().push(b);
+        links.entry(b).or_default().push(a);
+    }
+    let mut roots = BTreeMap::new();
+    while let Some((root, mut pending)) = links.pop_first() {
+        roots.insert(root, root);
+        while let Some(v) = pending.pop() {
+            if let Some(neighbors) = links.remove(&v) {
+                roots.insert(v, root);
+                pending.extend(neighbors);
             }
         }
     }
-    let mut extra = vec![u32::MAX; n - base];
-    for start in 0..extra.len() {
-        if extra[start] != u32::MAX {
-            continue;
+    roots
+}
+
+/// Connect the labels touched by additions. Only old components that lose
+/// their minimum label need to be traversed, subject to the same budget.
+fn appended(
+    labels: &[u32],
+    n: usize,
+    added: &[[VertexId; 2]],
+    mut members: impl FnMut(VertexId) -> Option<HashSet<VertexId>>,
+    changed: &mut BTreeMap<VertexId, u32>,
+) -> Option<Vec<u32>> {
+    let prior = |v: VertexId| labels.get(v.0 as usize).copied().unwrap_or(v.0);
+    let mut links = BTreeMap::<u32, Vec<u32>>::new();
+    for pair in added {
+        let [a, b] = pair.map(prior);
+        if a != b {
+            links.entry(a).or_default().push(b);
+            links.entry(b).or_default().push(a);
         }
-        let mut group = vec![start];
-        let mut root = None;
-        extra[start] = (start + base) as u32;
-        let mut k = 0;
-        while k < group.len() {
-            for &i in &links[group[k]] {
-                if i < base {
-                    if root.replace(labels[i]).is_some_and(|r| r != labels[i]) {
-                        return None;
+    }
+    let mut extra: Vec<_> = (labels.len() as u32..n as u32).collect();
+    // Roots are the lowest numbered vertex, exactly as in a fresh union-find.
+    while let Some((root, mut pending)) = links.pop_first() {
+        while let Some(id) = pending.pop() {
+            if let Some(neighbors) = links.remove(&id) {
+                pending.extend(neighbors);
+                let i = id as usize;
+                if i < labels.len() {
+                    for v in members(VertexId(id))? {
+                        changed.insert(v, root);
                     }
-                } else if extra[i - base] == u32::MAX {
-                    extra[i - base] = extra[start];
-                    group.push(i - base);
+                } else {
+                    extra[i - labels.len()] = root;
                 }
-            }
-            k += 1;
-        }
-        if let Some(r) = root {
-            for i in group {
-                extra[i] = r;
             }
         }
     }
@@ -283,29 +381,53 @@ fn appended(labels: &[u32], n: usize, added: &[[VertexId; 2]]) -> Option<Vec<u32
 }
 
 impl Graph {
+    /// Include incoming one-way roads that have no outgoing arc at this
+    /// vertex. Each incident shape contains the endpoint in its bounding box.
+    pub(super) fn incident(&self, v: VertexId) -> Vec<SegmentId> {
+        let [x, y] = self.vertices()[v.0 as usize].coord.position();
+        let mut result = Vec::new();
+        self.index().visit(self, [x, y, x, y], |id| {
+            let s = &self.segments()[id.0 as usize];
+            if s.from == v || s.to == v {
+                result.push(id);
+            }
+        });
+        result
+    }
+
     pub(super) fn reuse_components(&self, old: &Graph, slots: &[usize]) -> Result<()> {
         if slots.len() > MAX_ROWS || self.vertices().len() - old.vertices().len() > MAX_ROWS {
+            tracing::info!(slots = slots.len(), "too many roads to patch connectivity");
             return Ok(());
         }
         let mut reused = 0;
         for mode in crate::access::MODES {
             if let Some(labels) = old.components[mode as usize].get()
                 && let Some(mut table) = labels.share_mapping()
-                && let Some((retired, extra)) = self.component_changes(old, mode, slots, labels)
+                && let Some((changed, extra)) = self.component_changes(old, mode, slots, labels)
             {
                 if !extra.is_empty() {
                     table = Table::new_in(self.data.dir.as_deref())?;
                     table.copy_prefix(labels)?;
                     table.extend(&extra)?;
                 }
-                if !retired.is_empty() {
-                    let ids = table.edit()?;
-                    for v in retired {
-                        ids[v.0 as usize] = v.0;
-                    }
+                tracing::debug!(
+                    ?mode,
+                    relabeled = changed.len(),
+                    appended = extra.len(),
+                    "patching component labels"
+                );
+                for (v, label) in changed {
+                    let i = v.0 as usize;
+                    table.edit_range(i..i + 1)?[0] = label;
                 }
                 let _ = self.components[mode as usize].set(table);
                 reused += 1;
+            } else {
+                tracing::info!(
+                    ?mode,
+                    "rebuilding connectivity without a reusable component table"
+                );
             }
         }
         tracing::info!(reused, "reused mode connectivity tables");
@@ -318,39 +440,91 @@ impl Graph {
         mode: Mode,
         slots: &[usize],
         labels: &[u32],
-    ) -> Option<(BTreeSet<VertexId>, Vec<u32>)> {
+    ) -> Option<(BTreeMap<VertexId, u32>, Vec<u32>)> {
         let before = old.default_policy(mode);
         let after = self.default_policy(mode);
-        let mut ends = BTreeMap::<u32, BTreeSet<VertexId>>::new();
-        let mut retired = BTreeSet::new();
+        let mut removed = BTreeMap::<VertexId, Vec<VertexId>>::new();
+        let mut changed = BTreeMap::new();
         let mut added = Vec::new();
         for &i in slots {
             let (a, b) = (edge(&before, i), edge(&after, i));
             if a == b {
                 continue;
             }
-            if let Some(pair) = a {
-                for v in pair {
-                    let root = labels[v.0 as usize];
-                    if self.vertices()[v.0 as usize].retired() {
-                        if root == v.0 {
-                            return None;
-                        }
-                        retired.insert(v);
-                    } else {
-                        ends.entry(root).or_default().insert(v);
-                    }
-                }
+            if let Some([a, b]) = a {
+                removed.entry(a).or_default().push(b);
+                removed.entry(b).or_default().push(a);
             }
             if let Some(pair) = b {
                 added.push(pair);
             }
         }
-        let extra = appended(labels, self.vertices().len(), &added)?;
         let mut budget = 32_768;
-        ends.into_values()
-            .all(|group| connected(&after, group, &mut budget))
-            .then_some((retired, extra))
+        let extra = appended(
+            labels,
+            self.vertices().len(),
+            &added,
+            |v| {
+                let mut side = Frontier::new(v, old.vertices()[v.0 as usize].coord);
+                while !side.queue.is_empty() {
+                    if side.step(&before, &mut budget).is_none() {
+                        tracing::info!(?mode, ?v, "large components joined by new edges");
+                        return None;
+                    }
+                }
+                Some(side.seen)
+            },
+            &mut changed,
+        )?;
+        let joined = replacements(&added);
+        let mut repaired = BTreeMap::new();
+        let mut splits = BTreeMap::<VertexId, BTreeSet<VertexId>>::new();
+        // Certify each connected group of removed edges independently. Two
+        // unrelated cuts in the same continent need no path between them.
+        while let Some((&start, _)) = removed.first_key_value() {
+            let root = VertexId(
+                changed
+                    .get(&start)
+                    .copied()
+                    .unwrap_or(labels[start.0 as usize]),
+            );
+            let mut pending = vec![start];
+            let mut ends = BTreeSet::new();
+            while let Some(v) = pending.pop() {
+                if let Some(neighbors) = removed.remove(&v) {
+                    pending.extend(neighbors);
+                    if self.vertices()[v.0 as usize].retired() {
+                        if root == v {
+                            tracing::info!(?mode, ?v, "removed the component root");
+                            return None;
+                        }
+                        repaired.insert(v, v.0);
+                    } else {
+                        ends.insert(v);
+                    }
+                }
+            }
+            let mut seen = HashSet::new();
+            ends.retain(|v| seen.insert(*joined.get(v).unwrap_or(v)));
+            let Some(split) = repair(&after, root, &mut ends, &mut repaired, &mut budget) else {
+                tracing::info!(
+                    ?mode,
+                    ?start,
+                    "large or distant components across removed edges"
+                );
+                return None;
+            };
+            if split {
+                splits.entry(root).or_default().extend(ends);
+            }
+        }
+        // Two independent cuts can split off the same island. In that case
+        // the surviving sides must also be connected or relabelled.
+        for (root, mut ends) in splits {
+            repair(&after, root, &mut ends, &mut repaired, &mut budget)?;
+        }
+        changed.extend(repaired);
+        Some((changed, extra))
     }
 }
 
@@ -362,9 +536,132 @@ mod tests {
     fn inserted_keys_keep_the_same_tie_order_as_a_complete_sort() {
         for keys in [[2, 5, 7, 8, 2, 1, 7, 10], [9, 1, 4, 4, 0, 9, 9, 4]] {
             let original = crate::order_unless_sorted(&keys[..4], |&id| id);
-            let merged = order(&keys, |&id| id, Some((4, original.as_ref())));
+            let merged = order(&keys, |&id| id, Some((4, original.as_ref())), None).unwrap();
             let full = crate::order_unless_sorted(&keys, |&id| id);
             assert_eq!(merged.as_deref(), full.as_deref());
+        }
+    }
+
+    #[test]
+    fn detour_probe_reaches_the_other_end_before_exploring_side_roads() {
+        let mut b = GraphBuilder::default();
+        for (i, x) in [0, 30, -10, -20, -30, 40, 50, 60, 10, 20]
+            .into_iter()
+            .enumerate()
+        {
+            b.vertex(
+                i as i64,
+                crate::Coord {
+                    lon_e7: x * 1000,
+                    lat_e7: 0,
+                },
+                crate::ALL,
+            )
+            .unwrap();
+        }
+        // Every road is one-way. Connectivity may follow it either way.
+        for (i, (a, to)) in [
+            (0, 2),
+            (0, 3),
+            (0, 4),
+            (1, 5),
+            (1, 6),
+            (1, 7),
+            (0, 8),
+            (9, 8),
+            (1, 9),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            b.segment(
+                VertexId(a),
+                VertexId(to),
+                crate::Span {
+                    way: i as i64 + 1,
+                    first: 0,
+                    last: 1,
+                },
+                &[],
+                [[40; 3], [0; 3]],
+            )
+            .unwrap();
+        }
+        let graph = b.build().unwrap();
+        let policy = graph.default_policy(Mode::Car);
+        let search =
+            |mut budget| probe(&policy, VertexId(0), VertexId(0), VertexId(1), &mut budget);
+        assert!(search(9).is_none());
+        assert!(matches!(search(10), Some(Cut::Connected)));
+    }
+
+    #[test]
+    fn splits_and_joins_of_one_way_islands_match_a_full_union_find() {
+        let graph = || {
+            let mut b = GraphBuilder::default();
+            for i in 0..8 {
+                b.vertex(
+                    i,
+                    crate::Coord {
+                        lon_e7: i as i32,
+                        lat_e7: 0,
+                    },
+                    crate::ALL,
+                )
+                .unwrap();
+            }
+            // One-way sinks, a bypass and a middle island that can be split
+            // from both sides in a single change.
+            for (i, (a, b_id)) in [
+                (0, 1),
+                (2, 1),
+                (2, 3),
+                (4, 3),
+                (4, 5),
+                (6, 5),
+                (6, 7),
+                (0, 4),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let span = crate::Span {
+                    way: i as i64 + 1,
+                    first: 0,
+                    last: 1,
+                };
+                b.segment(VertexId(a), VertexId(b_id), span, &[], [[40; 3], [0; 3]])
+                    .unwrap();
+            }
+            b.build().unwrap()
+        };
+        let slots = [1, 2, 3, 5, 7];
+        let set = |g: &mut Graph, mask: usize| {
+            for (i, &slot) in slots.iter().enumerate() {
+                g.data.segments.make_mut()[slot].speeds[0][Mode::Car as usize] =
+                    if mask & (1 << i) == 0 { 0 } else { 40 };
+            }
+        };
+        let (mut old, mut new) = (graph(), graph());
+        for a in 0..1 << slots.len() {
+            set(&mut old, a);
+            let labels = old.default_policy(Mode::Car).components();
+            for b in 0..1 << slots.len() {
+                set(&mut new, b);
+                let (changed, extra) = new
+                    .component_changes(&old, Mode::Car, &slots, &labels)
+                    .unwrap();
+                assert_eq!(extra, [] as [u32; 0]);
+                let mut patched = labels.to_vec();
+                for (id, label) in changed {
+                    patched[id.0 as usize] = label;
+                }
+                assert_eq!(
+                    patched,
+                    &*new.default_policy(Mode::Car).components(),
+                    "{a} -> {b}"
+                );
+            }
         }
     }
 
@@ -375,7 +672,22 @@ mod tests {
             [VertexId(1), VertexId(3)],
             [VertexId(2), VertexId(3)],
         ];
-        assert_eq!(appended(&[0, 1], 4, &links), None);
-        assert_eq!(appended(&[0, 0], 5, &links), Some(vec![0, 0, 4]));
+        let mut changed = BTreeMap::new();
+        assert_eq!(appended(&[0, 1], 4, &links, |_| None, &mut changed), None);
+        assert_eq!(
+            appended(&[0, 0], 5, &links, |_| None, &mut changed),
+            Some(vec![0, 0, 4])
+        );
+        assert_eq!(
+            appended(
+                &[0, 1],
+                4,
+                &links,
+                |v| (v.0 == 1).then(|| HashSet::from([v])),
+                &mut changed
+            ),
+            Some(vec![0, 0])
+        );
+        assert_eq!(changed, BTreeMap::from([(VertexId(1), 0)]));
     }
 }

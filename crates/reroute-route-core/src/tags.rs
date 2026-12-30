@@ -80,14 +80,7 @@ impl<'a> FactsRef<'a> {
         };
         (0..len).map(move |i| match self.0 {
             Source::Own(pairs) => (pairs[i].0.as_str(), pairs[i].1.as_str()),
-            Source::Stored(store, ids) => {
-                let pair = store.pair(ids[i]);
-                let split = pair.iter().position(|&b| b == 0).unwrap_or(pair.len());
-                (
-                    text(&pair[..split]),
-                    text(pair.get(split + 1..).unwrap_or_default()),
-                )
-            }
+            Source::Stored(store, ids) => store.split_pair(ids[i]),
         })
     }
 
@@ -206,12 +199,91 @@ impl TagStore {
         (1..=self.len() as u32).map(|set| self.get(set).expect("set in range"))
     }
 
+    pub(super) fn numbers(&self, set: u32) -> &[u32] {
+        &self.tags[range(&self.ends, set as usize - 1).expect("known class")]
+    }
+
+    pub(super) fn split_pair(&self, id: u32) -> (&str, &str) {
+        let pair = self.pair(id);
+        let split = pair.iter().position(|&b| b == 0).unwrap_or(pair.len());
+        (
+            text(&pair[..split]),
+            text(pair.get(split + 1..).unwrap_or_default()),
+        )
+    }
+
     fn pair(&self, id: u32) -> &[u8] {
         range(&self.pair_ends, id as usize).map_or(&[], |r| &self.bytes[r])
     }
 }
 
+// A fresh edit usually requests only a few of millions of rows. These
+// fingerprints skip most full hash lookups. A hit still compares every ID.
+fn row_bucket(row: &[u32]) -> usize {
+    let code = row.iter().fold(0_u32, |h, &id| h.rotate_left(5) ^ id);
+    usize::from((code ^ (code >> 16)) as u16)
+}
+
+fn pair_bucket(pair: &[u8]) -> usize {
+    ((pair.len() & 255) << 8) | usize::from(pair.last().copied().unwrap_or_default())
+}
+
 impl TagStore {
+    /// Reuse the old compact rows while looking up the changed classes.
+    /// The replacement graph must have its own mutable view of each table.
+    pub(super) fn for_update(&self) -> Self {
+        fn copy<T: bytemuck::Pod>(table: &Table<T>) -> Table<T> {
+            table
+                .share_mapping()
+                .unwrap_or_else(|| table.to_vec().into())
+        }
+        Self {
+            ends: copy(&self.ends),
+            tags: copy(&self.tags),
+            pair_ends: copy(&self.pair_ends),
+            bytes: copy(&self.bytes),
+            interner: Interner::default(),
+        }
+    }
+
+    /// Splicing assigns pair IDs in first-use order, including after a class
+    /// moves into a vacant slot. Restore that order numerically, without
+    /// re-allocating strings or hashing every unchanged road name.
+    pub(super) fn canonical_pairs(&mut self) -> Result<()> {
+        let n = self.pair_ends.len();
+        // A geometry-only edit or a simple append may leave every pair in
+        // place. Delay allocating a permutation until the first displaced ID.
+        let mut next = 0;
+        let mut rows = self.tags.iter().copied().peekable();
+        while let Some(id) = rows.next_if(|&id| id <= next) {
+            if id == next {
+                next += 1;
+            }
+        }
+        if next as usize == n {
+            return Ok(());
+        }
+        let mut ids = vec![u32::MAX; n];
+        let mut order = Vec::with_capacity(n);
+        for id in (0..next).chain(rows) {
+            let new = &mut ids[id as usize];
+            if *new == u32::MAX {
+                *new = u32::try_from(order.len())?;
+                order.push(id);
+            }
+        }
+        let mut bytes = Vec::with_capacity(self.bytes.len());
+        let mut ends = Vec::with_capacity(order.len());
+        for id in order {
+            bytes.extend_from_slice(self.pair(id));
+            ends.push(u32::try_from(bytes.len())?);
+        }
+        self.tags = self.tags.iter().map(|&id| ids[id as usize]).collect();
+        self.pair_ends = ends.into();
+        self.bytes = bytes.into();
+        Ok(())
+    }
+
     /// Translate a small set of new classes into the existing pair dictionary.
     /// Search once for all requested pairs instead of interning the entire extract.
     fn replacements(&mut self, fresh: &[Facts]) -> Result<Vec<Vec<u32>>> {
@@ -220,9 +292,22 @@ impl TagStore {
             .flat_map(|f| f.view().iter())
             .map(|(k, v)| (joined(k, v), None))
             .collect();
+        let mut possible = vec![false; 1 << 16];
+        for pair in wanted.keys() {
+            possible[pair_bucket(pair)] = true;
+        }
+        let mut remaining = wanted.len();
         for i in 0..self.pair_ends.len() {
-            if let Some(slot) = wanted.get_mut(self.pair(i as u32)) {
+            if remaining == 0 {
+                break;
+            }
+            let pair = self.pair(i as u32);
+            if possible[pair_bucket(pair)]
+                && let Some(slot) = wanted.get_mut(pair)
+                && slot.is_none()
+            {
                 *slot = Some(i as u32);
+                remaining -= 1;
             }
         }
         let mut rows = Vec::new();
@@ -251,16 +336,21 @@ impl TagStore {
         fresh: &[Facts],
     ) -> Result<(Vec<u32>, Vec<u32>)> {
         let rows = self.replacements(fresh)?;
-        let wanted: HashMap<_, _> = rows
-            .iter()
-            .enumerate()
-            .map(|(i, r)| (r.as_slice(), i))
-            .collect();
+        let mut wanted = HashMap::new();
+        let mut possible = vec![false; 1 << 16];
+        for (i, row) in rows.iter().enumerate() {
+            possible[row_bucket(row)] = true;
+            wanted.entry(row.as_slice()).or_insert(i);
+        }
         let mut after = vec![0; rows.len()];
         let mut vacant = Vec::new();
         let mut start = 0;
         for (i, &end) in self.ends.iter().enumerate() {
-            if let Some(&j) = wanted.get(&self.tags[start..end as usize]) {
+            let row = &self.tags[start..end as usize];
+            if !wanted.is_empty()
+                && possible[row_bucket(row)]
+                && let Some(&j) = wanted.get(row)
+            {
                 after[j] = i as u32 + 1;
             } else if !used[i + 1] {
                 vacant.push(i + 1);
@@ -290,7 +380,7 @@ impl TagStore {
         {
             for (slot, row) in replacements {
                 let at = range(&self.ends, slot - 1).context("missing class slot")?;
-                self.tags.edit()?[at].copy_from_slice(row);
+                self.tags.edit_range(at)?.copy_from_slice(row);
             }
         } else {
             // A merge or a different number of tags shifts class boundaries.
@@ -361,6 +451,37 @@ mod tests {
         assert_eq!(added, [4, 5]);
         for (&id, row) in added.iter().zip(&original) {
             assert_eq!(store.get(id).unwrap().to_owned(), *row);
+        }
+    }
+
+    #[test]
+    fn canonical_pairs_drop_replaced_names_and_preserve_first_use_order() {
+        let [a, b, c, d] = ["alpha", "bravo", "charlie", "delta"]
+            .map(|v| facts(&[("highway", "primary"), ("name", v)]));
+        let mut store = TagStore::default();
+        for row in [&a, &b, &c] {
+            store.add(row).unwrap();
+        }
+        store.finish();
+        // Alpha and delta share a lookup bucket. The full value still has
+        // to match before we can reuse the old pair number.
+        store
+            .patch_classes(&[false, true, false, true], std::slice::from_ref(&d))
+            .unwrap();
+        for expected in [vec![&a, &d, &c], vec![&a, &d]] {
+            if expected.len() == 2 {
+                store
+                    .patch_classes(&[false, true, true, false], &[])
+                    .unwrap();
+            }
+            store.canonical_pairs().unwrap();
+            let mut reference = TagStore::default();
+            for row in expected {
+                reference.add(row).unwrap();
+            }
+            assert_eq!(&*store.tags, &*reference.tags);
+            assert_eq!(&*store.pair_ends, &*reference.pair_ends);
+            assert_eq!(&*store.bytes, &*reference.bytes);
         }
     }
 

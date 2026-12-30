@@ -56,6 +56,59 @@ impl Bounds {
         Some(self)
     }
 
+    /// The rounding allowance is additive. If a changed road sets a new
+    /// ceiling or might have been its last witness, rebuild the allowance.
+    pub(crate) fn updated(
+        old: &Graph,
+        new: &crate::GraphBuilder,
+        changed: &[usize],
+    ) -> Option<[Self; 3]> {
+        let mut bounds = old.bounds;
+        let mut top = [GRANTED_KPH; 2];
+        let mut ferry = top;
+        for (k, data) in [&old.data, new].into_iter().enumerate() {
+            for s in changed.iter().filter_map(|&i| data.segments.get(i)) {
+                let (potential, bias) =
+                    data.classes
+                        .get(s.class)
+                        .map_or(([[0; 3]; 2], [1.; 3]), |facts| {
+                            let pairs = access::pairs(facts);
+                            let tags = Tags(&pairs);
+                            (
+                                tags.potential().unwrap_or_default(),
+                                if tags.ferry() {
+                                    access::MODES.map(|mode| tags.ferry_bias(mode))
+                                } else {
+                                    [1.; 3]
+                                },
+                            )
+                        });
+                for (m, b) in bounds.iter_mut().enumerate() {
+                    let speed = s.speeds[0][m]
+                        .max(s.speeds[1][m])
+                        .max(potential[0][m])
+                        .max(potential[1][m]);
+                    ferry[k][m] = ferry[k][m].max(speed);
+                    top[k][m] = top[k][m].max((f64::from(speed) / bias[m]).round() as u8);
+                    let cost = b.deficit(s, speed.max(GRANTED_KPH[m]), bias[m]);
+                    b.deficit_mm = if k == 0 {
+                        b.deficit_mm.checked_sub(cost)?
+                    } else {
+                        b.deficit_mm.checked_add(cost)?
+                    };
+                }
+            }
+        }
+        let stable = |[before, after]: [[u8; 3]; 2], m: usize, limit: u8| {
+            after[m] <= limit && (before[m] < limit || after[m] == limit)
+        };
+        bounds
+            .iter()
+            .enumerate()
+            .all(|(m, b)| stable(top, m, b.top_kph) && stable(ferry, m, b.ferry_kph))
+            .then_some(bounds)
+    }
+
     pub(crate) fn build(segments: &[crate::Segment], classes: &TagStore) -> [Self; 3] {
         // Speed rows are fixed when the graph is built, but policies read speeds from the tags
         // with the current rules. Take the faster of both, so a graph built before a speed was

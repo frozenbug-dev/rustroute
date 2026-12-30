@@ -58,6 +58,7 @@ impl Patch {
             history.apply(batch);
             return Ok(true);
         }
+        self.previous_rules = Some(crate::restriction::Edited::capture(&batch, &old));
         self.dirty.extend(batch.nodes.keys());
         for o in old.values().chain(batch.entries().filter_map(|(_, o)| o)) {
             self.dirty.extend(&o.refs);
@@ -114,7 +115,8 @@ impl Patch {
         roads: &Keys,
         import: &mut Import<'_>,
     ) -> Result<()> {
-        // These rules are re-resolved against the spliced graph, including unchanged roads.
+        // Even unchanged relations determine via nodes, import diagnostics and
+        // the order of the published rules (base first, then overlay).
         let mut context = idx.context(RULES)?;
         let mut extras = Vec::new();
         let mut collect = |(key @ (kind, id), object): reroute_osm::Record| {

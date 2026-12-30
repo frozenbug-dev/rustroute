@@ -1,9 +1,26 @@
 //! Splice newly cut ways into the previous network. Preserve row numbers when the topology
 //! allows it, so both mapped file extents and cell prices can be reused.
-use crate::{Graph, GraphBuilder, Segment, VertexId, table::Table};
+use crate::{Graph, GraphBuilder, Segment, VertexId, class_usage::Retained, table::Table};
 use anyhow::{Context, Result, ensure};
 use bytemuck::Zeroable;
 use std::collections::{HashMap, HashSet, VecDeque};
+
+fn shapes_fit(
+    old: &Graph,
+    rows: &[usize],
+    replacements: &HashMap<(i64, u32), usize>,
+    parts: &[Segment],
+) -> bool {
+    rows.iter()
+        .filter(|&&i| {
+            let s = &old.segments()[i];
+            replacements
+                .get(&(s.span.way, s.span.first))
+                .is_some_and(|&j| parts[j].span.last <= s.span.last)
+        })
+        .count()
+        == parts.len()
+}
 
 impl GraphBuilder {
     /// The builder already contains the new fragments, all contextual nodes and relations.
@@ -33,40 +50,34 @@ impl GraphBuilder {
         let parts = std::mem::take(&mut self.segments);
         let shapes = std::mem::take(&mut self.points);
         self.segments = Table::new_in(self.dir.as_deref())?;
-
         self.points = Table::new_in(self.dir.as_deref())?;
         let mut replacements = HashMap::new();
         for (i, s) in parts.iter().enumerate() {
             replacements.insert((s.span.way, s.span.first), i);
         }
-        let (classes, fresh_classes) = self.merge_classes(old, recut)?;
-        // Every replacement must fit its old slot before sharing a fixed-length mapping.
-        let fixed = recut
-            .iter()
-            .flat_map(|&way| old.way_segments(way))
-            .filter(|(_, s)| {
-                replacements
-                    .get(&(s.span.way, s.span.first))
-                    .is_some_and(|&i| parts[i].span.last <= s.span.last)
-            })
-            .count()
-            == parts.len();
-        let keep = self.retain_shapes(old, recut, shapes.len(), fixed)?;
-        let local = keep
-            && fixed
-            && classes
+        let mut old_rows: Vec<_> = recut.iter().flat_map(|&way| old.way_rows(way)).collect();
+        // Replacement shapes that outgrow their old slots append in segment
+        // order. Walking recut ways in hash order would change their offsets.
+        old_rows.sort_unstable();
+        let retained = Retained::new(old, &old_rows);
+        let (classes, fresh_classes) = self.merge_classes(old, &retained.used)?;
+        let plan = retained.plan(
+            old,
+            &self.classes,
+            &classes,
+            parts
                 .iter()
-                .enumerate()
-                .all(|(i, &new)| new == 0 || new as usize == i);
-        if local {
-            self.segments.copy_prefix(&old.data.segments)?;
-        } else {
-            self.segments.seed(&old.data.segments)?;
-        }
-        // Only replacements that fit existing shapes and preserve class numbers
-        // can skip every unrelated segment. The fallback handles reordering.
+                .map(|s| (fresh_classes[s.class as usize], s.span.way)),
+            shapes.len(),
+        );
+        let fixed = shapes_fit(old, &old_rows, &replacements, &parts);
+        let kept = usize::try_from(retained.kept)?;
+        drop(retained);
+        let keep = self.retain_shapes(old, recut, kept, shapes.len(), fixed)?;
+        let local = keep && plan.is_some();
+        self.seed_segments(old, local, fixed)?;
         let rows: Box<dyn Iterator<Item = usize>> = if local {
-            Box::new(recut.iter().flat_map(|&way| old.way_rows(way)))
+            Box::new(old_rows.iter().copied())
         } else {
             Box::new(0..old.segments().len())
         };
@@ -112,22 +123,40 @@ impl GraphBuilder {
             }
         }
         ensure!(
-            self.segments.iter().any(|s| !s.retired()),
+            kept != 0 || !parts.is_empty(),
             "update removes the entire graph"
         );
-        let slots: Vec<_> = recut
-            .iter()
-            .flat_map(|&way| old.way_rows(way))
-            .chain(old.segments().len()..self.segments.len())
+        let slots = old_rows
+            .into_iter()
+            .chain(old.segments().len()..self.segments.len());
+        if let Some(plan) = plan {
+            plan.apply(&mut self, slots.clone())?;
+        }
+        let slots = slots
             .take(crate::reconstruct::MAX_ROWS + 1)
-            .collect();
+            .collect::<Vec<_>>();
         let mut graph = self.finish_build(Some(old), &slots)?;
         let (rules, diagnostics) = resolve(&graph);
         graph.set_diagnostics(diagnostics);
-        graph.set_restrictions(rules)?;
+        graph.set_updated_restrictions(old, rules, &slots)?;
         graph.reuse_components(old, &slots)?;
-        graph.clear_old_starts(old);
+        graph.clear_old_starts(old)?;
         Ok(graph)
+    }
+
+    fn seed_segments(&mut self, old: &Graph, local: bool, fixed: bool) -> Result<()> {
+        if local
+            && fixed
+            && let Some(mapped) = old.data.segments.share_mapping()
+        {
+            self.segments = mapped;
+        } else if local {
+            self.segments.copy_prefix(&old.data.segments)?;
+        } else {
+            tracing::info!("reconstructing segment slots");
+            self.segments.seed(&old.data.segments)?;
+        }
+        Ok(())
     }
 
     // Grow the old cells along new roads from their existing junctions. Ties follow
@@ -184,7 +213,9 @@ impl GraphBuilder {
                 && let Some(id) = old.junction(node)
             {
                 self.format = Some(crate::storage::INCREMENTAL);
-                self.vertices.edit()?[id.0 as usize] = crate::Vertex {
+                self.changed_vertices.push(id);
+                let slot = id.0 as usize;
+                self.vertices.edit_range(slot..slot + 1)?[0] = crate::Vertex {
                     node,
                     pass: 128,
                     ..crate::Vertex::zeroed()
@@ -194,7 +225,9 @@ impl GraphBuilder {
         for (i, &v) in fresh.iter().enumerate() {
             if let Some(id) = old.junction(v.node) {
                 after[i] = id;
-                self.vertices.edit()?[id.0 as usize] = crate::Vertex {
+                self.changed_vertices.push(id);
+                let slot = id.0 as usize;
+                self.vertices.edit_range(slot..slot + 1)?[0] = crate::Vertex {
                     cell: old.vertices()[id.0 as usize].cell,
                     ..v
                 };
@@ -202,6 +235,7 @@ impl GraphBuilder {
         }
         for i in extra {
             after[i] = self.placed(fresh[i], cells[i])?;
+            self.changed_vertices.push(after[i]);
         }
         Ok(after)
     }
@@ -216,73 +250,22 @@ impl GraphBuilder {
 
     // Keep class numbers stable wherever possible. Renumbering shared classes dirties
     // almost every page of the segment table even for a single speed change.
-    fn merge_classes(&mut self, old: &Graph, recut: &HashSet<i64>) -> Result<(Vec<u32>, Vec<u32>)> {
-        let fresh = std::mem::replace(
-            &mut self.classes,
-            crate::TagStore::new_in(self.dir.as_deref())?,
-        );
+    fn merge_classes(&mut self, old: &Graph, used: &[bool]) -> Result<(Vec<u32>, Vec<u32>)> {
+        let fresh: Vec<_> = self
+            .classes
+            .iter()
+            .map(crate::tags::FactsRef::to_owned)
+            .collect();
         self.potentials.clear();
-        let mut before = vec![0; old.data.classes.len() + 1];
-        let mut after = vec![0; fresh.len() + 1];
-        for s in old.segments() {
-            if s.class != 0 && !recut.contains(&s.span.way) {
-                before[s.class as usize] = 1;
-            }
-        }
-        let mut slots = Vec::new();
-        for (i, facts) in old.data.classes.iter().enumerate() {
-            let facts = facts.to_owned();
-            let also = fresh.find(&facts);
-            if before[i + 1] != 0 || also.is_some() {
-                slots.push((Some(i + 1), also));
-            } else {
-                slots.push((None, None));
-            }
-            if let Some(id) = also {
-                after[id as usize] = 1;
-            }
-        }
-        let mut vacant = slots.iter_mut().filter(|s| **s == (None, None));
-        for (id, &used) in after.iter().enumerate().skip(1) {
-            if used == 0 {
-                if let Some(slot) = vacant.next() {
-                    slot.1 = Some(id as u32);
-                } else {
-                    break;
-                }
-            }
-        }
-        // Fill remaining holes from the tail. Sliding later classes down would
-        // change the class number on potentially millions of untouched arcs.
-        for i in (0..slots.len()).rev() {
-            if slots[i] == (None, None) {
-                slots.swap_remove(i);
-            }
-        }
-        for (original, new) in slots {
-            let id = if let Some(i) = original {
-                let facts = old
-                    .data
-                    .classes
-                    .get(i as u32)
-                    .context("missing class")?
-                    .to_owned();
-                before[i] = self.add_class(&facts)?;
-                before[i]
-            } else if let Some(i) = new {
-                self.add_class(&fresh.get(i).context("missing replacement")?.to_owned())?
-            } else {
-                continue;
-            };
-            if let Some(i) = new {
-                after[i as usize] = id;
-            }
-        }
-        for (i, id) in after.iter_mut().enumerate().skip(1) {
-            if *id == 0 {
-                *id = self.add_class(&fresh.get(i as u32).context("missing class")?.to_owned())?;
-            }
-        }
+        self.classes = old.data.classes.for_update();
+        let (before, mut after) = self.classes.patch_classes(used, &fresh)?;
+        ensure!(
+            self.classes.len() <= self.limits.classes as usize,
+            "road class capacity exceeded"
+        );
+        self.classes.canonical_pairs()?;
+        // Imported segments number classes from one.
+        after.insert(0, 0);
         Ok((before, after))
     }
 
@@ -292,6 +275,7 @@ impl GraphBuilder {
         &mut self,
         old: &Graph,
         recut: &HashSet<i64>,
+        kept: usize,
         added: usize,
         fixed: bool,
     ) -> Result<bool> {
@@ -299,12 +283,6 @@ impl GraphBuilder {
         if n + added > self.limits.shape_points as usize {
             return Ok(false);
         }
-        let kept: usize = old
-            .segments()
-            .iter()
-            .filter(|s| !s.retired() && !recut.contains(&s.span.way))
-            .map(|s| (s.span.last - s.span.first) as usize + 1)
-            .sum();
         if kept < n.saturating_sub(n / 50) {
             return Ok(false);
         }
@@ -316,7 +294,7 @@ impl GraphBuilder {
         for (_, s) in recut.iter().flat_map(|&way| old.way_segments(way)) {
             let at = s.offset as usize;
             let end = at + (s.span.last - s.span.first) as usize;
-            self.points.edit()?[at..=end].fill(crate::Coord {
+            self.points.edit_range(at..end + 1)?.fill(crate::Coord {
                 lat_e7: 0,
                 lon_e7: 0,
             });
@@ -350,7 +328,9 @@ impl GraphBuilder {
             let at = slot as usize;
             // The retained table already holds every unaffected segment.
             if let Some(shapes) = shapes {
-                self.points.edit()?[at..=at + end - start].copy_from_slice(&shapes[start..=end]);
+                self.points
+                    .edit_range(at..at + end - start + 1)?
+                    .copy_from_slice(&shapes[start..=end]);
             }
             s.offset = slot;
         } else {
@@ -372,7 +352,7 @@ impl GraphBuilder {
 
     fn put_segment(&mut self, s: Segment, replace: Option<usize>) -> Result<()> {
         if let Some(i) = replace {
-            self.segments.make_mut()[i] = s;
+            self.segments.edit_range(i..i + 1)?[0] = s;
             Ok(())
         } else {
             crate::capacity("segment", self.segments.len(), self.limits.segments)?;
@@ -382,17 +362,19 @@ impl GraphBuilder {
 }
 
 impl Graph {
-    fn clear_old_starts(&mut self, old: &Graph) {
+    fn clear_old_starts(&mut self, old: &Graph) -> Result<()> {
         // Surviving segments carry their old flags. Remove only obsolete ones.
         for rule in &old.rules {
             let arc = rule.arcs[0];
             if !self.turns.starts(arc) {
                 let slot = arc.segment().0 as usize;
                 if self.segments()[slot].starts_restriction(arc.reverse()) {
-                    self.data.segments.make_mut()[slot].set_restriction_start(arc.reverse(), false);
+                    self.data.segments.edit_range(slot..slot + 1)?[0]
+                        .set_restriction_start(arc.reverse(), false);
                 }
             }
         }
+        Ok(())
     }
 
     /// Apply replacements whose source node lists have already been checked by
@@ -456,25 +438,15 @@ impl Graph {
                 return Ok(false);
             }
         }
-        let mut used = vec![false; self.data.classes.len() + 1];
-        for s in self.segments() {
-            if !used[s.class as usize] && !ways.contains_key(&s.span.way) {
-                used[s.class as usize] = true;
-            }
-        }
-        let (before, after) = self.data.classes.patch_classes(&used, &fresh)?;
-        ensure!(
-            self.data.classes.len() <= self.data.limits.classes as usize,
-            "road class capacity exceeded"
-        );
-        self.regroup(&used, &before, &after, &updates)?;
+        let slots: Vec<_> = updates.keys().copied().collect();
+        self.apply_speeds(&slots, &fresh, &updates)?;
         self.defaults = Default::default();
         if let Some(bound) = bound {
             self.bounds[car] = bound;
         } else {
             self.bounds = crate::search::Bounds::build(self.segments(), &self.data.classes);
         }
-        self.reprice_speeds(&updates.keys().copied().collect::<Vec<_>>())?;
+        self.reprice_speeds(&slots)?;
         self.data.format = Some(self.format_version().max(crate::storage::PATCHED));
         tracing::info!(
             ways = ways.len(),
@@ -482,6 +454,60 @@ impl Graph {
             "patched speed limits on mapped graph"
         );
         Ok(true)
+    }
+
+    fn apply_speeds(
+        &mut self,
+        slots: &[usize],
+        fresh: &[crate::access::Facts],
+        updates: &std::collections::BTreeMap<usize, (usize, crate::Speeds)>,
+    ) -> Result<()> {
+        let retained = Retained::from_rows(
+            self.segments(),
+            self.data.classes.len(),
+            self.data.summaries.as_ref(),
+            slots,
+        );
+        let (before, after) = self.data.classes.patch_classes(&retained.used, fresh)?;
+        ensure!(
+            self.data.classes.len() <= self.data.limits.classes as usize,
+            "road class capacity exceeded"
+        );
+        let plan = retained.plan(
+            self,
+            &self.data.classes,
+            &before,
+            updates
+                .iter()
+                .map(|(&i, &(class, _))| (after[class], self.segments()[i].span.way)),
+            slots
+                .iter()
+                .map(|&i| {
+                    let span = self.segments()[i].span;
+                    (span.last - span.first) as usize + 1
+                })
+                .sum(),
+        );
+        if let Some(plan) = plan {
+            for (&i, &(class, speeds)) in updates {
+                let s = &mut self.data.segments.edit_range(i..i + 1)?[0];
+                s.class = after[class];
+                s.speeds = speeds;
+            }
+            // Without a cached graph the class patch knows nothing about
+            // contextual barriers and cell counts. Leave that cache absent.
+            let cached = self.data.summaries.is_some();
+            plan.apply(&mut self.data, slots.iter().copied())?;
+            if !cached {
+                self.data.summaries = None;
+            }
+            self.groups = self.data.prepared_groups.take().expect("assigned groups");
+        } else {
+            let used = retained.used;
+            self.data.summaries = None;
+            self.regroup(&used, &before, &after, updates)?;
+        }
+        Ok(())
     }
 
     fn regroup(
