@@ -1414,6 +1414,80 @@ mod tests {
     }
 
     #[test]
+    fn indexed_motorway_edits_match_full_renders_across_junctions() {
+        use reroute_osm::Object;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config(dir.path().join("live.mbtiles"));
+        config.osm = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../reroute-cli/tests/fixtures/streets.osm.pbf");
+        config.index = Some(test_index(dir.path(), &config.osm));
+        config.min_zoom = 15;
+        config.max_zoom = 15;
+        config.layers = Layers::Basemap {
+            streets: true,
+            indoor: false,
+        };
+        // Separate the ends of the lane by several tile boundaries.
+        config.bounds = Some([7., 43., 7.5, 44.]);
+        for i in 0..=10 {
+            config.changes.nodes.insert(
+                1000 + i,
+                Some(Object {
+                    lon: 71_000_000 + i as i32 * 120_000,
+                    lat: 437_000_000,
+                    ..Object::default()
+                }),
+            );
+        }
+        let motorway = |id, lanes: &str, marked| {
+            let mut way = Object {
+                refs: vec![id, id + 1],
+                tags: [
+                    ("highway".into(), "motorway".into()),
+                    ("oneway".into(), "yes".into()),
+                    ("lanes".into(), lanes.into()),
+                ]
+                .into(),
+                ..Object::default()
+            };
+            if marked {
+                way.tags
+                    .insert("turn:lanes".into(), "through|through|right".into());
+            }
+            Some(way)
+        };
+        let profile = Shortbread::default();
+        let mut previous = BTreeMap::new();
+        for (marked, first) in [(false, "2"), (false, "3"), (true, "3"), (true, "2")] {
+            config
+                .changes
+                .ways
+                .insert(1000, motorway(1000, first, false));
+            for id in 1001..1009 {
+                config.changes.ways.insert(id, motorway(id, "3", marked));
+            }
+            config.changes.ways.insert(1009, motorway(1009, "2", false));
+            update(&profile, &config).unwrap();
+            let current = contents(&config.output);
+            assert_ne!(current, previous);
+            let mut fresh = test_config(dir.path().join("reference.mbtiles"));
+            fresh.osm.clone_from(&config.osm);
+            fresh.bounds = config.bounds;
+            fresh.min_zoom = config.min_zoom;
+            fresh.max_zoom = config.max_zoom;
+            fresh.layers = config.layers;
+            fresh.changes.clone_from(&config.changes);
+            build(&profile, &fresh).unwrap();
+            assert!(
+                current == contents(&fresh.output),
+                "marked={marked}, first={first}"
+            );
+            previous = current;
+        }
+    }
+
+    #[test]
     fn indexed_indoor_edit_updates_the_entire_building() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = test_config(dir.path().join("live.mbtiles"));

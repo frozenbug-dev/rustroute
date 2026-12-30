@@ -77,7 +77,9 @@ reroute tile update --osm data/out/monaco-base --index data/out/monaco-base/base
 
 With `--index`, new OSM-only archives record extra contributor IDs during the first render. Include either or both extensions from initialization onward. An update compares old and new object footprints, reads relevant blocks through the shared index and replaces the affected layers. An identical overlay needs no source block reads.
 
-Street dependencies include roads within the rendering buffer, signals, crossings and areas. The updater looks up connected ways, follows raised sections and turn pockets, and loads lane connectivity relations. Indoor dependencies include building outlines even when no indoor feature was present during initialization. A change to a room or door can update a building on another tile. The archive retains source IDs for these layers so the renderer can repeat the spatial join.
+Street dependencies include roads within the rendering buffer, signals, crossings and areas. The updater looks up connected ways, follows raised sections and marked turn pockets, and loads lane connectivity relations. At a motorway slip road it checks the far junction for a lane shift and stops there unless a marked pocket or raised section continues. This keeps local edits from following an entire motorway network.
+
+Indoor dependencies include building outlines even when no indoor feature was present during initialization. A change to a room or door can update a building on another tile. The archive retains source IDs for these layers so the renderer can repeat the spatial join.
 
 The updater processes up to 64 dirty tiles together and commits the whole change in one transaction. It visits each junction once per street expansion and skips ways already checked. Bounded caches let the old and new snapshots reuse packed objects and parent lists. Memory still grows with the changed objects and connected features. A long road or an edit in a dense city can require many scattered reads. The dependency lists also increase the size of the archive.
 

@@ -243,3 +243,50 @@ The planet replay with the new reader on version 2 took 6 min 17.78 s with 1,036
 A second version 3 replay took 32.36 s with 1,004,212 KiB peak RSS. Immediately before the process started, Linux `fincore` reported zero resident pages for both the packed objects and the index. Other files could still be cached. Linux process counters reported 7.46 GB of filesystem input and 11.92 MB of output. Wall times are single runs with different cache states. Some earlier runs overlapped repacking or comparison jobs. One filtered minute does not establish sustained replication throughput.
 
 Each replay on the original and repacked sources matched the previous updater’s MBTiles file byte for byte on all four extracts. The comparison used shared, uncompressed Btrfs extents at identical physical offsets and compared all other bytes directly. A separate SQLite comparison on Europe matched all 22,701,698 address rows, 20,837,118 payloads and 23,268,103 contributor records. On the planet, both version 3 replays considered 102 candidate tiles and changed the same 19. Separate queries matched the metadata, archived changes and all 19 changed payloads. The reference and replay archives were each 282,246,328,320 bytes.
+
+## Sustained planet tile replication
+
+[The minute replay benchmark](../bench/tile_minutes.py) starts from a stopped, synchronized source store and indexed street and indoor MBTiles archive. It copies the state, makes a reflink of the archive and registers a tile consumer on the copy. Use a new work directory on the same reflink-capable filesystem as the archive. The script needs Linux, GNU time and consecutive local files named by sequence number. For example, with both inputs at sequence 7394301, run
+
+```sh
+python3 bench/tile_minutes.py data/out/planet-base data/out/planet-state \
+  data/out/live.mbtiles data/out/minutes \
+  data/in/changes/7394302.osc.gz data/in/changes/7394303.osc.gz \
+  data/in/changes/7394304.osc.gz --verify > data/out/minutes.jsonl
+```
+
+The first file arrives immediately. Subsequent files arrive every 60 seconds on a fixed clock, including while an earlier update is running. Each row reports elapsed seconds from starting `osm apply` through the durable tile update and `osm checkpoint`. The time a file waited to start is `wait_s`. The time past the next scheduled arrival at completion is `lag_s`. Set `--interval 0` to drain a backlog without pacing. I/O and peak RSS are for the tile process. The archive size change includes two small tables populated by SQLite triggers that record touched tile addresses and contributor keys.
+
+With `--verify`, the script retries the final sequence and requires an unchanged overlay. It then applies the final state to another copy of the starting archive in one update. It compares metadata, the overlay directory digest, tile bytes and contributor records across the union of touched keys, including deletions. SQLite can assign different internal payload IDs. Both copies and the logs remain in the work directory.
+
+### Planet run
+
+The test used 15 complete OpenStreetMap minutes, sequences 7394302 through 7394316 on 30 November 2026. It started after the earlier partial minute with version 3 packed objects, the same grouped index and the zoom 0–15 archive. Both street and indoor detail were enabled. The OSC files were downloaded beforehand and their sequence numbers and increasing timestamps checked against the matching state files. Timings exclude downloads and routing graph updates.
+
+The first attempt at 7394302 was stopped after 236 seconds before it published a tile. A separate trace started with 52 roads and reached 36,299 roads after 900 hops. A local slip-lane check was following unmarked multi-lane motorways as if turn pockets continued across every junction. The corrected traversal checks the far junction of each such carriageway once. It continues along marked turn pockets and raised roads. All measurements below start again from the original synchronized copies with that fix.
+
+| Sequence | Edits | Candidate tiles | Changed tiles | Object reads (GB) | Peak RSS (MiB) | Update (s) | Lag (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 7394302 | 862 | 552 | 58 | 4.09 | 796 | 23.74 | 0.00 |
+| 7394303 | 2,710 | 2,516 | 255 | 2.76 | 855 | 23.14 | 0.00 |
+| 7394304 | 147 | 639 | 80 | 4.75 | 705 | 25.01 | 0.00 |
+| 7394305 | 1,033 | 197 | 35 | 2.22 | 516 | 11.74 | 0.00 |
+| 7394306 | 851 | 426 | 137 | 4.88 | 676 | 25.02 | 0.00 |
+| 7394307 | 406 | 312 | 43 | 3.75 | 593 | 19.45 | 0.00 |
+| 7394308 | 1,352 | 347 | 93 | 7.14 | 862 | 34.51 | 0.00 |
+| 7394309 | 298 | 542 | 62 | 10.64 | 1,646 | 54.26 | 0.00 |
+| 7394310 | 1,548 | 1,073 | 96 | 6.90 | 957 | 41.91 | 0.00 |
+| 7394311 | 655 | 319 | 44 | 2.70 | 579 | 15.21 | 0.00 |
+| 7394312 | 727 | 620 | 21 | 3.01 | 713 | 16.75 | 0.00 |
+| 7394313 | 17,243 | 3,079 | 113 | 18.49 | 1,104 | 93.34 | 33.34 |
+| 7394314 | 13,197 | 1,131 | 533 | 6.01 | 795 | 32.26 | 5.60 |
+| 7394315 | 1,462 | 475 | 97 | 5.64 | 711 | 29.57 | 0.00 |
+| 7394316 | 1,048 | 336 | 34 | 7.00 | 668 | 33.47 | 0.00 |
+
+The replica applied 43,539 events in 15 updates. It met 13 arrival deadlines, with a median update time of 25.02 s and a mean of 31.96 s. Only sequence 7394313 needed more than 60 seconds of processing. Its 17,243 events included 15,310 deletions. It finished 33.34 s late. Sequence 7394314 took 32.26 s to process but inherited the queue and finished 5.60 s late. The next update caught up. The last checkpoint landed 26.53 s before the next nominal arrival. The 15 updates spent 1.17 s in source publication and 477.79 s in the tile command. This is one 15-minute window on a machine with 64 GB of RAM. It includes file cache hits, and the first attempt had already read some of the first minute’s inputs.
+
+Tile processes read 89.98 GB of compressed objects and 7.24 GB of reverse postings in total. The Linux process counters measured 58.32 GB of filesystem input and 311 MB of output. Peak RSS was 1.61 GiB during 7394309, whose largest batch needed 203,097 root objects. Sampling named scratch files, open unlinked files and the SQLite journal every 250 ms observed a high of 17.63 MB. This sampling can miss short peaks. The archive grew by 3.18 MB. The source store grew from 61,179 to 1,796,164 logical bytes.
+
+There were 1,701 tile writes at 1,559 distinct addresses. Compared with the starting archive, 1,542 payloads changed, 15 tiles appeared and two returned to their starting bytes. All 1,559 final tiles decoded successfully, including 114,887 street parts, 83,263 lane markings, 1,364 lane arrows and 1,898 indoor features. Repeating the final sequence read no source blocks. An independent comparison with the partial starting OSC and all 15 complete files verified the archived changes, including 45,053 distinct object keys and 15,595 tombstones. The earlier Monaco, Romania, Europe and partial planet replays also matched their previous MBTiles files byte for byte after the motorway fix.
+
+For the final cross-check, the ordinary 64-tile cumulative replay was interrupted before committing. A separate validation binary processed all 10,486 candidate addresses in one batch by removing the 64-tile limit in `indexed::apply`. The timed 15-minute run used the normal limit throughout. The single-batch reference took 5 min 19 s and peaked at 5.94 GiB RSS, so budget extra time or memory when validating a large backlog. The two final states agreed on the overlay directory and every tile and contributor byte at all 1,748 locations touched by either replay. The union covered 1,559 tile addresses and 1,634 contributor keys. Internal SQLite payload IDs differed at 1,559 addresses.

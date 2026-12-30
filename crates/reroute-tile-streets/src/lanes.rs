@@ -117,9 +117,15 @@ impl CrossSection {
         result
     }
 
+    /// Only a marked pocket can carry a shift across a change of way ID in
+    /// [`PocketShifts::observe`]. A motorway widening at a slip road is local.
+    pub fn can_link_pocket(&self) -> bool {
+        self.pockets().iter().any(|p| p.0 > 0)
+    }
+
     /// Whether [`pocket_shifts`] can move this road.
     pub fn has_pockets(&self) -> bool {
-        self.pockets().iter().any(|p| p.0 > 0)
+        self.can_link_pocket()
             || (self.class == RoadClass::Fast && !self.placed && self.parts.len() > 2)
     }
 

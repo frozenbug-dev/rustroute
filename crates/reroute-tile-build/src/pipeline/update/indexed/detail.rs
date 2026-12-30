@@ -95,13 +95,18 @@ pub(super) fn neighbors(view: &mut Snapshot<'_>, roots: &Keys) -> Result<Keys> {
     // already found every arm, including ways rejected by the street profile.
     let mut queried = ways.clone();
     let mut expanded = BTreeSet::new();
+    let mut ends = Keys::new();
     let mut roads = Keys::new();
     for hop in 0.. {
         view.visit(ways, |key, obj| {
             if let Some(section) = CrossSection::read(&obj.tags()) {
                 roads.insert(key);
-                if hop < 2 || section.has_pockets() || streets::raised(&section.structure) {
+                if hop < 2 || section.can_link_pocket() || streets::raised(&section.structure) {
                     nodes.extend(obj.children());
+                } else if section.has_pockets() {
+                    // A slip lane can move this carriageway. Its other end can
+                    // veto the shift, but the next carriageway cannot inherit it.
+                    ends.extend(obj.children());
                 }
             }
             Ok(())
@@ -116,6 +121,18 @@ pub(super) fn neighbors(view: &mut Snapshot<'_>, roots: &Keys) -> Result<Keys> {
             break;
         }
         queried.extend(&ways);
+    }
+    // Collect the remaining junction arms once, after all linked pockets
+    // and bridges. Recursing here could follow an entire motorway network.
+    ends.retain(|k| !expanded.contains(&k.1));
+    if !ends.is_empty() {
+        let arms = view.parent_ways(&ends, &queried)?;
+        view.visit(arms, |key, obj| {
+            if CrossSection::read(&obj.tags()).is_some() {
+                roads.insert(key);
+            }
+            Ok(())
+        })?;
     }
     Ok(roads)
 }
@@ -211,5 +228,54 @@ fn street_neighbors_follow_connectivity_and_continue_over_bridges() -> Result<()
     );
     expected.insert((Kind::Way, 63));
     assert_eq!(lookup(&mut index, &changes, &roots)?, expected);
+    Ok(())
+}
+
+#[test]
+fn motorway_widening_stops_at_the_far_junction_but_marked_pockets_propagate() -> Result<()> {
+    use reroute_osm::{Changes, Index, Object};
+    use std::path::Path;
+
+    let dir = tempfile::tempdir()?;
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../reroute-cli/tests/fixtures/streets.osm.pbf");
+    let path = dir.path().join("streets.idx");
+    Index::build(&source, &path, 1 << 20, 16, "test", |_| false)?;
+    let mut index = Index::open(&source, &path)?;
+    let mut changes = Changes::default();
+    for id in 1000..1010 {
+        changes.ways.insert(
+            id,
+            Some(Object {
+                refs: vec![id, id + 1],
+                tags: [
+                    ("highway".into(), "motorway".into()),
+                    ("lanes".into(), "3".into()),
+                    ("oneway".into(), "yes".into()),
+                ]
+                .into(),
+                ..Object::default()
+            }),
+        );
+    }
+    let ways = |end| (1000..end).map(|id| (Kind::Way, id)).collect::<Keys>();
+    let mut lookup = |changes: &Changes| {
+        neighbors(
+            &mut Snapshot {
+                index: &mut index,
+                changes,
+            },
+            &ways(1001),
+        )
+    };
+    assert_eq!(lookup(&changes)?, ways(1004));
+    // Continue through every marked section, then read the unmarked
+    // carriageway at its end and the arm on the far side of that way.
+    for id in 1000..1007 {
+        let way = changes.ways.get_mut(&id).unwrap().as_mut().unwrap();
+        way.tags
+            .insert("turn:lanes".into(), "through|through|right".into());
+    }
+    assert_eq!(lookup(&changes)?, ways(1009));
     Ok(())
 }
