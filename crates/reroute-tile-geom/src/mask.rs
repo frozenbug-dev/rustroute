@@ -60,7 +60,11 @@ impl TileMask {
             .iter()
             .filter_map(|p| quantize_polygon(p, 0, 0, 1.))
             // Discard slivers that collapse across a narrow gap when rounded.
-            .filter(|p| float_polygon(p).overlay(&footprint, OverlayRule::Difference, FillRule::NonZero).is_empty())
+            .filter(|p| {
+                float_polygon(p)
+                    .overlay(&footprint, OverlayRule::Difference, FillRule::NonZero)
+                    .is_empty()
+            })
             .collect();
     }
 }

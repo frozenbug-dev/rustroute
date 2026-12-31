@@ -1063,7 +1063,11 @@ fn tangent(line: &[WorldPoint], i: usize) -> Option<[f64; 2]> {
     let b = line[(i + 1).min(line.len() - 1)];
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
     let len = dx.hypot(dy);
-    (len > 0.).then(|| [dx / len, dy / len])
+    if len > 0. {
+        Some([dx / len, dy / len])
+    } else {
+        None
+    }
 }
 
 /// Splits a road at its shared nodes into `(end nodes, first and last index)` segments.

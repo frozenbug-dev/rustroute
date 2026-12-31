@@ -703,8 +703,7 @@ pub(super) fn carriageway<'a>(
         .iter()
         .zip(roads.iter())
         .filter_map(move |(road, shapes)| {
-            (road.section.structure.level() == level)
-                .then_some((road.section, shapes.as_ref()?))
+            (road.section.structure.level() == level).then_some((road.section, shapes.as_ref()?))
         })
         .flat_map(|(road, shapes)| road.parts.iter().zip(&shapes.parts))
         // An open descent cannot continue through a cycle track beside the road.
