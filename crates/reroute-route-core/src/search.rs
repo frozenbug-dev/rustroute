@@ -13,7 +13,8 @@ use potential::Potential;
 
 pub(super) use super::spatial::Position;
 use super::{
-    ArcId, Cancel, Coord, Explanation, Graph, Mode, Policy, RouteError, Snap, Span, VertexId,
+    ArcId, Cancel, Coord, Explanation, Graph, Heading, Mode, Policy, RouteError, Snap, Span,
+    VertexId,
     cells::{Crossing, Price},
     policy::{Approach, Claim, Phase},
 };
@@ -133,6 +134,8 @@ struct Search<L> {
     labels: L,
     potential: Option<Potential>,
     limit_mm: u64,
+    /// Constrains only edges leaving the start state, including partial traversals.
+    heading: Option<Heading>,
     /// Leap over whole cells where the policy allows it.
     leaps: bool,
     vias: Vec<Position>,
@@ -147,6 +150,7 @@ impl<L: Labels> Search<L> {
             labels,
             potential,
             limit_mm: u64::MAX,
+            heading: None,
             leaps: true,
             vias: Vec::new(),
             via_costs: Vec::new(),
@@ -433,12 +437,22 @@ impl Policy<'_> {
         explain: bool,
         cancel: &Cancel,
     ) -> Result<Route> {
-        let snaps = self.route_snaps(&[from, to], radius_m, connected)?;
-        let (a, b) = (snaps[0], snaps[1]);
+        let snaps = self.route_snaps(&[from, to], radius_m, connected, None)?;
+        self.route_pair([snaps[0], snaps[1]], None, explain, cancel)
+    }
+
+    fn route_pair(
+        &self,
+        [a, b]: [Snap; 2],
+        heading: Option<Heading>,
+        explain: bool,
+        cancel: &Cancel,
+    ) -> Result<Route> {
         let mut route = self.search(
             a.position(self.graph),
             b.position(self.graph),
             [a.location, b.location],
+            heading,
             explain,
             cancel,
         )?;
@@ -459,6 +473,7 @@ impl Policy<'_> {
             Position::Node(from),
             Position::Node(to),
             [location(from)?, location(to)?],
+            None,
             explain,
             &self.cancel,
         )
@@ -469,11 +484,13 @@ impl Policy<'_> {
         from: Position,
         to: Position,
         locations: [[f64; 2]; 2],
+        heading: Option<Heading>,
         explain: bool,
         cancel: &Cancel,
     ) -> Result<Route> {
         let potential = Potential::new(self, to);
         let mut search = Search::new(RouteLabels::default(), potential);
+        search.heading = heading;
         let (settled, found) = self.explore(&mut search, from, &Targets::One(to), cancel)?;
         if found == 0 {
             bail!(RouteError::NoPath)
@@ -679,6 +696,12 @@ impl Policy<'_> {
                 }
             }
         };
+        if state == State::Start
+            && let Some(heading) = search.heading
+            && !heading.permits(graph, arc, start)
+        {
+            return Ok(());
+        }
         let travel = |end| {
             let (ms, weight) = self.step_cost(incoming, arc, &metric, (start, end), cost.ms)?;
             Some(Step {

@@ -33,7 +33,7 @@ Check the import diagnostics and validation result. Restart `reroute serve` to o
 | Request | Answer |
 |---|---|
 | `GET /health` | `status` (`ok` or `draining`), the graph's name (its file name without `.rr`), digest and format, the live report, requests in flight |
-| `POST /route` | The body and response of `reroute route --request`, including `steps`, `lanes` and `explain`, in any mode: `car`, `bike` or `walk` |
+| `POST /route` | The body and response of `reroute route --request`, including the optional [origin heading](content/routing.md#rerouting-while-moving), `steps`, `lanes` and `explain` for `car`, `bike` or `walk` |
 | `POST /matrix` | The body and response of `reroute matrix --request`, in any mode |
 | `POST /trip` | The body and response of `reroute trip --request`: drive or ride to a transfer point, then continue in a second mode, e.g. `["car", "walk"]` or `["bike", "walk"]` |
 | `GET /live` | The live store's revisions and the snapshot in use |
@@ -47,7 +47,7 @@ Errors use the schema 1 error body. Status codes:
 
 | Status | When |
 |---|---|
-| 400 `invalid_request` | Malformed JSON, unknown fields, a bad profile, context or feed |
+| 400 `invalid_request` | Malformed JSON, unknown fields, `heading_deg` outside [0, 360), a bad profile, context or feed |
 | 401 `unauthorized` | A live write without `Authorization: Bearer <key>`, or with the wrong key |
 | 403 `forbidden` | A live write when the server has no `RUSTROUTE_API_KEY` |
 | 404 `not_found` | Unknown path |

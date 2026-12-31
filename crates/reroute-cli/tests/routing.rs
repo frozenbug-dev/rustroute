@@ -222,6 +222,44 @@ fn cli_contract_and_strict_failure_is_atomic() {
 }
 
 #[test]
+fn origin_heading_changes_the_first_traversal_from_flags_or_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let graph = dir.path().join("graph.rr");
+    import(dir.path(), 4096).save(&graph).unwrap();
+    let run = |args: &[&str]| {
+        let out = cli().arg("route").arg(&graph).args(args).output().unwrap();
+        let body: Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+        (out.status.success(), body)
+    };
+    // Both points lie on Push Street. The driver is going west, away from the destination.
+    let flags = |extra: &[&str]| {
+        let locations = ["--from", "0.2405,0", "--to", "0.2408,0"];
+        run(&[locations.as_slice(), extra].concat())
+    };
+    let (ok, direct) = flags(&[]);
+    assert!(ok);
+    assert_eq!(direct["trace"][0]["reverse"], false);
+    let (ok, west) = flags(&["--heading-deg", "270.5"]);
+    assert!(ok, "{west}");
+    assert_eq!(west["trace"][0]["reverse"], true);
+    assert_eq!(west["trace"][1]["reverse"], false);
+    assert_eq!(flags(&["--heading", "270.5"]), (true, west.clone()));
+    let path = dir.path().join("route.json");
+    fs::write(
+        &path,
+        r#"{"schema":1,"mode":"car","locations":[[0.2405,0],[0.2408,0]],"heading_deg":270.5}"#,
+    )
+    .unwrap();
+    assert_eq!(run(&["--request", path.to_str().unwrap()]), (true, west));
+    for deg in ["-1", "360", "NaN", "inf"] {
+        let (ok, error) = flags(&["--heading-deg", deg]);
+        assert!(!ok, "{deg}");
+        assert_eq!(error["error"]["code"], "invalid_request");
+    }
+}
+
+#[test]
 fn via_points_split_a_route_into_legs() {
     let dir = tempfile::tempdir().unwrap();
     let graph = dir.path().join("graph.rr");

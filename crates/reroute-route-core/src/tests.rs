@@ -1,5 +1,7 @@
 use super::*;
 
+mod origin_heading;
+
 fn vertex(b: &mut GraphBuilder, id: i64, x: i32, y: i32) -> VertexId {
     b.vertex(
         id,

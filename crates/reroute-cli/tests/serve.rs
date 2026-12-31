@@ -172,6 +172,36 @@ fn ways(route: &Value) -> Vec<i64> {
 }
 
 #[test]
+fn origin_heading_does_not_constrain_vias_or_other_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(&graph(dir.path()), &[]);
+    let mut request = json!({
+        "schema": 1, "mode": "car", "connected": true, "radius_m": 1000,
+        "locations": [[0.2405, 0], [0.2408, 0], [0.2409, 0]], "explain": true
+    });
+    let route = |r: &Value| server.call("POST", "/route", &r.to_string());
+    let (status, direct) = route(&request);
+    assert_eq!(status, 200, "{direct}");
+    assert_eq!(direct["trace"][0]["reverse"], false);
+    request["heading_deg"] = json!(270);
+    let (status, west) = route(&request);
+    assert_eq!(status, 200, "{west}");
+    assert_eq!(west["trace"][0]["reverse"], true);
+    assert_eq!(west["trace"][1]["explanation"]["turn"], "uturn");
+    // Continue east beyond the via point after the turn at the dead end.
+    assert_eq!(west["trace"][2]["reverse"], false);
+    assert_eq!(west["snaps"], direct["snaps"]);
+    for invalid in [-0.5, 360., 361.] {
+        request["heading_deg"] = json!(invalid);
+        let (status, error) = route(&request);
+        assert_eq!(status, 400, "{error}");
+        assert_eq!(error["error"]["code"], "invalid_request");
+    }
+    request.as_object_mut().unwrap().remove("heading_deg");
+    assert_eq!(route(&request), (200, direct));
+}
+
+#[test]
 fn answers_equal_the_cli_and_errors_map_to_status_codes() {
     let dir = tempfile::tempdir().unwrap();
     let g = graph(dir.path());
@@ -428,6 +458,9 @@ fn trips_and_the_openapi_document_are_served() {
         "{headers}"
     );
     assert_eq!(api["openapi"], "3.1.0");
+    let heading = &api["components"]["schemas"]["RouteRequest"]["properties"]["heading_deg"];
+    assert_eq!(heading["minimum"].as_f64(), Some(0.));
+    assert_eq!(heading["exclusiveMaximum"].as_f64(), Some(360.));
     for path in [
         "/health",
         "/route",

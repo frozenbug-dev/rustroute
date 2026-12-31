@@ -11,6 +11,7 @@ Use `reroute COMMAND --help` for command-specific flags. Query results go to std
 | [Vector tiles](/tiles) | `tile build`, `tile inspect`, `tile diff` |
 | [Separate archives](/tiles/formats#three-independent-files) | Run `tile build` once for the basemap, once with `--indoor-only` and once with `--streets-only`. Give each run its own output path. |
 | [Route](/reference) | `route GRAPH --mode MODE --from LON,LAT --to LON,LAT` with repeatable `--via` |
+| [Rerouting](/routing#rerouting-while-moving) | Add `--heading-deg 90` for an eastbound start. The shorter spelling `--heading 90` also works. |
 | Guidance | `route --steps`, `--lanes`, `--explain` |
 | JSON requests | `route`, `matrix` and `trip` take `GRAPH --request FILE` using the corresponding HTTP body |
 | [Graph exports](/exports) | `export GRAPH --view base` or `--view evaluated --mode MODE` |

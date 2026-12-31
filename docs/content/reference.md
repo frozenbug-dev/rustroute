@@ -12,6 +12,7 @@ title: Route requests and responses
 | `mode` | Required | `car`, `bike` or `walk` |
 | `locations` | Required | 2–25 ordered WGS84 `[longitude, latitude]` pairs in degrees, including [via points](/concepts#routes) |
 | `radius_m` | 100 | Maximum snap distance in metres |
+| `heading_deg` | Omitted | [Direction of travel at the origin](/routing#rerouting-while-moving), in degrees clockwise from true north, from 0 inclusive to 360 exclusive |
 | `connected` | `false` | Snap all points to a [shared component](/routing#which-movements-are-legal) |
 | `steps`, `lanes` | Both `false` | Independent [guidance options](/directions) |
 | `profile`, `context` | Built-in rules | [Mode-specific rules and trip conditions](/policies) |

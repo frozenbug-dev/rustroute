@@ -988,13 +988,17 @@ impl Policy<'_> {
         Some(open)
     }
 
+    /// Whether this direction can be entered at departure, including timed closures.
+    pub(super) fn can_start(&self, arc: ArcId) -> bool {
+        self.prediction.as_ref().is_none_or(|p| !p.closed(arc, 0)) && self.usable(None, arc)
+    }
+
     pub(super) fn eligible(&self, id: SegmentId) -> bool {
         let segment = &self.graph.segments()[id.0 as usize];
         if self.program.has_bans {
-            return [false, true].into_iter().any(|rev| {
-                let arc = id.arc(rev);
-                self.prediction.as_ref().is_none_or(|p| !p.closed(arc, 0)) && self.usable(None, arc)
-            });
+            return [false, true]
+                .into_iter()
+                .any(|rev| self.can_start(id.arc(rev)));
         }
         let speeds = if segment.group == 0 {
             [false, true].map(|rev| self.unclassified(id.arc(rev)).0)

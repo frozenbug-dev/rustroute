@@ -13,6 +13,10 @@
       "items": {"$ref": "#/$defs/position"}
     },
     "radius_m": {"type": "number", "minimum": 0, "default": 100},
+    "heading_deg": {
+      "type": "number", "minimum": 0, "exclusiveMaximum": 360,
+      "description": "Direction of travel at the origin only, in degrees clockwise from true north. Prefer nearby roads that allow this direction and avoid starting against it. Retry without the heading if no route is found."
+    },
     "connected": {"type": "boolean", "default": false, "description": "Snap all points to a single weakly connected component"},
     "explain": {"type": "boolean", "default": false},
     "lanes": {"type": "boolean", "default": false, "description": "Choose a lane or strip per traversal and return the route drawn in it"},

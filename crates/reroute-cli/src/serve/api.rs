@@ -341,7 +341,8 @@ struct SearchParams {
 
 /// Route
 ///
-/// A route between two points by car, bike or on foot.
+/// A route from an origin through optional via points to a destination by car, bike or on foot.
+/// For rerouting, set `heading_deg` to the direction of travel at the origin.
 /// Add `steps` for turn-by-turn guidance, `lanes` for the lane on every traversal, a
 /// `profile` for custom rules and `depart_at` for a time-dependent earliest arrival.
 #[utoipa::path(post, path = "/route", tag = "routing", operation_id = "route",
@@ -352,7 +353,7 @@ struct SearchParams {
     })),
     responses(
         (status = 200, description = "The route.", body = route::Response),
-        (status = 400, description = "Malformed JSON, unknown fields, a bad profile or context.", body = ErrorBody),
+        (status = 400, description = "Malformed JSON, unknown fields, an invalid heading, profile or context.", body = ErrorBody),
         (status = 409, description = "The request needs a newer graph format.", body = ErrorBody),
         (status = 413, description = "The body exceeds the server's limit.", body = ErrorBody),
         (status = 422, description = "No route: `no_path`, `no_origin_snap`, `no_destination_snap`, ...", body = ErrorBody),

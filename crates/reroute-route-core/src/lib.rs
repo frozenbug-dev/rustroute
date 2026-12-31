@@ -39,7 +39,7 @@ pub use profile::{Profile, Push, Turn};
 use rayon::prelude::*;
 pub use search::{Cost, Route, Traversal};
 use serde::{Deserialize, Serialize};
-pub use spatial::Snap;
+pub use spatial::{Heading, Snap};
 pub use speed_limits::SpeedLimit;
 use std::path::{Path, PathBuf};
 use table::Table;

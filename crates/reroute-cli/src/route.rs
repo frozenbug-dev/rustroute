@@ -10,7 +10,7 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use reroute_route_core::{
-    Cancel, Coord, Coverage, Diagnostics, Graph, Mode, Profile, Route, RouteError, Snap,
+    Cancel, Coord, Coverage, Diagnostics, Graph, Heading, Mode, Profile, Route, RouteError, Snap,
     SpeedLimit, Traversal, TripContext,
     guidance::Step,
     lanes::{LaneChoice, LanePath},
@@ -33,7 +33,7 @@ use utoipa::ToSchema;
 pub(super) struct RouteArgs {
     graph: PathBuf,
     /// Read a schema 1 trip in JSON.
-    #[arg(long, conflicts_with_all = ["from", "to", "via", "mode", "radius_m", "connected", "profile", "context", "steps", "lanes", "depart_at", "horizon_min"])]
+    #[arg(long, conflicts_with_all = ["from", "to", "via", "mode", "radius_m", "heading_deg", "connected", "profile", "context", "steps", "lanes", "depart_at", "horizon_min"])]
     request: Option<PathBuf>,
     #[arg(
         long, value_name = "LON,LAT", value_parser = parse_point,
@@ -53,6 +53,9 @@ pub(super) struct RouteArgs {
     /// Maximum distance from each point to the network. Defaults to 100 m.
     #[arg(long)]
     radius_m: Option<f64>,
+    /// Direction of travel at the origin only, in degrees clockwise from true north (0 to <360).
+    #[arg(long, visible_alias = "heading", allow_negative_numbers = true)]
+    heading_deg: Option<f64>,
     /// Snap all points to a single weakly connected component.
     #[arg(long)]
     connected: bool,
@@ -114,6 +117,11 @@ pub(super) struct Request {
     locations: Vec<[f64; 2]>,
     /// How far a point may be snapped to the network, in metres. Defaults to 100.
     radius_m: Option<f64>,
+    /// Direction of travel at the origin only, in degrees clockwise from true north.
+    /// Prefer nearby roads that allow this direction and avoid starting against it.
+    /// If there is no route, retry without the heading.
+    #[schema(minimum = 0, exclusive_maximum = 360)]
+    heading_deg: Option<f64>,
     /// Custom routing rules. Its `base` must equal `mode`.
     profile: Option<Profile>,
     #[serde(default)]
@@ -134,6 +142,27 @@ pub(super) struct Request {
     depart_at: Option<String>,
     /// Minutes after `depart_at` that live observations still apply.
     horizon_min: Option<u32>,
+}
+
+impl Request {
+    fn snap_inputs(&self) -> Result<(Vec<Coord>, f64, Option<Heading>)> {
+        ensure!(
+            (2..=MAX_LOCATIONS).contains(&self.locations.len()),
+            "locations must hold 2 to {MAX_LOCATIONS} points"
+        );
+        let points = self
+            .locations
+            .iter()
+            .map(|&p| coordinate(p))
+            .collect::<Result<Vec<_>>>()?;
+        let radius = self.radius_m.unwrap_or(100.);
+        ensure!(radius.is_finite() && radius >= 0., "invalid snap radius");
+        let heading = self
+            .heading_deg
+            .map(|deg| Heading::from_degrees(deg).context("heading_deg must be in [0, 360)"))
+            .transpose()?;
+        Ok((points, radius, heading))
+    }
 }
 
 pub(super) fn coordinate([lon, lat]: [f64; 2]) -> Result<Coord> {
@@ -240,6 +269,7 @@ fn request(args: &RouteArgs) -> Result<Request> {
             .chain([args.to.context("missing destination")?])
             .collect(),
         radius_m: args.radius_m,
+        heading_deg: args.heading_deg,
         connected: args.connected,
         context: args
             .context
@@ -364,17 +394,7 @@ pub(super) fn answer<T>(
     let mode = request.mode;
     let profile = request.profile.take().unwrap_or_else(|| Profile::new(mode));
     ensure!(profile.base == request.mode, "profile base must match mode");
-    ensure!(
-        (2..=MAX_LOCATIONS).contains(&request.locations.len()),
-        "locations must hold 2 to {MAX_LOCATIONS} points"
-    );
-    let points = request
-        .locations
-        .iter()
-        .map(|&p| coordinate(p))
-        .collect::<Result<Vec<_>>>()?;
-    let radius = request.radius_m.unwrap_or(100.);
-    ensure!(radius.is_finite() && radius >= 0., "invalid snap radius");
+    let (points, radius, heading) = request.snap_inputs()?;
     // A prebuilt policy serves requests with the built-in profile and default context.
     let owned;
     let policy = match cached {
@@ -387,11 +407,12 @@ pub(super) fn answer<T>(
     };
     let report = policy.live().map(|l| l.report().clone());
     let legs = policy
-        .route_through(
+        .route_through_with_heading(
             &points,
             radius,
             request.connected,
             options.explain || request.explain,
+            heading,
             &options.cancel,
         )
         .context(Failure::SearchError)?

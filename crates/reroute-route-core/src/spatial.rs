@@ -1,8 +1,67 @@
 //! Index complete segment envelopes, then project onto individual shape pieces.
-use super::{Coord, Graph, Mode, Policy, RouteError, SegmentId, Table, VertexId};
+use super::{ArcId, Coord, Graph, Mode, Policy, RouteError, SegmentId, Table, VertexId};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use std::collections::BTreeMap;
+
+/// Direction of travel at a route's origin, clockwise from true north.
+#[derive(Clone, Copy, Debug)]
+pub struct Heading(f64);
+
+/// Maximum extra metres for a road pointing the wrong way. Nearby carriageways
+/// can trade places without letting the snap radius dictate the size of the bias.
+const OPPOSITE_M: f64 = 30.;
+
+impl Heading {
+    /// Accept finite compass readings in degrees from 0 inclusive to 360 exclusive.
+    pub fn from_degrees(degrees: f64) -> Option<Self> {
+        (0.0..360.0).contains(&degrees).then_some(Self(degrees))
+    }
+
+    fn difference(self, east: f64, north: f64) -> f64 {
+        let bearing = east.atan2(north).to_degrees();
+        ((bearing - self.0 + 180.).rem_euclid(360.) - 180.).abs()
+    }
+
+    fn penalty_m(self, east: f64, north: f64, forward: bool, reverse: bool) -> f64 {
+        let angle = self.difference(east, north);
+        let best = match (forward, reverse) {
+            (true, true) => angle.min(180. - angle),
+            (true, false) => angle,
+            (false, true) => 180. - angle,
+            (false, false) => 180.,
+        };
+        best * (OPPOSITE_M / 180.)
+    }
+
+    /// Take the first nonempty piece *after* the snap in travel order. At a bend,
+    /// the two possible departures need not point in opposite directions.
+    pub(super) fn permits(self, graph: &Graph, arc: ArcId, start_mm: u32) -> bool {
+        let mut skip = if arc.reverse() {
+            graph.segment(arc).length_mm - start_mm
+        } else {
+            start_mm
+        };
+        let mut pieces = graph.shape(arc.segment()).windows(2);
+        let leaving = |pair: &&[Coord]| {
+            let len = pair[0].distance_mm(pair[1]) as u32;
+            if len > skip {
+                return true;
+            }
+            skip -= len;
+            false
+        };
+        let piece = if arc.reverse() {
+            pieces.rfind(leaving).map(|p| (p[1], p[0]))
+        } else {
+            pieces.find(leaving).map(|p| (p[0], p[1]))
+        };
+        piece.is_none_or(|(a, b)| {
+            let east = delta(b.lon() - a.lon()) * a.lat().to_radians().cos();
+            self.difference(east, b.lat() - a.lat()) <= 90.
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -62,39 +121,48 @@ impl Graph {
 
 impl Policy<'_> {
     pub fn snap(&self, point: Coord, radius_m: f64) -> Option<Snap> {
-        self.nearest(point, radius_m, |_| ())
+        self.snap_with_heading(point, radius_m, None)
+    }
+
+    fn snap_with_heading(
+        &self,
+        point: Coord,
+        radius_m: f64,
+        heading: Option<Heading>,
+    ) -> Option<Snap> {
+        self.nearest(point, radius_m, heading, |_| ())
             .into_values()
             .next()
             .map(|(snap, _)| snap)
     }
 
     /// The best place to start or end for each group of ways, with the distance that counts.
-    /// That is the nearest one, unless it lies across a road or beside a separate sidewalk
-    /// and another is hardly further.
+    /// Origin heading and the side of the road can outweigh small distance differences.
     fn nearest<K: Copy + Ord>(
         &self,
         point: Coord,
         radius_m: f64,
+        heading: Option<Heading>,
         group: impl Fn(SegmentId) -> K,
     ) -> BTreeMap<K, (Snap, f64)> {
         let mut best = BTreeMap::new();
-        let roads = self.candidates(point, radius_m, |snap| {
-            self.prefer(&mut best, group(snap.segment), snap, snap.distance_m);
+        let roads = self.candidates(point, radius_m, heading, |snap, metres| {
+            self.prefer(&mut best, group(snap.segment), snap, metres);
         });
         let mut other = BTreeMap::new();
-        best.retain(|&k, &mut (snap, _)| {
+        best.retain(|&k, &mut (snap, metres)| {
             let detour = self.detour(snap, &roads);
             if detour != 0. {
-                other.insert(k, (snap, snap.distance_m + detour));
+                other.insert(k, (snap, metres + detour));
             }
             detour == 0.
         });
         if !other.is_empty() {
-            self.candidates(point, radius_m, |snap| {
+            self.candidates(point, radius_m, heading, |snap, metres| {
                 let k = group(snap.segment);
                 // Everything here only adds, so distance alone rules most ways out.
-                if other.get(&k).is_some_and(|&(_, m)| snap.distance_m <= m) {
-                    let mut metres = snap.distance_m + self.detour(snap, &roads);
+                if other.get(&k).is_some_and(|&(_, m)| metres <= m) {
+                    let mut metres = metres + self.detour(snap, &roads);
                     // A one-way way on the near side may only lead away from where the ride
                     // goes, or be closed off from it, so it does not replace the nearest.
                     if self.mode == Mode::Bike && !self.both_ways(snap.segment) {
@@ -153,7 +221,13 @@ impl Policy<'_> {
 
     /// Visit every usable place within the radius, one per straight piece of a way. Returns
     /// the roads around the point that a pedestrian or cyclist would have to cross.
-    fn candidates(&self, point: Coord, radius_m: f64, mut visit: impl FnMut(Snap)) -> Vec<Piece> {
+    fn candidates(
+        &self,
+        point: Coord,
+        radius_m: f64,
+        heading: Option<Heading>,
+        mut visit: impl FnMut(Snap, f64),
+    ) -> Vec<Piece> {
         let mut roads = Vec::new();
         if !point.valid() || !radius_m.is_finite() || radius_m < 0. {
             return roads;
@@ -179,9 +253,21 @@ impl Policy<'_> {
                 );
             }
             // A trip starts and ends on land, even if a ferry passes closer than any road.
-            if !self.eligible(id) || self.ferry(id.arc(false)) {
+            if self.ferry(id.arc(false)) {
                 return;
             }
+            let directions = if let Some(h) = heading {
+                let forward = self.can_start(id.arc(false));
+                let reverse = self.can_start(id.arc(true));
+                if !forward && !reverse {
+                    return;
+                }
+                Some((h, forward, reverse))
+            } else if self.eligible(id) {
+                None
+            } else {
+                return;
+            };
             let mut station = 0;
             for pair in self.graph.shape(id).windows(2) {
                 let (a, b) = (pair[0], pair[1]);
@@ -199,13 +285,26 @@ impl Policy<'_> {
                 let offset = station + (t * f64::from(len)).round() as u32;
                 station += len;
                 if dist <= radius_m {
-                    visit(Snap {
-                        segment: id,
-                        offset_mm: offset,
-                        location: q.position(),
-                        distance_m: dist,
-                        point: point.position(),
+                    // At a shared endpoint only score a direction that leaves
+                    // along this piece. The next piece gets its own projection.
+                    let penalty = directions.map_or(0., |(h, forward, reverse)| {
+                        h.penalty_m(
+                            vx,
+                            vy,
+                            forward && offset < station,
+                            reverse && offset > station - len,
+                        )
                     });
+                    visit(
+                        Snap {
+                            segment: id,
+                            offset_mm: offset,
+                            location: q.position(),
+                            distance_m: dist,
+                            point: point.position(),
+                        },
+                        dist + penalty,
+                    );
                 }
             }
         });
@@ -253,7 +352,9 @@ impl Policy<'_> {
         points: &[Coord],
         radius_m: f64,
         connected: bool,
+        heading: Option<Heading>,
     ) -> Result<Vec<Snap>> {
+        let at = |i| if i == 0 { heading } else { None };
         let missing = |i| {
             if i == 0 {
                 RouteError::NoOriginSnap
@@ -265,23 +366,33 @@ impl Policy<'_> {
             return points
                 .iter()
                 .enumerate()
-                .map(|(i, &point)| self.snap(point, radius_m).context(missing(i)))
+                .map(|(i, &point)| {
+                    self.snap_with_heading(point, radius_m, at(i))
+                        .context(missing(i))
+                })
                 .collect();
         }
         let components = self.connections();
-        let by_component = |point| {
-            let mut candidates = self.nearest(point, radius_m, |segment| {
+        let by_component = |point, heading: Option<Heading>| {
+            let mut candidates = self.nearest(point, radius_m, heading, |segment| {
                 components[self.graph.segments()[segment.0 as usize].from.0 as usize]
             });
-            // Do not move an exactly located endpoint onto a nearby road.
-            if candidates.values().any(|(s, _)| s.distance_m == 0.) {
-                candidates.retain(|_, (s, _)| s.distance_m == 0.);
+            // Keep exact contacts fixed unless a better-aligned origin is
+            // close enough to beat the exact contact on its own.
+            if let Some(limit) = candidates
+                .values()
+                .filter(|(s, _)| s.distance_m == 0.)
+                .map(|(_, m)| *m)
+                .reduce(f64::min)
+            {
+                candidates
+                    .retain(|_, (s, m)| s.distance_m == 0. || (heading.is_some() && *m < limit));
             }
             candidates
         };
         let mut common = BTreeMap::<u32, Vec<(Snap, f64)>>::new();
         for (i, &point) in points.iter().enumerate() {
-            let candidates = by_component(point);
+            let candidates = by_component(point, at(i));
             ensure!(!candidates.is_empty(), missing(i));
             if i == 0 {
                 common.extend(candidates.into_iter().map(|(id, snap)| (id, vec![snap])));

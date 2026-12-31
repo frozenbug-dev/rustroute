@@ -57,7 +57,7 @@ enum Command {
     /// Check every byte of a graph, its geometry and its restriction chains.
     Validate { graph: PathBuf },
     /// Find a least-weight path between two longitude,latitude points.
-    Route(RouteArgs),
+    Route(Box<RouteArgs>),
     /// Compute weight, duration and distance between stops for an optimizer.
     Matrix(MatrixArgs),
     /// Write the graph as CSV tables for external solvers.

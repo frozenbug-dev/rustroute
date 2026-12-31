@@ -1,7 +1,7 @@
 //! Through points constrain the search, then divide its winning path into display legs.
 use super::{
-    Cancel, Coord, Policy, Position, Potential, Route, RouteError, RouteLabels, Search, Snap,
-    State, Step, Targets,
+    Cancel, Coord, Heading, Policy, Position, Potential, Route, RouteError, RouteLabels, Search,
+    Snap, State, Step, Targets,
 };
 use anyhow::{Context, Result, ensure};
 
@@ -30,16 +30,50 @@ impl Policy<'_> {
         explain: bool,
         cancel: &Cancel,
     ) -> Result<Vec<Route>> {
+        self.route_through_with_heading(points, radius_m, connected, explain, None, cancel)
+    }
+
+    /// Prefer a matching road at the origin and start within 90° of the supplied
+    /// direction. If no path exists, retry once with ordinary snapping and search.
+    pub fn route_through_with_heading(
+        &self,
+        points: &[Coord],
+        radius_m: f64,
+        connected: bool,
+        explain: bool,
+        heading: Option<Heading>,
+        cancel: &Cancel,
+    ) -> Result<Vec<Route>> {
         ensure!(
             (2..=25).contains(&points.len()),
             "expected 2 to 25 locations"
         );
-        if let [a, b] = points {
-            return Ok(vec![
-                self.route_until(*a, *b, radius_m, connected, explain, cancel)?,
-            ]);
+        let attempt = |heading| {
+            let snaps = self.route_snaps(points, radius_m, connected, heading)?;
+            self.route_snapped(&snaps, heading, explain, cancel)
+        };
+        // A better-aligned carriageway may itself lead nowhere. Reconsider
+        // the snap too, without masking cancellation or resource limits.
+        let result = attempt(heading);
+        if heading.is_some()
+            && let Err(error) = &result
+            && error.downcast_ref() == Some(&RouteError::NoPath)
+        {
+            return attempt(None);
         }
-        let snaps = self.route_snaps(points, radius_m, connected)?;
+        result
+    }
+
+    fn route_snapped(
+        &self,
+        snaps: &[Snap],
+        heading: Option<Heading>,
+        explain: bool,
+        cancel: &Cancel,
+    ) -> Result<Vec<Route>> {
+        if let &[a, b] = snaps {
+            return Ok(vec![self.route_pair([a, b], heading, explain, cancel)?]);
+        }
         let from = snaps[0].position(self.graph);
         let to = snaps[snaps.len() - 1].position(self.graph);
         let vias: Vec<_> = snaps[1..snaps.len() - 1]
@@ -47,6 +81,7 @@ impl Policy<'_> {
             .map(|s| s.position(self.graph))
             .collect();
         let mut search = Search::new(RouteLabels::default(), Potential::through(self, to, &vias));
+        search.heading = heading;
         search.via_costs = vias
             .iter()
             .map(|&v| match v {
@@ -59,7 +94,7 @@ impl Policy<'_> {
         search.vias = vias;
         let (settled, found) = self.explore(&mut search, from, &Targets::One(to), cancel)?;
         ensure!(found != 0, RouteError::NoPath);
-        self.split_legs(search.path(self)?, &snaps, settled, explain)
+        self.split_legs(search.path(self)?, snaps, settled, explain)
     }
 
     fn split_legs(
