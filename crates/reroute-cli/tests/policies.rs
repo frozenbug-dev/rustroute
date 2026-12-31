@@ -352,12 +352,35 @@ fn interior_waypoints_divide_one_traversal_without_repeating_entry_costs() {
         assert_eq!(split["trace"][i]["explanation"]["penalty_ms"], 0);
         assert_eq!(split["trace"][i]["explanation"]["delay_ms"], 0);
     }
-    // Returning at an interior point must still respect a forbidden U-turn.
+}
+
+#[test]
+fn vias_continue_in_the_arrival_direction_until_a_legal_turn_back() {
+    let f = Fixture::new();
     let mut back = trip(70.1, 70.1);
-    back["locations"] = json!([[0.0701, 0], [0.0705, 0], [0.0701, 0]]);
-    assert_eq!(ways(&f.query(&back)), [70, 70]);
+    back["explain"] = json!(true);
+    back["steps"] = json!(true);
+    back["locations"] = json!([[0.0701, 0], [0.0705, 0], [0.0705, 0], [0.0701, 0]]);
+    let route = f.query(&back);
+    // The repeated via retains the eastbound approach. Relation 104 forbids
+    // reversing at node 71, so the first legal U-turn is at node 72.
+    assert_eq!(route["legs"][1]["distance_mm"], 0);
+    assert_eq!(route["trace"][1]["reverse"], false);
+    let points = route["geometry"]["coordinates"].as_array().unwrap();
+    assert!(points.contains(&json!([0.072, 0.0])));
+    let turn = &route["trace"][3]["explanation"];
+    assert_eq!(turn["turn"], "uturn");
+    assert_eq!(turn["penalty_ms"], 20_000);
+
+    // A dead end leaves no forward option. Only the direction preference
+    // may be relaxed, so a profile can still make the return impossible.
+    back["locations"] = json!([[0.0701, 0], [0.070, 0], [0.0701, 0]]);
+    let returned = f.query(&back);
+    assert_eq!(returned["trace"][1]["explanation"]["turn"], "uturn");
     back["profile"] = json!({"schema":1,"base":"car","rules":[
         {"when":{"field":"turn","eq":"uturn"},"forbid":true}
     ]});
+    assert_eq!(f.query(&back)["error"]["code"], "no_path");
+    back["locations"] = json!([[0.0701, 0], [0.0705, 0], [0.0701, 0]]);
     assert_eq!(f.query(&back)["error"]["code"], "no_path");
 }

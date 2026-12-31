@@ -1,9 +1,11 @@
 //! Snapshot least-weight paths. A state includes the approach and any longer restriction history.
+mod arrival;
 mod labels;
 mod legs;
 mod potential;
 mod targets;
 
+use arrival::Arrival;
 use labels::{Backtrack, Bounded, Key, Labels, RouteLabels};
 pub(super) use labels::{Lean, QuickHash};
 pub(super) use targets::Targets;
@@ -136,6 +138,10 @@ struct Search<L> {
     limit_mm: u64,
     /// Constrains only edges leaving the start state, including partial traversals.
     heading: Option<Heading>,
+    /// Prefer continuing in the direction in which a waypoint was reached.
+    keep_direction: bool,
+    /// A matrix row can start partway through a journey.
+    arrival: Option<Arrival>,
     /// Leap over whole cells where the policy allows it.
     leaps: bool,
     vias: Vec<Position>,
@@ -151,6 +157,8 @@ impl<L: Labels> Search<L> {
             potential,
             limit_mm: u64::MAX,
             heading: None,
+            keep_direction: false,
+            arrival: None,
             leaps: true,
             vias: Vec::new(),
             via_costs: Vec::new(),
@@ -192,7 +200,7 @@ impl<L: Labels> Search<L> {
         cost: Cost,
         step: Option<Step>,
     ) {
-        if cost.mm <= self.limit_mm && self.labels.offer(policy.key(to), cost, from, step) {
+        if cost.mm <= self.limit_mm && self.labels.offer(self.key(policy, to), cost, from, step) {
             let h = self
                 .potential
                 .as_ref()
@@ -249,7 +257,7 @@ impl<L: Backtrack> Search<L> {
             let before = label.previous;
             // A search with a distance limit does not leap.
             let mm = label.cost.mm - label.span.map_or(0, |(_, a, b)| u64::from(a.abs_diff(b)));
-            let prev = self.labels.label(policy.key(before), mm);
+            let prev = self.labels.label(self.key(policy, before), mm);
             if let Some(level) = label.leap.checked_sub(1) {
                 let way = policy.expand_leap(usize::from(level), before, state)?;
                 debug_assert_eq!(
@@ -519,25 +527,6 @@ impl Policy<'_> {
         Ok(Some(r))
     }
 
-    /// Least-weight totals from one position to each target, or `None` if unreachable.
-    pub(super) fn costs<'s>(
-        &self,
-        scratch: &'s mut Lean,
-        from: Position,
-        targets: &Targets,
-        cancel: &Cancel,
-    ) -> Result<&'s [Option<Cost>]> {
-        if targets.len() == 0 {
-            return Ok(&[]);
-        }
-        scratch.reset(targets.len());
-        let mut search = Search::new(std::mem::take(scratch), None);
-        let result = self.explore(&mut search, from, targets, cancel);
-        *scratch = search.labels;
-        result?;
-        Ok(&scratch.goals)
-    }
-
     /// Duration and weight of one traversal entered `t0` ms after departure. A time-dependent
     /// search minimises arrival, so its weight is the duration; `None` means closed by then.
     fn step_cost(
@@ -588,7 +577,7 @@ impl Policy<'_> {
         })) = search.queue.pop()
         {
             let cost = Cost { weight, ms, mm };
-            if !search.labels.settle(self.key(state), state, cost) {
+            if !search.labels.settle(search.key(self, state), state, cost) {
                 continue;
             }
             if let State::Goal(_) = state {
@@ -629,6 +618,7 @@ impl Policy<'_> {
                 State::TurnBack(_, _, via) => (search.vias[usize::from(via) - 1], via),
                 State::Goal(_) => unreachable!(),
             };
+            let arrived = via;
             while search.vias.get(usize::from(via)) == Some(&position) {
                 via += 1;
             }
@@ -640,7 +630,7 @@ impl Policy<'_> {
             let candidates;
             let arcs = match position {
                 Position::Node(v) => {
-                    if state != State::Start && !self.pass(v) {
+                    if (state != State::Start || search.arrival.is_some()) && !self.pass(v) {
                         continue;
                     }
                     self.graph.outgoing(v)
@@ -655,6 +645,8 @@ impl Policy<'_> {
                 position,
                 cost,
                 via,
+                at_stop: (search.keep_direction && via != arrived)
+                    || (state == State::Start && search.arrival.is_some()),
             };
             for &arc in arcs {
                 if matches!(state, State::TurnBack(prev, ..) if prev == arc) {
@@ -678,11 +670,20 @@ impl Policy<'_> {
             position,
             cost,
             mut via,
+            at_stop,
         } = visit;
         let graph = self.graph;
-        let (incoming, history, phase) = state.approach();
-        let Ok((metric, next, next_phase)) = self.transition(incoming, history, phase, arc) else {
-            return Ok(());
+        let (incoming, metric, next, next_phase) = if at_stop {
+            let Some(departure) = search.departure(self, visit, arc) else {
+                return Ok(());
+            };
+            departure
+        } else {
+            let (incoming, history, phase) = state.approach();
+            let Ok((metric, next, phase)) = self.transition(incoming, history, phase, arc) else {
+                return Ok(());
+            };
+            (incoming, metric, next, phase)
         };
         let segment = graph.segment(arc);
         let reverse = arc.reverse();
@@ -713,8 +714,8 @@ impl Policy<'_> {
                 leap: 0,
             })
         };
-        // Visit all ordered interior points on this traversal, offering a reversal
-        // at each one. The goal must be at or beyond the last point consumed.
+        // Staying on the same directed arc continues through an interior via,
+        // even at a bend. Only the fallback may turn around at the snap itself.
         let mut station = start;
         let ahead = |a, b| if reverse { a >= b } else { a <= b };
         while let Some(&Position::Interior(id, end)) = search.vias.get(usize::from(via)) {
@@ -728,13 +729,15 @@ impl Policy<'_> {
                     let slot = &mut best[usize::from(reverse)];
                     *slot = (*slot).min(cost.weight.saturating_add(step.weight));
                 }
-                search.relax(
-                    self,
-                    state,
-                    State::TurnBack(arc, next_phase, via),
-                    cost,
-                    Some(step),
-                )?;
+                if !search.keep_direction {
+                    search.relax(
+                        self,
+                        state,
+                        State::TurnBack(arc, next_phase, via),
+                        cost,
+                        Some(step),
+                    )?;
+                }
             }
         }
         if usize::from(via) == search.vias.len() {
@@ -767,4 +770,5 @@ struct Visit {
     position: Position,
     cost: Cost,
     via: u8,
+    at_stop: bool,
 }

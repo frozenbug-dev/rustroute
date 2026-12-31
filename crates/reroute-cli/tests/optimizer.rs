@@ -246,3 +246,49 @@ fn matrix_matches_routes_and_separates_failures() {
     assert!(!ok);
     assert_eq!(err["error"]["code"], "invalid_request");
 }
+
+#[test]
+fn continuing_a_stop_preserves_restrictions_and_reports_missing_approaches() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = graph(dir.path());
+    let req = dir.path().join("stops.json");
+    let matrix = |behavior: &str, from: f64, via: f64, to: f64| {
+        fs::write(
+            &req,
+            json!({
+                "schema": 1, "mode": "car", "radius_m": 1, "stop_behavior": behavior,
+                "stops": [
+                    {"id": "previous", "location": [from, 0]},
+                    {"id": "source", "location": [via, 0]},
+                    {"id": "target", "location": [to, 0]}
+                ],
+                "sources": [1], "destinations": [2]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (ok, m) = run(&[
+            "matrix",
+            g.to_str().unwrap(),
+            "--request",
+            req.to_str().unwrap(),
+        ]);
+        assert!(ok, "{m}");
+        m["status"][0][0].clone()
+    };
+    for (from, via, to, status) in [
+        (0.001, 0.002, 0.003, "unreachable"), // forbidden turn at the source
+        (0.020, 0.0225, 0.024, "unreachable"), // active restriction inside the via way
+        (0.032, 0.031, 0.030, "unreachable"), // bollard
+        (0.090, 0.092, 0.094, "unreachable"), // destination-only network
+        (0.009, 0.002, 0.003, "unreachable"), // disconnected approach
+        (1., 0.002, 0.003, "no_snap"),
+    ] {
+        assert_eq!(matrix("reset_at_service", from, via, to), "ok", "{via}");
+        assert_eq!(
+            matrix("continue_on_arrival", from, via, to),
+            status,
+            "{via}"
+        );
+    }
+}

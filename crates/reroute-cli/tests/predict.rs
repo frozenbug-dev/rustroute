@@ -301,6 +301,10 @@ fn a_leg_after_a_via_point_departs_when_the_previous_leg_arrives() {
         ]);
         if let Some(via) = via {
             args.extend(["--via", via]);
+        } else if from == "0.002,0" {
+            // Replay the return with the same eastbound approach as the
+            // continuous route. The bike continues to node 5 before turning.
+            args.extend(["--heading-deg", "90"]);
         }
         let (ok, out) = run(&args);
         assert!(ok, "{args:?}: {out}");
@@ -316,6 +320,7 @@ fn a_leg_after_a_via_point_departs_when_the_previous_leg_arrives() {
     let legs = both["legs"].as_array().unwrap();
     assert_eq!(ms(&legs[0]), ms(&out));
     let late = route("0.002,0", None, "0,0", &jam.to_string());
+    assert_eq!(ways(&late)[..2], [14, 14]);
     let early = route("0.002,0", None, "0,0", "2026-12-16T05:00:00Z");
     assert_ne!(ms(&late), ms(&early), "the jam must matter for this test");
     assert_eq!(ms(&legs[1]), ms(&late));

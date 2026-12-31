@@ -30,7 +30,15 @@ Only the origin uses the heading. The router compares it with the closest legal 
 
 The first traversal must leave within 90° of the heading. This also applies when starting partway along a curved road. The restriction ends after departure. Via points and the destination use ordinary snapping, and legal U-turns at the next junction keep their normal cost.
 
-If there is no path, the router retries once with ordinary snapping and search. This lets it recover from a stale heading or a parallel road that leads nowhere. Access rules, turn restrictions, closures and the request deadline still apply.
+If there is no path with that heading, the router retries with ordinary origin snapping and departure. This lets it recover from a stale heading or a parallel road that leads nowhere. Access rules, turn restrictions, closures and the request deadline still apply.
+
+## Continuing through via points
+
+The router uses the direction of travel into each intermediate location automatically, even when you omit `heading_deg`. It considers the last part of the road before the via, so a curve just before arrival matters. Repeating a location gives a zero-length leg and keeps the previous direction.
+
+Partway along a road, the router first tries continuing along that road. At a junction it tries exits within 90° of the incoming direction, including ordinary right and left turns. If the destination is behind you, a legal U-turn at the next junction carries its usual penalty. A dead end can require turning back at the via itself.
+
+If these preferences leave no path, the router allows other legal departures at vias before relaxing any heading at the origin. The final destination has no departure to constrain. For costs to multiple destinations from one approach, use a [matrix with ordered stops](/optimizer#continue-in-the-direction-of-arrival).
 
 ## Which movements are legal
 

@@ -34,7 +34,7 @@ impl Policy<'_> {
     }
 
     /// Prefer a matching road at the origin and start within 90° of the supplied
-    /// direction. If no path exists, retry once with ordinary snapping and search.
+    /// direction. Try continuing forward at vias before relaxing the origin.
     pub fn route_through_with_heading(
         &self,
         points: &[Coord],
@@ -50,7 +50,15 @@ impl Policy<'_> {
         );
         let attempt = |heading| {
             let snaps = self.route_snaps(points, radius_m, connected, heading)?;
-            self.route_snapped(&snaps, heading, explain, cancel)
+            if let &[a, b] = snaps.as_slice() {
+                return Ok(vec![self.route_pair([a, b], heading, explain, cancel)?]);
+            }
+            match self.route_snapped(&snaps, heading, true, explain, cancel) {
+                Err(e) if e.downcast_ref() == Some(&RouteError::NoPath) => {
+                    self.route_snapped(&snaps, heading, false, explain, cancel)
+                }
+                result => result,
+            }
         };
         // A better-aligned carriageway may itself lead nowhere. Reconsider
         // the snap too, without masking cancellation or resource limits.
@@ -68,12 +76,10 @@ impl Policy<'_> {
         &self,
         snaps: &[Snap],
         heading: Option<Heading>,
+        keep_direction: bool,
         explain: bool,
         cancel: &Cancel,
     ) -> Result<Vec<Route>> {
-        if let &[a, b] = snaps {
-            return Ok(vec![self.route_pair([a, b], heading, explain, cancel)?]);
-        }
         let from = snaps[0].position(self.graph);
         let to = snaps[snaps.len() - 1].position(self.graph);
         let vias: Vec<_> = snaps[1..snaps.len() - 1]
@@ -82,6 +88,7 @@ impl Policy<'_> {
             .collect();
         let mut search = Search::new(RouteLabels::default(), Potential::through(self, to, &vias));
         search.heading = heading;
+        search.keep_direction = keep_direction;
         search.via_costs = vias
             .iter()
             .map(|&v| match v {

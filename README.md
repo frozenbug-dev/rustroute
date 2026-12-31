@@ -142,7 +142,7 @@ curl -s localhost:8091/route -d '{
 ```
 
 - `mode` is `car`, `bike` or `walk`.
-- `locations` holds 2 to 25 points. Use `--via LON,LAT` once per intermediate point on the command line. The router finds one continuous route through all points in order, preserving turn restrictions, barriers and destination access. It returns one snap per point and, with `steps`, one leg per consecutive pair.
+- `locations` holds 2 to 25 points. Use `--via LON,LAT` once per intermediate point on the command line. The router finds one continuous route through all points in order, preserving turn restrictions, barriers and destination access. It automatically prefers to [continue in the direction of arrival](docs/content/routing.md#continuing-through-via-points) at each via. It returns one snap per point and, with `steps`, one leg per consecutive pair.
 - `connected: true` chooses snaps on one shared connected component for the entire route.
 - `steps: true` adds turn-by-turn directions; `lanes: true` adds the lane for every part of the route and the line drawn in it.
 - `profile` sets custom rules (see [routing policies](docs/policies.md)) and `depart_at` asks for the earliest arrival when leaving at that time.
@@ -153,7 +153,9 @@ curl -s localhost:8091/route -d '{
 curl -s localhost:8091/matrix -d @examples/monaco-stops.json
 ```
 
-Each table has one row per source and one column per destination: `duration_ms[0]` is `[0, 85161, 160670, null, null]` from the depot, and `status` says why a cell is empty (`unreachable`, `no_snap`). A cell always equals the route between the same two points.
+Each table has one row per source and one column per destination. In this example `duration_ms[0]` is `[0, 85161, 160670, null, null]` from the depot, and `status` says why a cell is empty (`unreachable`, `no_snap`).
+
+Use `"stop_behavior": "reset_at_service"` for independent departures. Each cell then equals a route between the same two points. For [arrival-aware departures](docs/content/optimizer.md#continue-in-the-direction-of-arrival), set `"stop_behavior": "continue_on_arrival"`. The router finds the approach from the previous distinct stop in `stops` and prices only the onward leg.
 
 ### A combined trip
 

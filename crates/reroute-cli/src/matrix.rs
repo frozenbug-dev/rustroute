@@ -46,12 +46,16 @@ struct Stop {
     location: [f64; 2],
 }
 
-/// Each leg starts without turn history, as at a service stop where the vehicle may leave in
-/// any legal direction.
+/// `reset_at_service` allows each source to depart in any legal direction without turn history.
+/// `continue_on_arrival` prefers to keep going in the direction a route enters each source
+/// from the previous distinct stop in `stops`. Consecutive stops at the same snapped position
+/// share an approach. The first stop has no incoming direction. Selecting or reordering rows
+/// and columns leaves the approach unchanged. Cell costs exclude the incoming leg.
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 enum StopBehavior {
     ResetAtService,
+    ContinueOnArrival,
 }
 
 /// A schema 1 matrix request: costs from every source to every destination.
@@ -76,6 +80,12 @@ pub(super) struct Request {
     /// Every source leaves at this RFC3339 instant; cells are earliest arrivals.
     depart_at: Option<String>,
     horizon_min: Option<u32>,
+}
+
+impl Request {
+    fn ids(&self, indices: &[usize]) -> Vec<&str> {
+        indices.iter().map(|&i| self.stops[i].id.as_str()).collect()
+    }
 }
 
 /// A stop and where it was snapped, or null when it could not be.
@@ -213,9 +223,15 @@ pub(super) fn answer(
         }
     };
     let live_report = policy.live().map(|l| l.report().clone());
-    let m = policy
-        .matrix_until(&coords, &sources, &destinations, radius, cancel)
-        .context(Failure::SearchError)?;
+    let m = match request.stop_behavior {
+        StopBehavior::ResetAtService => {
+            policy.matrix_until(&coords, &sources, &destinations, radius, cancel)
+        }
+        StopBehavior::ContinueOnArrival => {
+            policy.matrix_continuing_until(&coords, &sources, &destinations, radius, cancel)
+        }
+    }
+    .context(Failure::SearchError)?;
     let pick = |f: fn(&reroute_route_core::Cost) -> u64| {
         m.cells
             .iter()
@@ -245,14 +261,8 @@ pub(super) fn answer(
             .zip(&m.snaps)
             .map(|(s, &snap)| StopOut { id: &s.id, snap })
             .collect(),
-        sources: sources
-            .iter()
-            .map(|&i| request.stops[i].id.as_str())
-            .collect(),
-        destinations: destinations
-            .iter()
-            .map(|&i| request.stops[i].id.as_str())
-            .collect(),
+        sources: request.ids(&sources),
+        destinations: request.ids(&destinations),
         weight: pick(|c| c.weight),
         duration_ms: pick(|c| c.ms),
         distance_mm: pick(|c| c.mm),

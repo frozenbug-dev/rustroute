@@ -46,6 +46,7 @@ pub(super) struct RouteArgs {
     )]
     to: Option<[f64; 2]>,
     /// Pass through this point between origin and destination. Repeat for more, in order.
+    /// The router prefers to continue in the direction of arrival.
     #[arg(long, value_name = "LON,LAT", value_parser = parse_point, allow_hyphen_values = true)]
     via: Vec<[f64; 2]>,
     #[arg(long, value_parser = ["car", "bike", "walk"])]
@@ -111,8 +112,9 @@ pub(super) struct Request {
     /// Always 1.
     schema: u32,
     mode: Mode,
-    /// Supply 2 to 25 WGS84 `[longitude, latitude]` points in order. The route keeps
-    /// turn and access restrictions across via points and reports one leg per pair.
+    /// Supply 2 to 25 WGS84 `[longitude, latitude]` points in order. At each via point the
+    /// router prefers to continue in the direction of arrival, preserving turn and access
+    /// restrictions. The route reports one leg per pair.
     #[schema(min_items = 2, max_items = 25)]
     locations: Vec<[f64; 2]>,
     /// How far a point may be snapped to the network, in metres. Defaults to 100.

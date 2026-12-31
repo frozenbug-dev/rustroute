@@ -171,12 +171,17 @@ fn bearing(g: &Graph, arc: ArcId, incoming: bool) -> Option<f64> {
     Some(x.atan2(b.lat() - a.lat()).to_degrees())
 }
 
-pub(super) fn turn(g: &Graph, incoming: ArcId, arc: ArcId) -> Option<Turn> {
+/// Signed change in travel direction at the junction, in degrees. Only the
+/// adjacent shape pieces describe the approach and departure on curved roads.
+pub(super) fn turn_degrees(g: &Graph, incoming: ArcId, arc: ArcId) -> Option<f64> {
     if incoming.segment() == arc.segment() && incoming != arc {
-        return Some(Turn::Uturn);
+        return Some(-180.);
     }
-    let angle =
-        (bearing(g, arc, false)? - bearing(g, incoming, true)? + 180.).rem_euclid(360.) - 180.;
+    Some((bearing(g, arc, false)? - bearing(g, incoming, true)? + 180.).rem_euclid(360.) - 180.)
+}
+
+pub(super) fn turn(g: &Graph, incoming: ArcId, arc: ArcId) -> Option<Turn> {
+    let angle = turn_degrees(g, incoming, arc)?;
     Some(if angle.abs() >= 150. {
         Turn::Uturn
     } else if angle.abs() < 30. {

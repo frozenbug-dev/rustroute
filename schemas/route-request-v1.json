@@ -9,7 +9,7 @@
     "mode": {"$ref": "#/$defs/mode"},
     "locations": {
       "type": "array", "minItems": 2, "maxItems": 25,
-      "description": "One continuous route through the origin, ordered via points and destination",
+      "description": "One continuous route through the origin, ordered via points and destination. The router automatically prefers to continue in the direction of arrival at each via.",
       "items": {"$ref": "#/$defs/position"}
     },
     "radius_m": {"type": "number", "minimum": 0, "default": 100},

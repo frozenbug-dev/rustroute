@@ -343,6 +343,7 @@ struct SearchParams {
 ///
 /// A route from an origin through optional via points to a destination by car, bike or on foot.
 /// For rerouting, set `heading_deg` to the direction of travel at the origin.
+/// At via points the router automatically prefers to continue in the direction of arrival.
 /// Add `steps` for turn-by-turn guidance, `lanes` for the lane on every traversal, a
 /// `profile` for custom rules and `depart_at` for a time-dependent earliest arrival.
 #[utoipa::path(post, path = "/route", tag = "routing", operation_id = "route",
@@ -397,8 +398,9 @@ async fn route_handler(
 
 /// Matrix
 ///
-/// Costs from every source stop to every destination stop.
-/// Cells equal the routes between the same points. Up to 4 million cells per request.
+/// Costs from every source stop to every destination stop, up to 4 million cells per request.
+/// Use `reset_at_service` for independent routes or `continue_on_arrival` to prefer the
+/// direction of arrival from the previous distinct stop in `stops`.
 #[utoipa::path(post, path = "/matrix", tag = "routing", operation_id = "matrix",
     params(SearchParams),
     request_body(content = matrix::Request, example = json!({

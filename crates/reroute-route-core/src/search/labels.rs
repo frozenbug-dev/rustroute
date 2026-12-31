@@ -1,7 +1,7 @@
 //! Storage for the shared search. Keep the actual incoming arc in the queue
 //! and trace even when several arrivals have identical legal continuations.
 
-use super::{ArcId, Cost, Phase, Policy, State, Step, VertexId};
+use super::{ArcId, Cost, Phase, Policy, Position, Search, State, Step, VertexId};
 use std::{
     collections::{HashMap, hash_map::Entry},
     hash::{BuildHasherDefault, Hasher},
@@ -45,19 +45,25 @@ pub(super) enum Key {
     Exact(State),
     // Vertex, destination access, progress through waypoints, bike was pushed.
     Vertex(VertexId, Phase, u8, bool),
+    // Keep distinct approaches without mixing arc IDs into vertex slots.
+    // History is always zero here, so this fits without widening every key.
+    AtVia(ArcId, Phase, u8),
 }
 
-impl Policy<'_> {
-    pub(super) fn key(&self, state: State) -> Key {
+impl<L> Search<L> {
+    pub(super) fn key(&self, policy: &Policy<'_>, state: State) -> Key {
         if let State::Arrival(arc, 0, phase, via) = state
-            && self.merge_arrivals()
+            && policy.merge_arrivals()
         {
-            let v = self.graph.segment(arc).ends(arc.reverse()).1;
+            let v = policy.graph.segment(arc).ends(arc.reverse()).1;
+            if self.keep_direction && self.vias.get(usize::from(via)) == Some(&Position::Node(v)) {
+                return Key::AtVia(arc, phase, via);
+            }
             return Key::Vertex(
                 v,
                 phase,
                 via,
-                self.mode == crate::Mode::Bike && self.pushes(arc),
+                policy.mode == crate::Mode::Bike && policy.pushes(arc),
             );
         }
         Key::Exact(state)

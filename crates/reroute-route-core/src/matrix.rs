@@ -60,6 +60,32 @@ impl Policy<'_> {
         radius_m: f64,
         cancel: &Cancel,
     ) -> Result<Matrix> {
+        self.matrix_rows(stops, sources, destinations, radius_m, false, cancel)
+    }
+
+    /// Price departures in the direction of arrival from the previous distinct
+    /// stop in list order. Each approach is routed independently. Its cost is
+    /// excluded from the row, and selecting a subset of rows never changes it.
+    pub fn matrix_continuing_until(
+        &self,
+        stops: &[Coord],
+        sources: &[usize],
+        destinations: &[usize],
+        radius_m: f64,
+        cancel: &Cancel,
+    ) -> Result<Matrix> {
+        self.matrix_rows(stops, sources, destinations, radius_m, true, cancel)
+    }
+
+    fn matrix_rows(
+        &self,
+        stops: &[Coord],
+        sources: &[usize],
+        destinations: &[usize],
+        radius_m: f64,
+        continuing: bool,
+        cancel: &Cancel,
+    ) -> Result<Matrix> {
         let snaps: Vec<Option<Snap>> = stops.par_iter().map(|&c| self.snap(c, radius_m)).collect();
         let position = |i: usize| snaps[i].map(|s| s.position(self.graph));
         let mut indices = HashMap::new();
@@ -73,15 +99,30 @@ impl Policy<'_> {
             .collect();
         let targets = Targets::new(indices);
 
-        // Different stop IDs can snap to exactly the same node or station.
-        // Price the first row and copy it only for duplicate sources.
+        // Runs of coincident stops share their last nonempty approach. An
+        // unsnapped predecessor leaves no approach to use for this source.
+        let mut previous = Vec::new();
+        if continuing {
+            let mut last = None;
+            for i in 0..stops.len() {
+                if i > 0 && position(i - 1) != position(i) {
+                    last = Some(i - 1);
+                }
+                previous.push(last);
+            }
+        }
+        // Identical snaps with different incoming legs can have different rows.
         let mut first = HashMap::new();
         let rows: Vec<_> = sources
             .iter()
             .enumerate()
             .map(|(i, &s)| {
-                let pos = position(s)?;
-                Some((pos, *first.entry(pos).or_insert(i)))
+                let approach = match previous.get(s).copied().flatten() {
+                    Some(p) => Some(position(p)?),
+                    None => None,
+                };
+                let source = (approach, position(s)?);
+                Some((source, *first.entry(source).or_insert(i)))
             })
             .collect();
         let no_snap = Cell {

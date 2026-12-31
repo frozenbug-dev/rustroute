@@ -29,9 +29,14 @@ The response is row-major over `sources` × `destinations`. `weight`, `duration_
 
 A request that fails as a whole (bad schema, unreadable graph) exits nonzero with a [schema 1 error](../schemas/route-error-v1.json). It never returns a matrix full of nulls.
 
-`stop_behavior` must be `reset_at_service`. Each matrix leg starts without turn history, as at a depot or service stop where the vehicle can leave in any legal direction. For a continuous route through intermediate points, pass the ordered sequence to `rustroute route` using `--via` or `locations` so turn restrictions apply across the entire route.
+Choose `stop_behavior` according to how each vehicle arrives.
 
-Each stop is snapped once to the nearest eligible road, as in a route without `--connected`, so a stop next to a private compound can land on an isolated island and show up as `unreachable` from everywhere. One many-target search runs per source, in parallel, and stops as soon as every destination is settled. An unreachable destination makes that source explore its whole component, so each worker thread keeps about 24 bytes per arc of reusable scratch: roughly 100 MB for Romania. Set `RAYON_NUM_THREADS` to bound it. Requests are limited to 4,000,000 cells. Split larger jobs into row blocks.
+- `reset_at_service` starts each leg without turn history, as at a depot where the vehicle can leave in any legal direction. Use it when the optimiser will decide the stop order.
+- `continue_on_arrival` routes from the previous distinct stop in `stops` to each source independently. It preserves the approach, including turn and access restrictions, and prefers continuing in that direction. Only the onward leg counts towards the cell. The first stop leaves freely. Consecutive stops at the same snapped position share an approach. Keep the whole `stops` list in the same order when selecting or reordering rows with `sources`.
+
+In `continue_on_arrival`, a previous stop that fails to snap gives the row `no_snap`, and an impossible approach gives it `unreachable`. If continuing forward leaves a destination unreachable, that cell can use other legal exits. Each source still leaves at `depart_at` for timed requests. For one continuous journey with elapsed time and turn history carried across all the stops, use `reroute route` with `--via` or `locations`.
+
+Each stop is snapped once to the nearest eligible road, as in a route without `--connected`, so a stop next to a private compound can land on an isolated island and show up as `unreachable` from everywhere. Sources run in parallel. Each many-target search stops as soon as every destination is settled. With `continue_on_arrival`, each distinct source and predecessor pair can also require one approach search and one fallback search. An unreachable destination makes that source explore its whole component, so each worker thread keeps about 24 bytes per arc of reusable scratch: roughly 100 MB for Romania. Set `RAYON_NUM_THREADS` to bound it. Requests are limited to 4,000,000 cells. Split larger jobs into row blocks.
 
 ## OR-Tools example
 

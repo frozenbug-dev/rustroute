@@ -202,6 +202,57 @@ fn origin_heading_does_not_constrain_vias_or_other_requests() {
 }
 
 #[test]
+fn matrix_departures_follow_the_approach_in_stop_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(&graph(dir.path()), &[]);
+    // Way 243 bends twice. The first stop lies southwest of the second,
+    // but reaching it takes the car south on the last piece of the way.
+    let matrix = |behavior: &str| {
+        let request = json!({
+            "schema": 1, "mode": "car", "radius_m": 1, "stop_behavior": behavior,
+            "stops": [
+                {"id": "start", "location": [0.241, 0]},
+                {"id": "southbound", "location": [0.242, 0.002]},
+                {"id": "again", "location": [0.242, 0.002]},
+                {"id": "south", "location": [0.242, 0.001]},
+                {"id": "northbound", "location": [0.242, 0.002]},
+                {"id": "dead-end", "location": [0.243, 0]},
+                {"id": "isolated", "location": [0.009, 0]}
+            ],
+            "sources": [4, 2, 1, 0, 5], "destinations": [0, 3, 1, 6]
+        });
+        let (status, body) = server.call("POST", "/matrix", &request.to_string());
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["stop_behavior"], behavior);
+        body
+    };
+    let reset = matrix("reset_at_service");
+    let onward = matrix("continue_on_arrival");
+    // At the dead end there is no forward departure. The isolated destination
+    // is still unreachable, and retrying it must keep other cells directional.
+    assert_eq!(onward["status"], reset["status"]);
+    assert_eq!(onward["status"][4][0], "ok");
+    assert_eq!(onward["status"][2][3], "unreachable");
+    let request = json!({
+        "schema": 1, "mode": "car", "radius_m": 1, "heading_deg": 180,
+        "locations": [[0.242, 0.002], [0.241, 0]]
+    });
+    let (status, southbound) = server.call("POST", "/route", &request.to_string());
+    assert_eq!(status, 200, "{southbound}");
+    for k in ["weight", "duration_ms", "distance_mm"] {
+        let (rows, free) = (&onward[k], &reset[k]);
+        assert_eq!(rows[3], free[3], "{k} at the first stop");
+        assert_eq!(rows[1], rows[2], "{k} after a repeated stop");
+        assert_eq!(rows[0][0], free[0][0], "{k} going north");
+        assert_eq!(rows[2][1], free[2][1], "{k} going south");
+        assert_eq!(rows[2][0], southbound[k], "{k} excludes the approach");
+        assert!(rows[2][0].as_u64().unwrap() > rows[0][0].as_u64().unwrap());
+        assert!(rows[0][1].as_u64().unwrap() > rows[2][1].as_u64().unwrap());
+        assert_eq!(rows[2][2], 0);
+    }
+}
+
+#[test]
 fn answers_equal_the_cli_and_errors_map_to_status_codes() {
     let dir = tempfile::tempdir().unwrap();
     let g = graph(dir.path());
@@ -461,6 +512,10 @@ fn trips_and_the_openapi_document_are_served() {
     let heading = &api["components"]["schemas"]["RouteRequest"]["properties"]["heading_deg"];
     assert_eq!(heading["minimum"].as_f64(), Some(0.));
     assert_eq!(heading["exclusiveMaximum"].as_f64(), Some(360.));
+    assert_eq!(
+        api["components"]["schemas"]["StopBehavior"]["enum"],
+        json!(["reset_at_service", "continue_on_arrival"])
+    );
     for path in [
         "/health",
         "/route",
