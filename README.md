@@ -7,15 +7,26 @@ mise run data:monaco
 cargo build --release --locked
 mkdir -p data/out
 target/release/reroute graph build data/in/monaco.osm.pbf -o data/out/monaco.rr
-target/release/reroute tile build --osm data/in/monaco.osm.pbf --streets -o data/out/monaco.pmtiles
-target/release/reroute tile inspect data/out/monaco.pmtiles
+target/release/reroute tile build --osm data/in/monaco.osm.pbf --streets --indoor -o data/out/monaco-all.mbtiles
+target/release/reroute tile inspect data/out/monaco-all.mbtiles
 ```
 
-To read the original PBF only once, [ingest a shared source](docs/reroute-engine.md#ingest-once-for-both-engines) with `reroute osm ingest data/in/monaco.osm.pbf data/out/monaco-source`. Pass the new directory in place of the PBF to either build. Both engines can then follow the same [replication checkpoint](docs/reroute-engine.md#share-a-source-checkpoint). With `--source-store`, both use [indexed gzip pages](docs/reroute-engine.md#snapshot-reads) to skip unrelated changes. Run `reroute osm compact DIR` to enable per-page checksums for the current revision of an existing store. Indexed MBTiles archives migrate on the first changed update and then keep unchanged overlay pages in place. For [street and indoor updates](docs/content/tiles/updates.mdx#follow-a-shared-snapshot-with-street-and-indoor-layers), add `--streets --indoor` from the first run. New OSM-only archives initialized with `--index` use local street and building dependencies on refresh. Older detailed archives need a fresh initialization to enable this. Use [partition checkpoints](docs/reroute-engine.md#compact-replication-changes) to limit how much replication history a local edit rewrites.
+Each build reads the PBF directly. To refresh OpenStreetMap data, build from a new extract. No OSM index, change history or publication service is required. [Live traffic](#live-traffic) can still change costs and closures while the server runs.
 
-See the [tile guides](docs/content/tiles/index.mdx), [incremental graph updates](docs/reroute-engine.md) and [build comparisons](docs/build-parity.md). For [incremental tile updates](docs/content/tiles/updates.mdx), start with `reroute tile update --osm data/in/monaco.osm.pbf -o data/out/live.mbtiles`. Repeat with a newer complete extract or add `--changes` for every change file since the original extract. For selective OSM tile updates, include `--index data/out/monaco.idx` on every run, including initialization, using the [shared OSM index](docs/reroute-engine.md). Indexed archives cache dense layers to reduce PBF reads during updates. For streets and indoor detail, the updater uses old and new footprints to select contributors for each batch of up to 64 tiles. See the [planet measurements](docs/build-parity.md#selecting-contributors-per-batch) or use the [minute replay benchmark](docs/build-parity.md#sustained-planet-tile-replication) to measure lag on consecutive changes.
+## Separate MBTiles archives
 
-Use [`reroute osm pack`](docs/reroute-engine.md#pack-the-source-for-offline-updates) to update both engines without the original PBF. Indexed updates reuse recently requested objects and parent lists. New imports also split large blocks into smaller pages for scattered reads. You can repack an existing object file without the PBF and keep its index, replication state, graph and indexed tile archive.
+Use the same PBF for all three commands. Run them one at a time so they can reuse the same disk space for sorting.
+
+```sh
+osm=data/in/monaco.osm.pbf
+target/release/reroute tile build --osm "$osm" -o data/out/monaco.mbtiles
+target/release/reroute tile build --osm "$osm" --streets-only -o data/out/monaco-streets-only.mbtiles
+target/release/reroute tile build --osm "$osm" --indoor-only -o data/out/monaco-indoor-only.mbtiles
+```
+
+The basemap covers zooms 0–14. The street and indoor archives each cover zoom 15. To include all three in one file, use `--streets --indoor` on a single build. MLT is the default tile encoding. Use `--format mvt` for gzipped MVT. Each MBTiles file needs a tile server or another SQLite reader. Serve tiles through that reader and cache the tile responses at the edge.
+
+For the planet, `mise run build:planet` builds the basemap and `mise run build:planet:split` builds the three files in sequence. See the [planet guide](docs/content/tiles/planet.mdx), [archive formats](docs/content/tiles/formats.mdx) and [build comparisons](docs/build-parity.md).
 
 [Documentation](https://frozenbug-dev.github.io/rustroute/) · [HTTP API Reference](https://frozenbug-dev.github.io/rustroute/http/) · [Build the docs locally](docs/README.md)
 
@@ -65,12 +76,10 @@ Coordinates are always `[longitude, latitude]`. The server image runs from `/dat
 
 | Image | What it is |
 |---|---|
-| `quay.io/frozenbug/reroute-engine` | The `reroute` binary supports all [commands](#command-line) for graphs, vector tiles and OSM updates |
+| `quay.io/frozenbug/reroute-engine` | The `reroute` binary supports all [commands](#command-line) for routing graphs and vector tiles |
 | `quay.io/frozenbug/reroute-viewer` | The [route viewer](#see-routes-on-a-map) on Node (about 190 MB), configured with environment variables when it starts |
 
-Both images target `linux/amd64` and `linux/arm64`. The engine examples pin `sha-0663c82` so graph builds, queries and updates use the same binary. A manually dispatched branch build publishes its own `sha-<commit>` tag. The `latest` tag follows `main`, and versioned releases get tags such as `1.2.3`, `1.2` and `1`.
-
-The engine image contains the static `reroute` executable. For automatic [OSM replication](docs/content/replication.md), run the Python publisher on the host. The guide includes a Docker wrapper for its `--bin` option.
+Both images target `linux/amd64` and `linux/arm64`. The engine examples pin `sha-0663c82` so builds and queries use the same binary. A manually dispatched branch build publishes its own `sha-<commit>` tag. The `latest` tag follows `main`, and versioned releases get tags such as `1.2.3`, `1.2` and `1`.
 
 To build locally from this checkout, run `docker buildx build --load -t reroute:local .` and use `image=reroute:local` in the quick start. The optional viewer has a separate build, `docker build -t quay.io/frozenbug/reroute-viewer ./viewer`.
 
@@ -191,10 +200,10 @@ The alias mounts the current folder, so run it from a checkout of this repositor
 
 | Command | What it does |
 |---|---|
-| `build` | Build a graph from a PBF or an ingested OSM directory |
-| `osm` | Ingest a shared source, apply changes and track consumer checkpoints |
-| `graph --store DIR` | Publish, update or roll back a graph revision |
-| `tile` | Build, update, inspect or compare vector tile archives |
+| `build` | Build a graph from a PBF |
+| `osm inspect` | Count PBF elements or survey road tags |
+| `graph` | Build, inspect or validate an RR graph |
+| `tile` | Build, inspect or compare vector tile archives |
 | `route` | A route, from flags or `--request file.json` (the same body as `POST /route`) |
 | `matrix` | A matrix from `--request` |
 | `trip` | A combined trip from `--request` |
@@ -324,24 +333,9 @@ Inspecting a PBF logs element counts; `--survey` counts tag presence. Inspecting
 
 `build` sorts node references on disk next to the output (or in `--tmp-dir`). `--sort-mib` (default 256) budgets the sort buffers; numbering and cutting up the finished graph needs memory on top. A finished graph replaces the destination atomically. The graph format is experimental: rebuild from the PBF after upgrading. See [scale](docs/scale.md) for measurements: Europe builds in half an hour within 40 GiB and serves from as little as 6 GiB; the whole planet builds in 1 h 41 min on the same machine, serves from 8 GiB, and answers a 3,000 km car route in about 40 ms.
 
-### Update a running graph
+### Replace a running graph
 
-Use a dedicated graph store to publish complete graphs or apply OSM changes while requests keep running. For incremental updates, keep the exact PBF used to build the graph and use the matching replication source and sequence. The numbers below are examples.
-
-```sh
-reroute graph --store data/out/romania-store publish data/out/romania.rr --source romania --sequence 100
-reroute serve --graph-store data/out/romania-store
-# From another terminal
-reroute graph --store data/out/romania-store update 101.osc.gz --base data/in/romania.osm.pbf --source romania --sequence 101
-```
-
-The [15-minute publisher](docs/reroute-engine.md#publish-every-15-minutes) applies each batch of OSM changes once, then updates the graph and renders **one combined MBTiles archive** in parallel. Pass `--serial` to limit peak memory. Rustroute follows the graph store. A publication hook can reload Martin after the new archive replaces the old one.
-
-For [three separate archives](docs/content/tiles/updates.mdx#refresh-three-separate-archives), run `tile update` for the basemap, `--indoor-only` and `--streets-only` against the same source revision. Acknowledge the tile checkpoint after all three succeed. The publisher does not coordinate this layout.
-
-This feature is experimental. Publishing with `--source` saves an optional [update cache](docs/reroute-engine.md#graph-publication) beside the graph so small edits can reuse previous work. On the first update, Rustroute builds a compact [reroute-engine](docs/reroute-engine.md) index in the graph store. Subsequent updates reuse it to read only candidate PBF blocks. For eligible speed-limit edits, Rustroute keeps the existing road network and recalculates car costs only in affected cells and their parents. Use `--index PATH` for a prebuilt index or `--scan` to trade additional update time for less storage. Mixed edits and new roads can also [reuse cell boundaries and temporary data](docs/reroute-engine.md#mixed-edits-and-changes-to-the-road-network). Linux filesystems with reflinks can share unchanged pages between revisions. Allow space for complete copies on other filesystems. See [running updates and rollback](docs/serve.md#graph-updates) and [disk measurements](docs/scale.md#incremental-updates-in-romania).
-
-Incremental updates preserve [vertex and arc IDs](docs/serve.md#stable-arc-ids) for surviving junctions and roads. Updates that retire slots or store changed adjacency rows use RR v8. Upgrade readers before deploying the updater. A full rebuild reclaims retired slots and may renumber both vertices and arcs.
+Build a new graph, check it with `reroute validate`, then restart the routing server with the new file. A running process keeps the graph it opened. Rebuilds can change vertex and arc IDs, so refresh any saved references that depend on those IDs.
 
 ### Routing coverage
 

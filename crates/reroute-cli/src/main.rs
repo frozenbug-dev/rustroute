@@ -1,4 +1,4 @@
-//! `rustroute`: routing on OpenStreetMap data.
+//! `reroute`: routing and vector tiles from OpenStreetMap data.
 use std::fs;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -7,11 +7,9 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 mod live;
 mod matrix;
-mod osm;
 mod predict;
 mod route;
 mod serve;
-mod store;
 mod trip;
 use live::LiveArgs;
 use matrix::{ExportArgs, MatrixArgs};
@@ -38,11 +36,12 @@ enum Command {
     /// Build, inspect or compare vector tile archives.
     #[command(subcommand)]
     Tile(reroute_tile_build::Command),
-    /// Manage indexed OSM sources and change revisions.
+    /// Inspect an OSM extract.
     #[command(subcommand)]
-    Osm(osm::Command),
-    /// Publish, update or roll back an immutable graph revision.
-    Graph(store::Args),
+    Osm(OsmCommand),
+    /// Build, validate or inspect a routing graph.
+    #[command(subcommand)]
+    Graph(GraphCommand),
     /// Count PBF elements or inspect a routing graph.
     Inspect {
         input: PathBuf,
@@ -71,6 +70,30 @@ enum Command {
     Trip(TripArgs),
     /// Publish, inspect and roll back live traffic, closure and weather revisions.
     Live(LiveArgs),
+}
+
+#[derive(Subcommand)]
+enum OsmCommand {
+    /// Count PBF elements or survey road tags.
+    Inspect {
+        input: PathBuf,
+        #[arg(long)]
+        survey: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum GraphCommand {
+    /// Extract a routing graph.
+    Build(Build),
+    /// Check a graph and all its tables.
+    Validate { graph: PathBuf },
+    /// Inspect a graph.
+    Inspect {
+        input: PathBuf,
+        #[arg(long)]
+        way: Option<i64>,
+    },
 }
 
 #[derive(clap::Args)]
@@ -181,24 +204,22 @@ fn main() -> Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
-    dispatch(Cli::parse().command)
-}
-fn dispatch(command: Command) -> Result<()> {
-    match command {
+    match Cli::parse().command {
         Command::Tile(command) => reroute_tile_build::run(command),
-        Command::Osm(command) => osm::run(command),
-        Command::Graph(args) => store::run(args),
+        Command::Osm(OsmCommand::Inspect { input, survey }) => inspect(&input, survey, None),
+        Command::Graph(GraphCommand::Inspect { input, way }) => inspect(&input, false, way),
         Command::Inspect { input, survey, way } => inspect(&input, survey, way),
-        Command::Validate { graph } => {
+        Command::Validate { graph } | Command::Graph(GraphCommand::Validate { graph }) => {
             write_json(io::stdout().lock(), &summary(&Graph::verify(&graph)?))
         }
-        Command::Build(Build {
-            osm,
-            output,
-            sort_mib,
-            tmp_dir,
-            strict,
-        }) => {
+        Command::Build(options) | Command::Graph(GraphCommand::Build(options)) => {
+            let Build {
+                osm,
+                output,
+                sort_mib,
+                tmp_dir,
+                strict,
+            } = options;
             protect(&osm, &output)?;
             let sort_bytes = sort_mib
                 .checked_mul(1 << 20)

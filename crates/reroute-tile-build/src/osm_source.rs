@@ -1,8 +1,5 @@
 //! Reading OSM elements into the pipeline: three passes over nodes, ways and relations.
 
-mod selected;
-pub(crate) use selected::{affected, render_detail, render_selected};
-
 use std::cell::OnceCell;
 use std::path::Path;
 use std::time::Instant;
@@ -34,7 +31,7 @@ use crate::streets::{Extension, NodeBlock};
 /// Reads `path` and renders every feature the profile emits into `store`. Returns the
 /// `[min_lon, min_lat, max_lon, max_lat]` bounds of the data.
 pub(crate) fn read<P: Profile>(
-    source: reroute_tile_osm::Source<'_>,
+    path: &Path,
     renderer: &Renderer<'_, P>,
     store: &FeatureStore,
     node_store: &NodeStoreKind,
@@ -52,7 +49,7 @@ pub(crate) fn read<P: Profile>(
         &progress,
         || {
             read_nodes_and_relations(
-                source,
+                path,
                 &progress,
                 node_store,
                 || (store.writer(), NodeBlock::default()),
@@ -67,8 +64,9 @@ pub(crate) fn read<P: Profile>(
             )
         },
     )
-    .with_context(|| format!("reading nodes from {}", source.path.display()))?;
-    let (nodes, mut relations) = (pass1.nodes, pass1.relations);
+    .with_context(|| format!("reading nodes from {}", path.display()))?;
+    let nodes = pass1.nodes;
+    let mut relations = pass1.relations;
     let mut connectivity = reroute_tile_streets::Connectivity::default();
     if let Some(ext) = ext {
         ext.nodes_read(pass1.results);
@@ -90,7 +88,7 @@ pub(crate) fn read<P: Profile>(
     let progress = Progress::default();
     let blocks = report("pass 2: ways", Unit::Bytes, &progress, || {
         read_ways(
-            source,
+            path,
             &progress,
             || (store.writer(), MemberBuf::default(), Extension::block(ext)),
             |w, (out, members, block)| {
@@ -102,13 +100,11 @@ pub(crate) fn read<P: Profile>(
             |(_, members, block)| member_writer.append(&members).map(|()| block.finish()),
         )
     })
-    .with_context(|| format!("reading ways from {}", source.path.display()))?;
+    .with_context(|| format!("reading ways from {}", path.display()))?;
     let blocks = blocks
         .into_iter()
         .collect::<std::io::Result<Vec<_>>>()
         .context("writing member ways")?;
-    // Membership lookups end with the way pass. Reclaim the flat index before joining polygons.
-    drop(index);
     let members = member_writer.finish().context("mapping member ways")?;
     info!(features = store.len() - before, member_ways = members.len(), elapsed = ?t.elapsed(), "pass 2: ways");
 
@@ -133,8 +129,8 @@ pub(crate) fn read<P: Profile>(
         let buildings = if index.is_empty() {
             Vec::new()
         } else {
-            find_buildings(source, &index, &nodes, &areas, &members)
-                .with_context(|| format!("reading buildings from {}", source.path.display()))?
+            find_buildings(path, &index, &nodes, &areas, &members)
+                .with_context(|| format!("reading buildings from {}", path.display()))?
         };
         info!(elapsed = ?t.elapsed(), "pass 4: buildings around interiors");
         index.release(&buildings, renderer, store)?;
@@ -143,7 +139,7 @@ pub(crate) fn read<P: Profile>(
     let bounds = nodes.bounds();
     if let Some(ext) = streets {
         // The street stage needs neither: free their memory and page cache first.
-        drop(areas);
+        drop((areas, index));
         drop((members, nodes, relations));
         ext.finish(blocks, store, &connectivity)?;
     }
@@ -153,12 +149,16 @@ pub(crate) fn read<P: Profile>(
 /// Pass 4: the buildings with an indoor element inside. Nearly all buildings are skipped after
 /// looking up one of their nodes.
 fn find_buildings(
-    source: reroute_tile_osm::Source<'_>,
+    path: &Path,
     index: &Index,
     nodes: &NodeStore,
     areas: &[&OsmRelation],
     members: &MemberWays,
 ) -> Result<Vec<Building>> {
+    let is_near = |id: Option<i64>| {
+        id.and_then(|id| nodes.get(id))
+            .is_some_and(|p| index.is_near(p))
+    };
     let progress = Progress::default();
     let ways = report(
         "pass 4: buildings around interiors",
@@ -166,57 +166,35 @@ fn find_buildings(
         &progress,
         || {
             read_ways(
-                source,
+                path,
                 &progress,
                 Vec::new,
                 |way, found| {
-                    found.extend(way_building(way, nodes, index));
+                    let OsmGeometry::Way { refs } = way.geometry else {
+                        return;
+                    };
+                    let closed = refs.len() >= 4 && refs.first() == refs.last();
+                    let geometry = WayGeometry {
+                        refs,
+                        store: nodes,
+                        closed,
+                        points: OnceCell::new(),
+                    };
+                    let source = SourceFeature {
+                        geometry: &geometry,
+                        ..SourceFeature::new(ElementKind::Way, way.id, way.tags, closed)
+                    };
+                    if is_building(&source)
+                        && is_near(refs.first().copied())
+                        && let Some(polygons) = geometry.polygons()
+                    {
+                        found.extend(index.building(&source, &polygons));
+                    }
                 },
                 |found| found,
             )
         },
     )?;
-    let relations = relation_buildings(index, nodes, areas, members);
-    Ok(ways.into_iter().flatten().chain(relations).collect())
-}
-
-fn way_building(way: &OsmElement<'_>, nodes: &NodeStore, index: &Index) -> Option<Building> {
-    let is_near = |id: Option<i64>| {
-        id.and_then(|id| nodes.get(id))
-            .is_some_and(|p| index.is_near(p))
-    };
-    let OsmGeometry::Way { refs } = way.geometry else {
-        return None;
-    };
-    let closed = refs.len() >= 4 && refs.first() == refs.last();
-    let geometry = WayGeometry {
-        refs,
-        store: nodes,
-        closed,
-        points: OnceCell::new(),
-    };
-    let source = SourceFeature {
-        geometry: &geometry,
-        ..SourceFeature::new(ElementKind::Way, way.id, way.tags, closed)
-    };
-    if is_building(&source)
-        && is_near(refs.first().copied())
-        && let Some(polygons) = geometry.polygons()
-    {
-        return index.building(&source, &polygons);
-    }
-    None
-}
-fn relation_buildings(
-    index: &Index,
-    nodes: &NodeStore,
-    areas: &[&OsmRelation],
-    members: &MemberWays,
-) -> Vec<Building> {
-    let is_near = |id: Option<i64>| {
-        id.and_then(|id| nodes.get(id))
-            .is_some_and(|p| index.is_near(p))
-    };
     let relations = areas.par_iter().filter_map(|rel| {
         let tags: Vec<(&str, &str)> = rel.tags.iter().map(|(k, v)| (&**k, &**v)).collect();
         let geometry = RelationGeometry {
@@ -237,7 +215,7 @@ fn relation_buildings(
             .flatten()
     });
     let relations: Vec<Building> = relations.collect();
-    relations
+    Ok(ways.into_iter().flatten().chain(relations).collect())
 }
 
 fn keep_relation(profile: &impl Profile, streets: bool) -> impl Fn(&[(&str, &str)]) -> bool {

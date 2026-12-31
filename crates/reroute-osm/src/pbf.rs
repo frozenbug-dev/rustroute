@@ -42,31 +42,6 @@ pub fn ordered(
     Ok(())
 }
 
-/// Decode a bounded batch in parallel, consuming it in file order. Remember which
-/// blocks hold roads or nodes so that the later passes can skip decompression.
-pub fn scan(
-    input: impl Read + Send,
-    skip: impl Fn(usize) -> bool,
-    mut visit: impl FnMut(usize, &PrimitiveBlock) -> Result<()>,
-) -> Result<()> {
-    let mut blobs = BlobReader::new(input)
-        .enumerate()
-        .filter(|(i, b)| b.is_err() || !skip(*i));
-    loop {
-        let batch = blobs.by_ref().take(16).collect::<Vec<_>>();
-        if batch.is_empty() {
-            return Ok(());
-        }
-        let blocks = batch
-            .into_par_iter()
-            .map(|(i, b)| -> Result<_> { Ok(data(&b?)?.map(|block| (i, block))) })
-            .collect::<Result<Vec<_>>>()?;
-        for (i, block) in blocks.into_iter().flatten() {
-            visit(i, &block)?;
-        }
-    }
-}
-
 /// Geographic bounds advertised by the source, if present.
 pub fn header_bounds(path: &Path) -> Result<Option<[f64; 4]>, Error> {
     for blob in BlobReader::from_path(path)? {
@@ -106,7 +81,7 @@ mod tests {
     const PBF: &[u8] = include_bytes!("../../reroute-cli/tests/fixtures/streets.osm.pbf");
 
     #[test]
-    fn readers_agree_and_skipping_keeps_file_ordinals() {
+    fn readers_agree_on_blocks() {
         let mut ordered_counts = Vec::new();
         ordered(PBF, |block| {
             ordered_counts.push(block.elements().count());
@@ -114,25 +89,6 @@ mod tests {
         })
         .unwrap();
         assert_ne!(ordered_counts.len(), 0);
-        let mut selected = Vec::new();
-        scan(
-            PBF,
-            |i| i % 2 == 0,
-            |i, block| {
-                selected.push((i, block.elements().count()));
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            selected,
-            ordered_counts
-                .iter()
-                .enumerate()
-                .step_by(2)
-                .map(|(i, &n)| (i + 1, n))
-                .collect::<Vec<_>>()
-        );
         let mut counts =
             parallel(Cursor::new(PBF), |_| {}, |block| block.elements().count()).unwrap();
         counts.sort_unstable();

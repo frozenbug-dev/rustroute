@@ -8,16 +8,12 @@ publish.workspace = true
 
 
 [dependencies]
-serde_json.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 flate2.workspace = true
 libc.workspace = true
 rayon.workspace = true
 tracing.workspace = true
-tempfile.workspace = true
-twox-hash.workspace = true
-reroute-osm.workspace = true
 reroute-tile-core.workspace = true
 reroute-tile-geom.workspace = true
 reroute-tile-osm.workspace = true

@@ -1,6 +1,4 @@
 //! Join nodes to way occurrences, then restore way order. Both sorts can spill.
-mod indexed;
-mod update;
 use super::{
     restriction::{self, Raw},
     spill::{Sort, SpillStats},
@@ -17,9 +15,6 @@ use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
 use std::time::Instant;
-pub use update::{
-    update, update_shared, update_shared_file, update_shared_files, update_with_index,
-};
 
 #[derive(Debug)]
 pub struct BuildOptions<'a> {
@@ -89,7 +84,7 @@ struct Import<'a> {
 }
 
 impl Import<'_> {
-    fn node(&mut self, id: i64, lat: i32, lon: i32, tags: Tags<'_>, needed: bool) -> Result<()> {
+    fn node(&mut self, id: i64, lat: i32, lon: i32, tags: Tags<'_>) -> Result<()> {
         let pass = if tags.0.is_empty() {
             ALL
         } else {
@@ -102,9 +97,6 @@ impl Import<'_> {
             // A control keeps its node as a vertex, since it is no longer a plain `ALL`.
             tags.pass() | tags.controls()
         };
-        if !needed {
-            return Ok(());
-        }
         self.nodes
             .push([id, NODE, pack(lat, lon), i64::from(pass)], &mut self.stats)
     }
@@ -147,33 +139,7 @@ impl Import<'_> {
         Ok(())
     }
 
-    fn read_bundle(&mut self, path: &Path) -> Result<()> {
-        use reroute_osm::Kind::{Node, Relation, Way};
-        let mut index = reroute_osm::Index::bundle(path)?;
-        index.scan_objects(
-            &[Node, Way, Relation],
-            |_, page| Ok(page),
-            |page| {
-                for ((kind, id), o) in page {
-                    let tags = o.tags();
-                    match kind {
-                        Node => self.node(id, o.lat, o.lon, Tags(&tags), true)?,
-                        Way => self.way(id, o.refs.iter().copied(), Tags(&tags))?,
-                        Relation => self.relation(id, o.members(), Tags(&tags)),
-                    }
-                }
-                Ok(())
-            },
-        )?;
-        for (i, b) in self.builder.source_sha256.iter_mut().enumerate() {
-            *b = u8::from_str_radix(&index.source()[2 * i..2 * i + 2], 16)?;
-        }
-        Ok(())
-    }
     fn read(&mut self, path: &Path) -> Result<()> {
-        if path.is_dir() {
-            return self.read_bundle(path);
-        }
         let file = BufReader::new(
             File::open(path).with_context(|| format!("opening {}", path.display()))?,
         );
@@ -191,23 +157,11 @@ impl Import<'_> {
                     match element {
                         Element::Node(n) => {
                             tags.extend(n.tags());
-                            self.node(
-                                n.id(),
-                                n.decimicro_lat(),
-                                n.decimicro_lon(),
-                                Tags(&tags),
-                                true,
-                            )?;
+                            self.node(n.id(), n.decimicro_lat(), n.decimicro_lon(), Tags(&tags))?;
                         }
                         Element::DenseNode(n) => {
                             tags.extend(n.tags());
-                            self.node(
-                                n.id(),
-                                n.decimicro_lat(),
-                                n.decimicro_lon(),
-                                Tags(&tags),
-                                true,
-                            )?;
+                            self.node(n.id(), n.decimicro_lat(), n.decimicro_lon(), Tags(&tags))?;
                         }
                         Element::Way(w) => {
                             tags.extend(w.tags());

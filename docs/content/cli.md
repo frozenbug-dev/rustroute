@@ -6,10 +6,10 @@ Use `reroute COMMAND --help` for command-specific flags. Query results go to std
 
 | Operation | Commands and options |
 | --- | --- |
-| [Vector tiles](/tiles) | `tile build`, [`tile update`](/tiles/updates), `tile inspect`, `tile diff` |
-| [Shared OSM source](/replication) | `osm ingest`, `osm index`, `osm init`, `osm apply`, `osm impact`, `osm status`, `osm checkpoint`, `osm compact` |
-| [Graph revisions](/replication) | `graph --store DIR publish`, `update`, `status`, `rollback` |
-| [Graph preparation](/serve) | `inspect`, `build`, `validate` |
+| [OSM extract](#graph-inspection) | `osm inspect MAP.osm.pbf`, optionally with `--survey` |
+| [Graph preparation](/serve) | `graph build`, `graph inspect`, `graph validate` or their shorter forms `build`, `inspect`, `validate` |
+| [Vector tiles](/tiles) | `tile build`, `tile inspect`, `tile diff` |
+| [Separate archives](/tiles/formats#three-independent-files) | Run `tile build` once for the basemap, once with `--indoor-only` and once with `--streets-only`. Give each run its own output path. |
 | [Route](/reference) | `route GRAPH --mode MODE --from LON,LAT --to LON,LAT` with repeatable `--via` |
 | Guidance | `route --steps`, `--lanes`, `--explain` |
 | JSON requests | `route`, `matrix` and `trip` take `GRAPH --request FILE` using the corresponding HTTP body |
@@ -19,9 +19,9 @@ Use `reroute COMMAND --help` for command-specific flags. Query results go to std
 
 ## Docker
 
-The Quay image contains the static `reroute` binary for Linux on amd64 and arm64. Use the same image tag to build, update and serve graphs. The examples pin a commit. The `latest` tag follows builds of the default branch.
+The Quay image contains the static `reroute` binary for Linux on amd64 and arm64. Use the same image tag to build, validate and serve graphs. The examples pin a commit. The `latest` tag follows builds of the default branch.
 
-This alias mounts the working directory at `/data` for file-based commands. Use [separate port mappings](/serve#make-the-graph-available) for the HTTP server and a [host wrapper](/replication#follow-the-minute-feed) for the Python publisher.
+This alias mounts the working directory at `/data` for file-based commands. Use [separate port mappings](/serve#make-the-graph-available) for the HTTP server.
 
 ```sh
 docker pull quay.io/frozenbug/reroute-engine:sha-0663c82
@@ -30,17 +30,16 @@ reroute --version
 reroute route data/out/monaco.rr --mode walk --from 7.4212,43.7379 --to 7.4281,43.7412 --steps
 ```
 
-## Matching source checkout
+## Source checkout
 
-The [source repository](https://github.com/frozenbug-dev/rustroute) is named `rustroute`. The engine image is named `reroute-engine`. To get the publisher scripts and source code for the image used in these guides, start in a fresh directory.
+Clone the [source repository](https://github.com/frozenbug-dev/rustroute) to build the engine or viewer locally.
 
 ```sh
 git clone https://github.com/frozenbug-dev/rustroute.git
 cd rustroute
-git switch --detach 0663c82
 ```
 
-To build the same revision locally for the host architecture, run `docker buildx build --load -t reroute:local .` here and substitute `reroute:local` for the Quay image in the examples.
+To build a Docker image for the host architecture, run `docker buildx build --load -t reroute:local .` from the repository root. Substitute `reroute:local` for the Quay image in the examples.
 
 ## Native binary
 
@@ -56,6 +55,7 @@ reroute --help
 
 | Command | Scope |
 | --- | --- |
-| `inspect MAP.osm.pbf --survey` | Source elements and tag counts |
+| `osm inspect MAP.osm.pbf` | Counts of nodes, ways and relations in the log |
+| `osm inspect MAP.osm.pbf --survey` | Road, lane, cycleway and turn-restriction tag counts as JSON |
 | `inspect GRAPH.rr --way ID` | Geometry, retained tags and speeds for one OSM way |
 | `validate GRAPH.rr` | File integrity and internal references |

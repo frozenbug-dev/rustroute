@@ -76,10 +76,27 @@ pub enum TileSink {
 }
 
 impl TileSink {
+    /// A retry never appends to the previous writer's partial archive. Free it
+    /// before the next render needs the space for nodes and sorted features.
+    pub fn discard_partial(path: &Path) -> Result<()> {
+        let part = part_path(path);
+        if part.is_file() {
+            std::fs::remove_file(&part).with_context(|| format!("removing {}", part.display()))?;
+        }
+        Ok(())
+    }
+
     pub fn create(path: &Path, info: &ArchiveInfo<'_>) -> Result<Self> {
+        Self::for_features(path, info, 0)
+    }
+
+    /// Use the number of rendered features to size pages before writing any data.
+    pub fn for_features(path: &Path, info: &ArchiveInfo<'_>, features: u64) -> Result<Self> {
         Ok(match ArchiveFormat::of(path)? {
             ArchiveFormat::PmTiles => Self::PmTiles(PmTilesSink::create(path, info)?),
-            ArchiveFormat::MbTiles => Self::MbTiles(MbTilesSink::create(path, info)?),
+            ArchiveFormat::MbTiles => {
+                Self::MbTiles(MbTilesSink::for_features(path, info, features)?)
+            }
         })
     }
 

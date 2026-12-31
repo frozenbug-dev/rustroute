@@ -1,6 +1,6 @@
 //! Node ids of the ways that relations need, kept on disk between pass 2 and pass 3.
 //!
-//! Pass 2 appends each member way's node ids to a temporary file (8 bytes per id) and indexes it
+//! Pass 2 appends each member way's delta-coded node ids to a temporary file and indexes it
 //! by way id; pass 3 memory-maps the file and resolves the ids through the node store. On the
 //! planet this is tens of millions of ways, too many to keep as coordinates on the heap.
 
@@ -12,18 +12,24 @@ use std::sync::Mutex;
 
 use memmap2::Mmap;
 
+use crate::Delta;
+
 /// Member ways collected by one block, appended to the store in one go.
 #[derive(Debug, Default)]
 pub struct MemberBuf {
-    ways: Vec<(i64, u32)>,
-    refs: Vec<i64>,
+    /// Way ID, byte offset in this block and node count.
+    ways: Vec<(i64, usize, u32)>,
+    refs: Vec<u8>,
 }
 
 impl MemberBuf {
     pub fn push(&mut self, id: i64, refs: &[i64]) {
-        self.ways
-            .push((id, u32::try_from(refs.len()).expect("way below 2^32 nodes")));
-        self.refs.extend_from_slice(refs);
+        let count = u32::try_from(refs.len()).expect("way below 2^32 nodes");
+        self.ways.push((id, self.refs.len(), count));
+        let mut ids = Delta::default();
+        for &node in refs {
+            ids.write(node, &mut self.refs);
+        }
     }
 }
 
@@ -37,9 +43,9 @@ pub struct MemberWaysWriter {
 #[derive(Debug)]
 struct WriterInner {
     file: BufWriter<File>,
-    /// Ids written so far.
+    /// Bytes written so far.
     len: u64,
-    /// Way id → (offset in ids, number of ids).
+    /// Way id → (offset in bytes, number of ids).
     index: HashMap<i64, (u64, u32)>,
 }
 
@@ -77,18 +83,13 @@ impl MemberWaysWriter {
         if buf.ways.is_empty() {
             return Ok(());
         }
-        let mut bytes = Vec::with_capacity(buf.refs.len() * 8);
-        for r in &buf.refs {
-            bytes.extend_from_slice(&r.to_le_bytes());
-        }
         let mut inner = self.inner.lock().expect("lock poisoned");
-        inner.file.write_all(&bytes)?;
-        let mut offset = inner.len;
-        for &(id, n) in &buf.ways {
-            inner.index.insert(id, (offset, n));
-            offset += u64::from(n);
+        inner.file.write_all(&buf.refs)?;
+        let base = inner.len;
+        for &(id, offset, n) in &buf.ways {
+            inner.index.insert(id, (base + offset as u64, n));
         }
-        inner.len = offset;
+        inner.len += buf.refs.len() as u64;
         Ok(())
     }
 
@@ -140,15 +141,10 @@ impl MemberWays {
     #[must_use]
     pub fn get(&self, id: i64) -> Option<impl ExactSizeIterator<Item = i64> + '_> {
         let &(offset, n) = self.index.get(&id)?;
-        let start = usize::try_from(offset).ok()? * 8;
-        let bytes = self.map.as_ref()?.get(start..start + n as usize * 8)?;
-        Some(
-            bytes
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .map(|b| i64::from_le_bytes(*b)),
-        )
+        let start = usize::try_from(offset).ok()?;
+        let mut bytes = self.map.as_deref().unwrap_or_default().get(start..)?;
+        let mut ids = Delta::default();
+        Some((0..n).map(move |_| ids.read(&mut bytes)))
     }
 }
 
@@ -176,6 +172,11 @@ mod tests {
         writer.append(&MemberBuf::default()).unwrap();
         writer.append(&b).unwrap();
         let ways = writer.finish().unwrap();
+        // Even with the two extreme IDs the encoded file beats eight bytes per ID.
+        let bytes = std::fs::metadata(dir.join("member-ways.bin"))
+            .unwrap()
+            .len();
+        assert!(bytes < 5 * 8);
         assert_eq!(ways.len(), 3);
         assert_eq!(ways.get(10).unwrap().collect::<Vec<_>>(), [1, 2, 3]);
         assert_eq!(ways.get(11).unwrap().count(), 0);

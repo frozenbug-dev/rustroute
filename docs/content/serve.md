@@ -34,12 +34,13 @@ docker run --rm -p 127.0.0.1:8091:8091 -v "$PWD/data:/data" \
   quay.io/frozenbug/reroute-engine:sha-0663c82 serve out/region.rr --listen 0.0.0.0:8091
 ```
 
-Check the graph name and `source_sha256` in [server health](http://localhost:8091/health) if [requests](/reference) still use old map data.
+## Replace the map
+
+The server keeps the graph it opened at startup. To refresh the map, download a new extract and repeat the [build and validation steps](#build-and-check-the-graph). Restart the server and compare `source_sha256` in [server health](http://localhost:8091/health) with the output of `reroute validate`. If you also serve [vector tiles](/tiles/formats#three-independent-files), rebuild the archives from that same PBF.
 
 | Change | Required action |
 | --- | --- |
-| New extract or updated import rules | Rebuild the graph. Restart a server opened on a single file to load it. |
-| New OSM edits | [Publish a graph revision](/replication) and use `serve --graph-store` to follow updates. |
+| New OSM data or import rules | Rebuild and validate the graph, then restart the server. |
 | Different profile or trip context | Supply the new values in the request. |
 | Temporary closure | [Publish a live update](/live) to a server with a live store. |
 

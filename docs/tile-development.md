@@ -192,7 +192,7 @@ rustile/
 ### `rustile-sort`: the external sort
 
 - `lib.rs`: `pack_key` and the `FeatureStore` interface.
-- `spill.rs`: the default backend: in-memory chunks sorted in parallel, written as indexed runs, merged in independent parts.
+- `spill.rs`: the default backend: in-memory chunks sorted in parallel, compressed in independent Zstandard blocks and merged in key order. Spill files are split at record boundaries. An encoder holds references to every file it needs until its part is loaded. Without a checkpoint the last reader releases the file, including when workers finish out of order.
 - `fjall_store.rs`: the `--store fjall` backend on an LSM tree (slower; kept for comparison).
 
 ### `rustile-mlt`, `rustile-archive`, `rustile-sources`
@@ -478,17 +478,6 @@ Things learned the hard way. Check here before redoing an experiment.
 - It covers the whole world at z0–5, like Natural Earth, and the bounds at z6–10. On Romania it adds 0.3 s and 28 MB.
 - Zooms past the input's last one are cut from its deepest tiles. A client overzooms a source only past the archive's own maximum zoom, so a layer that stopped at z8 would vanish at z9.
 - `versatiles`' `from_stacked` joins the credits of its sources, so the two-part download names everyone twice; `with_osm_credit` removes the repeats.
-
-### Earlier incremental update design
-
-The current [indexed updater](content/tiles/updates.mdx) stores contributors in MBTiles and reads a shared OSM source. The notes below describe its predecessor.
-
-`build --persist` and `rustile update` existed until commit `ef39436` (December 2026) and were removed: the state cost more disk than rebuilding saves. The code is in that commit's `state.rs`, `update.rs` and `osc.rs`. What it achieved and what was learned, in case it comes back:
-
-- **It was exact:** the planet plus days 5193–5197 of `https://planet.openstreetmap.org/replication/day`, applied as updates, matched a fresh build of the osmium-patched planet in all 270,470,706 tiles. Europe plus 20 hours of minutely diffs matched in all 22.5M tiles.
-- **The cost:** a planet `--persist` build took 47–57 minutes against 21 without state, and kept a 545 GB state (`node_ways` alone at 13.4 bytes per reference in fjall) with peaks around 1.1 TB of disk. A day of planet changes took 5–8 minutes, against about 40 for osmium plus a rebuild. Only hourly or minutely freshness would justify it.
-- **fjall lessons:** bulk-load tables in key order, split over several keyspaces (fjall ingests one keyspace on one thread); use `expect_point_read_hits` where lookups hit, but keep and pin filters (`PinningPolicy::all(true)`) where nearly every lookup misses, or each lookup re-reads a multi-MB filter block; fjall stores keyspace options at creation. Look keys up in sorted order and in parallel: the same Europe update took over 70 minutes in hash order on one thread and 2:42 sorted.
-- **Correctness pitfalls:** the profile must stay a pure function of the element; tiles that only lose features are the ones a rerun misses, so an interrupted update needs a journal; planet files name no replication server.
 
 ### Benchmarks (Romania, same Docker VM: 4 CPUs, 8 GB)
 

@@ -195,6 +195,31 @@ fn encode_segment(nodes: &[(i64, [i32; 2])], out: &mut Vec<u8>) -> usize {
     taken
 }
 
+/// Zigzag deltas of one sequence of node IDs or one coordinate axis. Each way
+/// starts at zero, so it remains readable independently after an external sort.
+#[derive(Debug, Default)]
+pub struct Delta(i64);
+
+impl Delta {
+    /// Append the next absolute value. Wrapping differences preserve even the
+    /// full signed ID range when a way mixes negative and positive IDs.
+    pub fn write(&mut self, value: i64, data: &mut Vec<u8>) {
+        push_varint(data, value.wrapping_sub(self.0));
+        self.0 = value;
+    }
+
+    /// Consume one value from a build's own scratch data.
+    ///
+    /// # Panics
+    /// Panics on truncated input. Only read data produced by [`Delta::write`].
+    pub fn read(&mut self, data: &mut &[u8]) -> i64 {
+        let mut pos = 0;
+        self.0 = self.0.wrapping_add(read_varint(data, &mut pos));
+        *data = &data[pos..];
+        self.0
+    }
+}
+
 fn push_varint(out: &mut Vec<u8>, delta: i64) {
     let mut v = ((delta << 1) ^ (delta >> 63)) as u64;
     while v >= 0x80 {

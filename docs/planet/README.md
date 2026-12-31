@@ -1,6 +1,8 @@
 # Europe and planet builds
 
-Results of building Europe and the whole planet on one 64 GB machine, December 2026. Incremental updates were also built and checked, then removed: see the last section.
+For the current MBTiles commands, see the [planet guide](../content/tiles/planet.mdx). The [Romania comparison](../build-parity.md) measures the new full-build path, including the three separate archives. Its planet peak has not been measured.
+
+The following results are historical measurements from one 64 GB machine in December 2026. They predate the compressed, segmented tile sort and the new MBTiles page sizing.
 
 ## Machine and inputs
 
@@ -44,7 +46,7 @@ The same build took 37:10 with the `MADV_RANDOM` node file (item 3 below), 25:41
 
 In the order they were found, with what each one measured.
 
-1. **Packed node store** (`crates/rustile-osm/src/packed.rs`): node coordinates delta-coded in groups of 64 ids, about 4.5 bytes per node, in a file written once and memory-mapped. Europe: 18 GB instead of 50 GB touched of a 108 GB sparse file; 6:00 instead of 11:36. `auto` picks it above 10 GB.
+1. **Packed node store** (`crates/reroute-tile-osm/src/packed.rs`): node coordinates delta-coded in groups of 64 ids, about 4.5 bytes per node, in a file written once and memory-mapped. Europe: 18 GB instead of 50 GB touched of a 108 GB sparse file; 6:00 instead of 11:36. `auto` picks it above 10 GB.
 2. **Spill sort memory bound**: records with no feature bytes were not counted against the budget, so one writer could hold 28 GB. Now bounded by the sort budget.
 3. **Spill runs leave the page cache**: the first planet run stalled at 68% of pass 2, with 95% of CPU time in the kernel reclaiming pages, because sort runs written at 100 MB/s pushed the node file out of the cache. Now each run is `fdatasync`ed and dropped with `POSIX_FADV_DONTNEED`, and the planet runs use a 1 GiB sort budget. Reading the node file with `MADV_RANDOM` made things worse, not better: with MGLRU the kernel ignores accessed bits of such mappings and evicts them first (Europe: 13k → 9.6M major faults; planet 25:41 → 37:10). It was removed.
 4. **The PBF is read with drop-behind** (`POSIX_FADV_DONTNEED` every 64 MiB behind the reader): each pass reads the 96 GB file once, and its fresh pages otherwise push the node file out of the cache. Planet: 25:41 → 21:00, pass 2 702 s → 430 s.
@@ -66,16 +68,3 @@ From the planet archive (`data/out/planet.mbtiles`, built from the 2026-11-30 pl
 ## Next steps
 
 - **Pass 2 under memory pressure.** The node file (55 GB) and the heap do not both fit in 64 GB, so pass 2 faults on the node file. Shrinking the heap (kept relations with interned roles, the member-way index as a sorted vector) or storing coordinates at 1e-6 degrees (about 9 GB less, but it changes the output) would help.
-
-## Incremental updates (removed)
-
-`build --persist` kept a state (the OSM data, reverse indexes and every tile's features, in fjall) so that `rustile update` could apply OSM replication diffs and rewrite only the changed tiles. It worked and was exact, but it was removed after commit `ef39436`: for daily freshness, a rebuild costs far less disk for little more time.
-
-| Planet | `--persist` and updates | rebuild |
-|---|---|---|
-| Build | 47–57 minutes | 21 minutes |
-| Kept on disk | 545 GB state + 85 GB MBTiles | 70 GB PMTiles |
-| Disk at peak | about 1.1 TB | about 420 GB with the PBF |
-| One day of changes | 5–8 minutes (1–6.7M tiles rewritten) | about 40 minutes (osmium, 20, plus a build) |
-
-Exactness: the planet plus days 5193–5197 of `https://planet.openstreetmap.org/replication/day`, applied one day at a time (including an interrupted update finished by the next run), matched a fresh build of the osmium-patched planet in all 270,470,706 tiles. Europe plus 20 hours of minutely diffs matched in all 22,521,700 tiles. AGENTS.md keeps what was learned, should updates come back for hourly or minutely freshness.

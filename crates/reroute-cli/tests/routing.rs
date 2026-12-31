@@ -126,6 +126,32 @@ fn cli() -> Command {
 }
 
 #[test]
+fn grouped_and_top_level_commands_use_the_same_build_and_readers() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let out = cli().current_dir(dir.path()).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+    assert_eq!(
+        run(&["osm", "inspect", INPUT, "--survey"]),
+        run(&["inspect", INPUT, "--survey"])
+    );
+    let summary = run(&["graph", "build", INPUT, "-o", "a.rr"]);
+    assert_eq!(summary, run(&["build", INPUT, "-o", "b.rr"]));
+    assert_eq!(summary, run(&["graph", "validate", "a.rr"]));
+    assert_eq!(summary, run(&["graph", "inspect", "a.rr"]));
+    assert_eq!(
+        fs::read(dir.path().join("a.rr")).unwrap(),
+        fs::read(dir.path().join("b.rr")).unwrap()
+    );
+}
+
+#[test]
 fn cli_contract_and_strict_failure_is_atomic() {
     let dir = tempfile::tempdir().unwrap();
     let graph = dir.path().join("graph.rr");
@@ -377,315 +403,4 @@ fn through_points_keep_the_approach_barriers_and_one_shared_snap() {
             "{a} via {v} to {b}"
         );
     }
-}
-
-fn network(g: &Graph) -> Vec<String> {
-    let mut roads = Vec::new();
-    for (i, s) in g.active_segments() {
-        let id = reroute_route_core::SegmentId(i as u32);
-        let ends = [s.from, s.to].map(|v| {
-            let v = g.vertices()[v.0 as usize];
-            (v.node, v.pass)
-        });
-        roads.push(format!(
-            "{:?} {ends:?} {:?} {:?} {:?}",
-            s.span,
-            s.speeds,
-            g.shape(id),
-            g.facts(id).unwrap().to_owned()
-        ));
-    }
-    for r in g.restrictions() {
-        let spans = r
-            .arcs
-            .iter()
-            .map(|a| (g.segments()[a.segment().0 as usize].span, a.reverse()))
-            .collect::<Vec<_>>();
-        roads.push(format!("{} {} {} {spans:?}", r.relation, r.only, r.modes));
-    }
-    roads.sort();
-    roads
-}
-
-#[test]
-fn patch_matches_independent_full_snapshot() {
-    use reroute_route_osm::{Changes, update};
-    let temp = tempfile::tempdir().unwrap();
-    let dir = temp.path();
-    let path = dir.join("edit.osc");
-    fs::write(
-        &path,
-        r#"<osmChange version="0.6">
-      <delete><way id="15"/><relation id="101"/></delete>
-      <modify><node id="3" lat="0.003" lon="0.001"/></modify>
-      <create>
-        <node id="300" lat="-0.002" lon="0.021"/>
-        <way id="300"><nd ref="27"/><nd ref="300"/><tag k="highway" v="residential"/>
-          <tag k="oneway" v="no"/><tag k="name" v="A &amp; B"/></way>
-        <relation id="300"><member type="way" ref="20" role="from"/>
-         <member type="node" ref="21" role="via"/><member type="way" ref="21" role="to"/>
-         <tag k="type" v="restriction"/><tag k="restriction" v="no_right_turn"/></relation>
-      </create></osmChange>"#,
-    )
-    .unwrap();
-    let options = BuildOptions {
-        sort_bytes: 128,
-        temp_dir: dir,
-        strict: false,
-    };
-    let reference = build(
-        &Path::new(INPUT).with_file_name("updated.osm.pbf"),
-        &options,
-    )
-    .unwrap();
-    for group in [1, 16] {
-        let index = dir.join(format!("{group}.idx"));
-        reroute_osm::Index::build(
-            Path::new(INPUT),
-            &index,
-            1024,
-            group,
-            reroute_osm::RULES,
-            reroute_osm::rules,
-        )
-        .unwrap();
-        let objects = index.with_extension("objects");
-        reroute_osm::Index::pack_objects(Path::new(INPUT), &index, &objects).unwrap();
-        for base in [Path::new(INPUT), objects.as_path()] {
-            let original = import(dir, 128);
-            let mut changes = Changes::default();
-            let patched = reroute_route_osm::update_with_index(
-                base,
-                Some(&index),
-                &original.source_sha256(),
-                original,
-                &mut changes,
-                Changes::read(&path).unwrap(),
-                &options,
-            )
-            .unwrap();
-            assert_eq!(network(&patched), network(&reference));
-            assert_eq!(patched.diagnostics(), reference.diagnostics());
-        }
-    }
-    let original = import(dir, 128);
-    let base = original.source_sha256();
-    let mut changes = Changes::default();
-    let patched = update(
-        Path::new(INPUT),
-        &base,
-        original,
-        &mut changes,
-        Changes::read(&path).unwrap(),
-        &options,
-    )
-    .unwrap();
-    assert_eq!(network(&patched), network(&reference));
-    assert_eq!(patched.diagnostics(), reference.diagnostics());
-    for mode in [Mode::Car, Mode::Bike, Mode::Walk] {
-        let route = |g: &Graph| g.route(point(0.), point(3.), mode, 1.).unwrap();
-        assert_eq!(ways(&route(&patched)), ways(&route(&reference)));
-    }
-    fs::write(&path,r#"<osmChange version="0.6"><delete><way id="300"/><node id="300"/><relation id="300"/></delete></osmChange>"#).unwrap();
-    let merged = update(
-        Path::new(INPUT),
-        &base,
-        patched,
-        &mut changes,
-        Changes::read(&path).unwrap(),
-        &options,
-    )
-    .unwrap();
-    assert_eq!(merged.way_segments(21).count(), 2);
-    assert!(
-        !merged
-            .active_vertices()
-            .any(|(_, v)| v.node == 27 || v.node == 300)
-    );
-}
-
-fn shared_graph(dir: &Path) {
-    use reroute_osm::{Index, RULES, Store, rules};
-    let source = dir.join("shared");
-    let index = dir.join("base.idx");
-    Index::build(Path::new(INPUT), &index, 1024, 1, RULES, rules).unwrap();
-    Store::init(
-        &source,
-        &Index::open(Path::new(INPUT), &index).unwrap(),
-        "local".into(),
-        0,
-    )
-    .unwrap();
-    import(dir, 128).save(&dir.join("base.rr")).unwrap();
-    graph_command(
-        dir,
-        &["publish", "base.rr", "--source", "local", "--sequence", "0"],
-        true,
-    );
-}
-
-fn graph_command(dir: &Path, args: &[&str], success: bool) -> Value {
-    let out = cli()
-        .current_dir(dir)
-        .args(["graph", "--store", "graph"])
-        .args(args)
-        .output()
-        .unwrap();
-    assert_eq!(
-        out.status.success(),
-        success,
-        "{args:?} {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    if success {
-        serde_json::from_slice(&out.stdout).unwrap()
-    } else {
-        Value::Null
-    }
-}
-
-fn shared_update(dir: &Path, files: &[&str], end: u64, success: bool) -> Value {
-    let end = end.to_string();
-    let mut args = vec!["update"];
-    args.extend_from_slice(files);
-    args.extend([
-        "--base",
-        INPUT,
-        "--index",
-        "base.idx",
-        "--source-store",
-        "shared",
-        "--source",
-        "local",
-        "--sequence",
-        &end,
-    ]);
-    graph_command(dir, &args, success)
-}
-
-#[test]
-fn shared_source_update_and_rollback() {
-    use reroute_osm::Store;
-    let temp = tempfile::tempdir().unwrap();
-    let dir = temp.path();
-    shared_graph(dir);
-    let source = dir.join("shared");
-    let graph = dir.join("graph");
-    let edit = dir.join("batch.osc");
-    for n in [1, 2] {
-        fs::write(&edit,format!(r#"<osmChange version="0.6"><modify><node id="3" lat="0.00{}" lon="0.001"/></modify></osmChange>"#,n+2)).unwrap();
-        Store::apply(&source, "local", n, &edit).unwrap();
-        let apply = || shared_update(dir, &["batch.osc"], n, true);
-        let next = apply();
-        assert_eq!(next["active"]["sequence"], n);
-        assert_eq!(next, apply());
-        assert_eq!(
-            graph_command(dir, &["rollback"], true)["active"]["sequence"],
-            n - 1
-        );
-        assert_eq!(apply()["active"]["sequence"], n);
-    }
-    assert!(
-        fs::read_dir(graph).unwrap().all(|e| !e
-            .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .ends_with(".gz"))
-    );
-}
-
-#[test]
-fn shared_minutes_publish_one_graph_with_the_last_edit_of_each_object() {
-    let temp = tempfile::tempdir().unwrap();
-    let dir = temp.path();
-    shared_graph(dir);
-    let apply = |files: &[&str], end| {
-        let paths = files.iter().map(|name| dir.join(name)).collect::<Vec<_>>();
-        reroute_osm::Store::apply_batch(&dir.join("shared"), "local", end, &paths, u64::MAX)
-            .unwrap();
-    };
-    fs::write(
-        dir.join("empty"),
-        r#"<osmChange version="0.6"></osmChange>"#,
-    )
-    .unwrap();
-    graph_command(
-        dir,
-        &[
-            "update",
-            "empty",
-            "empty",
-            "--base",
-            INPUT,
-            "--source",
-            "local",
-            "--sequence",
-            "2",
-        ],
-        false,
-    );
-    let mut files = ["empty"; 15];
-    apply(&files, 15);
-    let empty = shared_update(dir, &files, 15, true);
-    assert_eq!(empty["number"], 2);
-    assert_eq!(empty["active"]["sequence"], 15);
-    assert_eq!(
-        network(&Graph::verify(&dir.join("graph/graph-2.rr")).unwrap()),
-        network(&import(dir, 128))
-    );
-
-    fs::write(
-        dir.join("first"),
-        r#"<osmChange version="0.6">
-        <delete><way id="15"/><relation id="101"/></delete>
-        <modify><node id="3" lat="0.004" lon="0.001"/></modify>
-        <create><node id="300" lat="-0.002" lon="0.021"/>
-          <way id="300"><nd ref="21"/><nd ref="300"/><tag k="highway" v="residential"/></way>
-        </create></osmChange>"#,
-    )
-    .unwrap();
-    fs::write(
-        dir.join("last"),
-        r#"<osmChange version="0.6">
-        <modify><node id="3" lat="0.003" lon="0.001"/>
-          <way id="300"><nd ref="27"/><nd ref="300"/><tag k="highway" v="residential"/>
-          <tag k="oneway" v="no"/><tag k="name" v="A &amp; B"/></way></modify>
-        <create><relation id="300"><member type="way" ref="20" role="from"/>
-         <member type="node" ref="21" role="via"/><member type="way" ref="21" role="to"/>
-         <tag k="type" v="restriction"/><tag k="restriction" v="no_right_turn"/></relation>
-        </create></osmChange>"#,
-    )
-    .unwrap();
-    files[0] = "first";
-    files[14] = "last";
-    apply(&files, 30);
-    shared_update(dir, &files[1..], 30, false);
-    files.reverse();
-    shared_update(dir, &files, 30, false);
-    files.reverse();
-    assert_eq!(graph_command(dir, &["status"], true), empty);
-    let next = shared_update(dir, &files, 30, true);
-    assert_eq!(next["number"], 3);
-    assert_eq!(next["active"]["sequence"], 30);
-    assert_eq!(next, shared_update(dir, &files, 30, true));
-
-    let before = fs::read(dir.join("graph/graph-3.rr")).unwrap();
-    let patched = Graph::verify(&dir.join("graph/graph-3.rr")).unwrap();
-    let reference = build(
-        &Path::new(INPUT).with_file_name("updated.osm.pbf"),
-        &BuildOptions {
-            temp_dir: dir,
-            sort_bytes: 128,
-            strict: false,
-        },
-    )
-    .unwrap();
-    assert_eq!(network(&patched), network(&reference));
-    assert_eq!(patched.diagnostics(), reference.diagnostics());
-    assert_eq!(
-        graph_command(dir, &["rollback"], true)["active"],
-        empty["active"]
-    );
-    shared_update(dir, &files, 30, true);
-    assert_eq!(before, fs::read(dir.join("graph/graph-5.rr")).unwrap());
 }

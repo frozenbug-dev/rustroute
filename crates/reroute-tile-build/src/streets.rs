@@ -10,7 +10,7 @@ use reroute_tile_core::{
     TileGeom, Value, WorldPoint, lon_lat_to_world,
 };
 use reroute_tile_geom::{Polygon, RenderOptions, Ring, TileMask, WORLD_METERS, WorldGeom, render};
-use reroute_tile_osm::{NodeStore, OsmElement, OsmGeometry};
+use reroute_tile_osm::{Delta, NodeStore, OsmElement, OsmGeometry, project_e7};
 use reroute_tile_sort::{FeatureStore, SortWriter, Sorter, Tile as Group, Writer, pack_key};
 use reroute_tile_streets::{
     BridgeHeights, BridgeNode, Connectivity, CrossSection, Crossing, Decoder, Encoder, MarkingKind,
@@ -113,7 +113,6 @@ pub(crate) fn layers() -> [LayerSchema; 11] {
 }
 
 pub(crate) struct Extension {
-    pub(crate) network: crate::pipeline::Network,
     first_layer: u8,
     coverage: Option<Coverage>,
     shared: SharedNodes,
@@ -135,7 +134,7 @@ struct Tiles<'a, 'b> {
     elevation: Option<(ColId, Value)>,
 }
 
-pub(crate) fn raised(s: &Structure) -> bool {
+fn raised(s: &Structure) -> bool {
     s.kind == StructureKind::Bridge || (s.layer > 0 && s.kind != StructureKind::Tunnel)
 }
 
@@ -443,7 +442,7 @@ fn part(kind: PartKind) -> &'static str {
 
 /// A parking lot at street level: `amenity=parking` without a building, roof deck or
 /// underground garage, which belong to other layers or are not visible from above.
-pub(crate) fn parking_lot(tags: &[(&str, &str)]) -> bool {
+fn parking_lot(tags: &[(&str, &str)]) -> bool {
     let get = |key: &str| tags.iter().find(|(k, _)| *k == key).map(|p| p.1);
     get("amenity") == Some("parking")
         && get("building").is_none_or(|v| v == "no")
@@ -490,10 +489,8 @@ impl SharedNodes {
     }
 
     /// The chunk of `id`, the word in each half, and the bit.
-    fn locate(&self, id: i64) -> Option<(usize, usize, u64)> {
-        let id = u64::try_from(id)
-            .ok()
-            .filter(|&id| id < MAX_NODE_ID && !self.chunks.is_empty())?;
+    fn locate(id: i64) -> Option<(usize, usize, u64)> {
+        let id = u64::try_from(id).ok().filter(|&id| id < MAX_NODE_ID)?;
         let local = id & ((1 << CHUNK_IDS) - 1);
         Some((
             (id >> CHUNK_IDS) as usize,
@@ -504,7 +501,7 @@ impl SharedNodes {
 
     fn add(&self, id: i64) {
         const WORDS: usize = 1 << (CHUNK_IDS - 6);
-        let Some((chunk, word, bit)) = self.locate(id) else {
+        let Some((chunk, word, bit)) = Self::locate(id) else {
             let mut others = self.others.lock().expect("lock poisoned");
             let n = others.entry(id).or_insert(0);
             *n = (*n + 1).min(2);
@@ -520,7 +517,7 @@ impl SharedNodes {
 
     fn contains(&self, id: i64) -> bool {
         const WORDS: usize = 1 << (CHUNK_IDS - 6);
-        match self.locate(id) {
+        match Self::locate(id) {
             Some((chunk, word, bit)) => self.chunks[chunk]
                 .get()
                 .is_some_and(|words| words[WORDS + word].load(Ordering::Relaxed) & bit != 0),
@@ -576,10 +573,26 @@ impl Block<'_> {
 struct Way {
     id: i64,
     refs: Vec<i64>,
-    line: Ring,
+    coords: Vec<[i32; 2]>,
     section: CrossSection,
     path: bool,
     restricted: bool,
+}
+
+// Segments appear in both endpoint sorts and in every neighbouring tile.
+// Keep the PBF's original E7 coordinates until a worker needs world space.
+fn encode_coords(e: &mut Encoder<'_>, coords: &[[i32; 2]]) {
+    let (mut lon, mut lat) = (Delta::default(), Delta::default());
+    e.u32(u32::try_from(coords.len()).expect("below 2^32 points"));
+    for &[x, y] in coords {
+        lon.write(i64::from(x), e.0);
+        lat.write(i64::from(y), e.0);
+    }
+}
+
+fn decode_coords(d: &mut Decoder<'_>) -> impl Iterator<Item = [i32; 2]> {
+    let (mut lon, mut lat) = (Delta::default(), Delta::default());
+    (0..d.u32()).map(move |_| [lon.read(&mut d.0) as i32, lat.read(&mut d.0) as i32])
 }
 
 impl Way {
@@ -589,10 +602,11 @@ impl Way {
         e.i64(self.id);
         e.u8(u8::from(self.path) | u8::from(self.restricted) << 1);
         e.u32(u32::try_from(self.refs.len()).expect("below 2^32 nodes"));
+        let mut ids = Delta::default();
         for &id in &self.refs {
-            e.i64(id);
+            ids.write(id, e.0);
         }
-        e.points(&self.line);
+        encode_coords(&mut e, &self.coords);
         self.section.encode(&mut e);
     }
 
@@ -600,14 +614,15 @@ impl Way {
         let mut d = Decoder(data);
         let id = d.i64();
         let flags = d.u8();
-        let refs = (0..d.u32()).map(|_| d.i64()).collect();
-        let line = d.points();
+        let mut ids = Delta::default();
+        let refs = (0..d.u32()).map(|_| ids.read(&mut d.0)).collect();
+        let coords = decode_coords(&mut d).collect();
         Self {
             id,
             path: flags & 1 != 0,
             restricted: flags & 2 != 0,
             refs,
-            line,
+            coords,
             section: CrossSection::decode(&mut d),
         }
     }
@@ -646,18 +661,20 @@ fn segment_source(way: i64, seg: usize) -> u64 {
 }
 
 /// A segment as sorted: end nodes, line and the way's cross-section.
-fn encode_segment(nodes: [i64; 2], line: &[WorldPoint], section: &CrossSection, buf: &mut Vec<u8>) {
+fn encode_segment(nodes: [i64; 2], coords: &[[i32; 2]], section: &CrossSection, buf: &mut Vec<u8>) {
     let mut e = Encoder(buf);
-    e.i64(nodes[0]);
-    e.i64(nodes[1]);
-    e.points(line);
+    let mut ids = Delta::default();
+    ids.write(nodes[0], e.0);
+    ids.write(nodes[1], e.0);
+    encode_coords(&mut e, coords);
     section.encode(&mut e);
 }
 
 fn decode_segment(data: &[u8]) -> ([i64; 2], Ring, CrossSection) {
     let mut d = Decoder(data);
-    let nodes = [d.i64(), d.i64()];
-    let line = d.points();
+    let mut ids = Delta::default();
+    let nodes = [ids.read(&mut d.0), ids.read(&mut d.0)];
+    let line = decode_coords(&mut d).map(project_e7).collect();
     (nodes, line, CrossSection::decode(&mut d))
 }
 
@@ -676,7 +693,6 @@ impl Extension {
         };
         Ok(Self {
             first_layer,
-            network: crate::pipeline::Network::All,
             coverage,
             shared: SharedNodes::new(),
             pass_one: OnceLock::new(),
@@ -684,11 +700,6 @@ impl Extension {
             junctions: sorter("junctions", 0)?,
             tiles: sorter("tiles", 32)?,
         })
-    }
-
-    pub(crate) fn sparse(&mut self) {
-        // Scattered IDs in a local edit would allocate mostly empty bitmap chunks.
-        self.shared.chunks = Box::default();
     }
 
     fn direct<'a, 'b>(&self, out: &'a mut Writer<'b>, key: u64) -> Tiles<'a, 'b> {
@@ -817,21 +828,28 @@ impl Extension {
         let Some(section) = CrossSection::read(w.tags) else {
             return;
         };
-        let Some(line) = points() else { return };
+        let Some(coords) = refs
+            .iter()
+            .map(|&id| nodes.get_e7(id))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return;
+        };
         let path = section.is_path();
         // Preserve the walking approaches outside the carriageway. The clip
         // removes asphalt overlap and the crossing node paints the stripes.
         if path {
             let pass = self.pass_one();
             let other = !w.tags.contains(&("footway", "crossing"));
+            let mut projected = None;
             for (i, &id) in refs.iter().enumerate() {
                 if pass.crossing(id).is_none() {
                     continue;
                 }
-                let legs = [
-                    leg(&line, (0..i).rev(), i),
-                    leg(&line, i + 1..line.len(), i),
-                ];
+                let line = projected.get_or_insert_with(|| {
+                    coords.iter().copied().map(project_e7).collect::<Ring>()
+                });
+                let legs = [leg(line, (0..i).rev(), i), leg(line, i + 1..line.len(), i)];
                 for (k, leg) in legs.into_iter().enumerate() {
                     if let Some(leg) = leg {
                         block.across.push((id, other, w.id, 2 * i + k, leg));
@@ -847,7 +865,7 @@ impl Extension {
         let way = Way {
             id: w.id,
             refs: refs.to_vec(),
-            line,
+            coords,
             section,
             path,
             restricted: w
@@ -865,7 +883,7 @@ impl Extension {
 /// The z15 tiles whose derivation needs `line`: those it touches, widened beyond the
 /// four-pixel output buffer so offsets, crosswalks and sidewalk cuts use the same context on
 /// either side of a tile.
-pub(crate) fn neighbors(line: &[WorldPoint]) -> Rect {
+fn neighbors(line: &[WorldPoint]) -> Rect {
     const N: u32 = 1 << ZOOM;
     const MARGIN: f64 = 0.125;
     let mut lo = [N; 2];
@@ -880,7 +898,7 @@ pub(crate) fn neighbors(line: &[WorldPoint]) -> Rect {
     (lo, hi)
 }
 
-pub(crate) fn rect_tiles((lo, hi): Rect) -> impl Iterator<Item = TileCoord> {
+fn rect_tiles((lo, hi): Rect) -> impl Iterator<Item = TileCoord> {
     (lo[0]..=hi[0]).flat_map(move |x| (lo[1]..=hi[1]).map(move |y| TileCoord::new(ZOOM, x, y)))
 }
 
@@ -895,10 +913,11 @@ const STRAIGHTEN_M: f64 = 0.25;
 
 /// Douglas–Peucker on each stretch between nodes that must stay: way ends, nodes shared
 /// with another road (junctions) and nodes carrying signals or crossings (`anchors`, sorted).
-fn straighten(w: &mut Way, shared: impl Fn(i64) -> bool, anchors: &[i64]) {
+fn straighten(w: &mut Way, shared: impl Fn(i64) -> bool, anchors: &[i64]) -> Ring {
+    let mut line = w.coords.iter().copied().map(project_e7).collect::<Ring>();
     let n = w.refs.len();
     if n < 3 {
-        return;
+        return line;
     }
     let mut keep = (0..n)
         .map(|i| {
@@ -909,19 +928,28 @@ fn straighten(w: &mut Way, shared: impl Fn(i64) -> bool, anchors: &[i64]) {
         })
         .collect::<Vec<_>>();
     // World units per metre at this latitude (Web Mercator scale factor).
-    let scale = WORLD_METERS / ((1.0 - 2.0 * w.line[0][1]) * PI).cosh();
+    let scale = WORLD_METERS / ((1.0 - 2.0 * line[0][1]) * PI).cosh();
     let tolerance = STRAIGHTEN_M / scale;
     let fixed = (0..n).filter(|&i| keep[i]).collect::<Vec<_>>();
     for pair in fixed.windows(2) {
-        douglas_peucker(&w.line, pair[0], pair[1], tolerance, &mut keep);
+        douglas_peucker(&line, pair[0], pair[1], tolerance, &mut keep);
     }
     if keep.iter().all(|&k| k) {
-        return;
+        return line;
     }
-    let mut i = 0;
-    w.refs.retain(|_| (keep[i], i += 1).0);
-    let mut i = 0;
-    w.line.retain(|_| (keep[i], i += 1).0);
+    let mut write = 0;
+    for (read, kept) in keep.into_iter().enumerate() {
+        if kept {
+            w.refs[write] = w.refs[read];
+            w.coords[write] = w.coords[read];
+            line[write] = line[read];
+            write += 1;
+        }
+    }
+    w.refs.truncate(write);
+    w.coords.truncate(write);
+    line.truncate(write);
+    line
 }
 
 fn douglas_peucker(
@@ -997,33 +1025,34 @@ fn walking_direction(legs: &[Across]) -> Option<[f64; 2]> {
         })
 }
 
-/// The crossing a crossing node at `road.refs[i]` paints. Stripes run along the paths
+/// Paint a crossing at `line[i]`. Stripes run along the paths
 /// through the node when there are any (`across`), otherwise straight across the road. The
 /// line reaches past the whole cross-section and is cut to the carriageway when the tile is
 /// derived.
 fn node_crossing(
-    road: &Way,
+    section: &CrossSection,
+    line: &[WorldPoint],
     i: usize,
     id: i64,
     point: WorldPoint,
     across: Option<[f64; 2]>,
 ) -> Option<Crossing> {
     let direction = across.or_else(|| {
-        let [x, y] = tangent(&road.line, i)?;
+        let [x, y] = tangent(line, i)?;
         Some([-y, x])
     })?;
-    let width = road.section.parts.iter().map(|p| p.width).sum::<f64>();
+    let width = section.parts.iter().map(|p| p.width).sum::<f64>();
     let scale = WORLD_METERS / ((1.0 - 2.0 * point[1]) * PI).cosh();
     let reach = (width + 3.) / scale;
     let [dx, dy] = direction;
     Some(Crossing {
         way_id: id,
-        structure: road.section.structure.clone(),
+        structure: section.structure.clone(),
         line: vec![
             [point[0] - reach * dx, point[1] - reach * dy],
             [point[0] + reach * dx, point[1] + reach * dy],
         ],
-        at: Some(road.line[i]),
+        at: Some(line[i]),
         mapped: across.is_some(),
     })
 }
@@ -1063,14 +1092,13 @@ fn par_groups<T>(
     init: impl Fn() -> T + Sync + Send,
     f: impl Fn(&mut T, Group<'_>) + Sync + Send,
 ) -> Result<()> {
-    let parts: Vec<_> = sorter
-        .parts()
-        .and_then(Iterator::collect)
-        .context("reading sorted street data")?;
-    parts
-        .into_par_iter()
+    // Take ranges in key order as workers become available. Collecting all
+    // parts would pin the spill files for distant ranges during this stage.
+    sorter
+        .parts()?
+        .par_bridge()
         .try_for_each_init(init, |state, part| {
-            for group in part.load()?.tiles() {
+            for group in part?.load()?.tiles() {
                 f(state, group);
             }
             Ok::<_, reroute_tile_sort::Error>(())
@@ -1114,7 +1142,7 @@ fn segment_ways(
                         }
                     }
                 }
-                straighten(&mut way, |id| shared.contains(id), &pass.anchors);
+                let line = straighten(&mut way, |id| shared.contains(id), &pass.anchors);
                 if way.carries_crossings() {
                     let mut found = Vec::new();
                     for (i, &id) in way.refs.iter().enumerate() {
@@ -1124,7 +1152,7 @@ fn segment_ways(
                         let first = across.partition_point(|a| a.0 < id);
                         let count = across[first..].partition_point(|a| a.0 == id);
                         let dir = walking_direction(&across[first..first + count]);
-                        if let Some(c) = node_crossing(&way, i, id, point, dir) {
+                        if let Some(c) = node_crossing(&way.section, &line, i, id, point, dir) {
                             found.push((id, way.id, i, c));
                         }
                     }
@@ -1136,10 +1164,10 @@ fn segment_ways(
                     .into_iter()
                     .enumerate()
                 {
-                    let line = &way.line[start..=end];
+                    let line = &line[start..=end];
                     let source = segment_source(way.id, seg);
                     buf.clear();
-                    encode_segment(nodes, line, &way.section, buf);
+                    encode_segment(nodes, &way.coords[start..=end], &way.section, buf);
                     let rect = neighbors(line);
                     for tile in rect_tiles(rect).filter(|&t| covered(t)) {
                         tile_out.add(tile_key(tile), source, buf);
@@ -1155,10 +1183,11 @@ fn segment_ways(
                             | u8::from(way.restricted) << 2,
                     );
                     entry.extend_from_slice(buf);
-                    for node in nodes
-                        .into_iter()
-                        .filter(|&n| n >= 0 || raised(&way.section.structure))
-                    {
+                    // A lone ground arm cannot carry a shift or trim into
+                    // another road. Raised ends still feed the bridge graph.
+                    for node in nodes.into_iter().filter(|&n| {
+                        raised(&way.section.structure) || (n >= 0 && shared.contains(n))
+                    }) {
                         junction_out.add(node as u64, source, entry);
                     }
                 }
@@ -1295,41 +1324,6 @@ fn file_arms(
 
 /// Stage 3: derives each tile's network from its segments, signals and crossings. Returns the
 /// number of tiles with roads.
-fn network_digest(
-    group: &Group<'_>,
-    heights: &BridgeHeights,
-    shifts: &Shifts,
-    connectivity: &Connectivity,
-) -> u128 {
-    use twox_hash::XxHash3_128;
-    let mut bytes = Vec::new();
-    for (_, source, data) in group.entries() {
-        bytes.extend(XxHash3_128::oneshot_with_seed(source, data).to_le_bytes());
-        if source < SIGNAL {
-            // These inputs can change through roads outside this tile's buffer.
-            let shift = shifts.get(&((source >> SEGMENT_BITS) as i64));
-            bytes.extend(shift.map_or(u64::MAX, |v| v.to_bits()).to_le_bytes());
-            let mut d = Decoder(data);
-            for node in [d.i64(), d.i64()] {
-                bytes.extend(
-                    heights
-                        .height(node)
-                        .map_or(u64::MAX, f64::to_bits)
-                        .to_le_bytes(),
-                );
-                let movements = connectivity.movements(node);
-                let hash = if movements.is_empty() {
-                    0
-                } else {
-                    XxHash3_128::oneshot(&serde_json::to_vec(movements).expect("integer movements"))
-                };
-                bytes.extend(hash.to_le_bytes());
-            }
-        }
-    }
-    XxHash3_128::oneshot(&bytes)
-}
-
 fn derive_tiles(
     tiles: &Sorter,
     store: &FeatureStore,
@@ -1337,7 +1331,6 @@ fn derive_tiles(
     heights: &BridgeHeights,
     shifts: &Shifts,
     connectivity: &Connectivity,
-    network: &crate::pipeline::Network,
 ) -> Result<u64> {
     let count = AtomicU64::new(0);
     par_groups(
@@ -1346,11 +1339,6 @@ fn derive_tiles(
         |out, group| {
             let id = group.tile_id;
             let tile = TileCoord::new(ZOOM, (id >> ZOOM) as u32, (id & ((1 << ZOOM) - 1)) as u32);
-            if !network.wants(tile, || {
-                network_digest(&group, heights, shifts, connectivity)
-            }) {
-                return;
-            }
             let mut roads = Vec::new();
             let mut signals = Vec::new();
             let mut crossings = Vec::new();
@@ -1425,7 +1413,6 @@ impl Extension {
     ) -> Result<()> {
         let Self {
             first_layer,
-            network,
             coverage,
             shared,
             pass_one,
@@ -1466,15 +1453,7 @@ impl Extension {
         drop(junctions);
 
         let t = Instant::now();
-        let count = derive_tiles(
-            &tiles,
-            store,
-            first_layer,
-            &heights,
-            &shifts,
-            connectivity,
-            &network,
-        )?;
+        let count = derive_tiles(&tiles, store, first_layer, &heights, &shifts, connectivity)?;
         info!(tiles = count, elapsed = ?t.elapsed(), "streets: tiles");
         Ok(())
     }
@@ -1483,6 +1462,11 @@ impl Extension {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn e7(point: WorldPoint) -> [i32; 2] {
+        let (lon, lat) = TileCoord::world_to_lon_lat(point);
+        [(lon * 1e7).round() as i32, (lat * 1e7).round() as i32]
+    }
 
     #[test]
     fn crossing_paths_show_the_way_people_walk() {
@@ -1535,8 +1519,12 @@ mod tests {
     fn ways_and_segments_survive_encoding() {
         let way = Way {
             id: 12,
-            refs: vec![1, 2, 3],
-            line: vec![[0.1, 0.2], [0.3, 0.4], [0.5, 1. / 3.]],
+            refs: vec![i64::MAX, i64::MIN, 3],
+            coords: vec![
+                [-1_800_000_000, 900_000_000],
+                [1_800_000_000, -900_000_000],
+                [74_211_372, 437_379_413],
+            ],
             section: CrossSection::read(&[("highway", "primary"), ("lanes", "4")]).unwrap(),
             path: false,
             restricted: true,
@@ -1546,22 +1534,84 @@ mod tests {
         let back = Way::decode(&buf);
         assert!(back.restricted);
         assert_eq!(
-            (back.id, &back.refs, &back.line, back.path),
-            (12, &way.refs, &way.line, false)
+            (back.id, &back.refs, &back.coords, back.path),
+            (12, &way.refs, &way.coords, false)
         );
         assert_eq!(format!("{:?}", back.section), format!("{:?}", way.section));
         buf.clear();
-        encode_segment([1, 3], &way.line, &way.section, &mut buf);
+        encode_segment([i64::MIN, i64::MAX], &way.coords, &way.section, &mut buf);
         let (nodes, line, section) = decode_segment(&buf);
-        assert_eq!((nodes, &line), ([1, 3], &way.line));
+        assert_eq!(nodes, [i64::MIN, i64::MAX]);
+        assert_eq!(
+            line,
+            way.coords.into_iter().map(project_e7).collect::<Ring>()
+        );
         assert_eq!(format!("{section:?}"), format!("{:?}", way.section));
+    }
+
+    #[test]
+    fn adjacent_street_nodes_use_small_deltas() {
+        let coords: Vec<_> = (0..100)
+            .map(|i| [74_211_372 + i * 565, 437_379_413 - i * 403])
+            .collect();
+        let mut bytes = Vec::new();
+        encode_coords(&mut Encoder(&mut bytes), &coords);
+        assert!(bytes.len() <= 4 * coords.len() + 16);
+        assert_eq!(
+            decode_coords(&mut Decoder(&bytes)).collect::<Vec<_>>(),
+            coords
+        );
+    }
+
+    #[test]
+    fn junction_sort_keeps_shared_and_raised_ends() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("reroute-junctions-{}", std::process::id()));
+        let ext = Extension::new(0, None, &dir, 1 << 20)?;
+        let mut writer = ext.ways.writer();
+        for (id, refs, bridge) in [(1, [1, 2], "no"), (2, [2, 3], "yes")] {
+            let way = Way {
+                id,
+                refs: refs.to_vec(),
+                coords: refs.map(|n| [n as i32 * 1_000, 0]).to_vec(),
+                section: CrossSection::read(&[("highway", "primary"), ("bridge", bridge)]).unwrap(),
+                path: false,
+                restricted: false,
+            };
+            for node in refs {
+                ext.shared.add(node);
+            }
+            let mut buf = Vec::new();
+            way.encode(&mut buf);
+            writer.add(id as u64, 0, &buf);
+        }
+        drop(writer);
+        segment_ways(
+            &ext.ways,
+            &ext.tiles,
+            &ext.junctions,
+            &ext.shared,
+            &PassOne::default(),
+            &[],
+            &|_| true,
+        )?;
+        let mut groups = Vec::new();
+        for part in ext.junctions.parts()? {
+            for group in part?.load()?.tiles() {
+                groups.push((group.tile_id, group.features().len()));
+            }
+        }
+        // Node 1 is a lone ground end. Node 3 still constrains the bridge.
+        assert_eq!(groups, [(2, 2), (3, 1)]);
+        drop(ext);
+        std::fs::remove_dir(&dir)?;
+        Ok(())
     }
 
     #[test]
     fn shared_road_nodes_split_both_ways_but_footways_do_not() {
         let way = |id, refs: Vec<i64>, path| Way {
             id,
-            line: refs.iter().map(|n| [*n as f64, 0.]).collect(),
+            coords: refs.iter().map(|n| [*n as i32, 0]).collect(),
             refs,
             section: CrossSection::read(&[(
                 "highway",
@@ -1590,7 +1640,7 @@ mod tests {
         let mut path = Way {
             id: 1,
             refs: vec![10, 11, 12],
-            line: vec![[0., 0.], [0.001, 0.], [0.002, 0.]],
+            coords: vec![[0, 0], [1_000, 0], [2_000, 0]],
             section: CrossSection::read(&[("highway", "footway"), ("bridge", "yes")]).unwrap(),
             path: true,
             restricted: false,
@@ -1632,7 +1682,7 @@ mod tests {
         let way = |id, refs: Vec<i64>, line: Ring| Way {
             id,
             refs,
-            line,
+            coords: line.into_iter().map(e7).collect(),
             section: CrossSection::read(&[("highway", "residential")]).unwrap(),
             path: false,
             restricted: false,
@@ -1664,7 +1714,7 @@ mod tests {
         }
         // Node 3 joins way 2 and node 5 is the bend; 2 and 4 are scatter.
         assert_eq!(ways[0].refs, [1, 3, 5, 6]);
-        assert_eq!(ways[0].line.len(), 4);
+        assert_eq!(ways[0].coords.len(), 4);
         assert_eq!(ways[1].refs, [3, 7]);
     }
 
@@ -1672,19 +1722,13 @@ mod tests {
     fn crossing_nodes_follow_their_way_or_cross_the_road_square() {
         let m = 1. / WORLD_METERS;
         let at = |x: f64, y: f64| [0.5 + x * m, 0.5 + y * m];
-        let road = Way {
-            id: 1,
-            refs: vec![1, 2, 3, 4],
-            line: vec![at(0., 0.), at(10., 0.), at(20., 0.), at(30., 0.)],
-            section: CrossSection::read(&[("highway", "residential")]).unwrap(),
-            path: false,
-            restricted: false,
-        };
+        let line = [at(0., 0.), at(10., 0.), at(20., 0.), at(30., 0.)];
+        let section = CrossSection::read(&[("highway", "residential")]).unwrap();
         // A diagonal crossing way through node 2; node 3 has none.
         let across = tangent(&[at(5., -5.), at(10., 0.), at(15., 5.)], 1);
         let crossings = [
-            node_crossing(&road, 1, 2, at(10., 0.), across).unwrap(),
-            node_crossing(&road, 2, 3, at(20., 0.), None).unwrap(),
+            node_crossing(&section, &line, 1, 2, at(10., 0.), across).unwrap(),
+            node_crossing(&section, &line, 2, 3, at(20., 0.), None).unwrap(),
         ];
         let direction = |c: &Crossing| {
             let [a, b] = [c.line[0], c.line[1]];
@@ -1741,7 +1785,7 @@ mod tests {
             let way = Way {
                 id,
                 refs: refs.to_vec(),
-                line: points.map(point).to_vec(),
+                coords: points.map(point).map(e7).to_vec(),
                 path: false,
                 restricted: false,
                 section: CrossSection::read(&[

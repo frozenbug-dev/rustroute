@@ -297,14 +297,6 @@ struct Health {
     graph: String,
     source_sha256: String,
     graph_format: u32,
-    /// Publication pinned by this request, or zero in single-file mode.
-    graph_revision: u64,
-    /// Most recent publication seen by the background reader.
-    desired_graph_revision: Option<u64>,
-    /// Reason the previous graph is still serving after a failed reload.
-    graph_reload_error: Option<String>,
-    /// OSM replication sequence of the active graph, when configured.
-    source_sequence: Option<u64>,
     /// The live snapshot requests are served from, if the server has a live store.
     live: Option<Report>,
     /// Requests admitted and not yet answered, including this one.
@@ -323,7 +315,6 @@ async fn health(
     Extension(snapshot): Extension<Arc<Prebuilt>>,
     State(state): State<Arc<AppState>>,
 ) -> Json<Health> {
-    let reload = state.reload.lock().expect("reload lock");
     Json(Health {
         status: if state.draining.load(Ordering::SeqCst) {
             "draining"
@@ -332,10 +323,6 @@ async fn health(
         },
         graph: state.name.clone(),
         source_sha256: snapshot.graph().source_sha256(),
-        graph_revision: snapshot.revision().number,
-        desired_graph_revision: reload.desired,
-        graph_reload_error: reload.error.clone(),
-        source_sequence: snapshot.revision().sequence,
         graph_format: snapshot.graph().format_version(),
         live: snapshot.live.as_ref().map(|l| l.report().clone()),
         inflight: state.inflight.load(Ordering::SeqCst),

@@ -8,12 +8,8 @@ publish.workspace = true
 
 [dependencies]
 crc32fast.workspace = true
+lz4_flex.workspace = true
 anyhow.workspace = true
-serde.workspace = true
-sha2.workspace = true
-quick-xml.workspace = true
-flate2.workspace = true
-serde_json.workspace = true
 tempfile.workspace = true
 osmpbf.workspace = true
 rayon.workspace = true

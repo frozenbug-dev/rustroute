@@ -49,7 +49,6 @@ pub(crate) struct NodeChunk {
 #[derive(Debug)]
 pub struct NodeStore {
     repr: Repr,
-    replacements: super::Replacements,
     len: usize,
     /// `[min_lon, min_lat, max_lon, max_lat]` in 1e-7 degrees.
     bounds: Option<[i32; 4]>,
@@ -64,6 +63,12 @@ enum Repr {
     },
     Dense(Dense),
     Packed(Packed),
+}
+
+/// Project a stored longitude and latitude in 1e-7 degrees to world coordinates.
+#[must_use]
+pub fn project_e7([lon, lat]: [i32; 2]) -> WorldPoint {
+    lon_lat_to_world(f64::from(lon) * 1e-7, f64::from(lat) * 1e-7)
 }
 
 impl NodeStore {
@@ -89,7 +94,6 @@ impl NodeStore {
         }
         Self {
             len: chunks.iter().map(|c| c.ids.len()).sum(),
-            replacements: super::Replacements::default(),
             repr: Repr::Sorted {
                 firsts: chunks.iter().map(|c| c.ids[0]).collect(),
                 chunks,
@@ -101,7 +105,6 @@ impl NodeStore {
     pub(crate) fn packed(packed: Packed, bounds: Option<[i32; 4]>) -> Self {
         Self {
             len: packed.len(),
-            replacements: super::Replacements::default(),
             repr: Repr::Packed(packed),
             bounds,
         }
@@ -109,32 +112,10 @@ impl NodeStore {
 
     pub(crate) fn dense(dense: Dense, len: usize, bounds: Option<[i32; 4]>) -> Self {
         Self {
-            replacements: super::Replacements::default(),
             repr: Repr::Dense(dense),
             len,
             bounds,
         }
-    }
-
-    /// A sorted store of the given nodes (`[lon, lat]` in 1e-7 degrees), in any order.
-    #[must_use]
-    pub fn from_nodes(mut nodes: Vec<(i64, [i32; 2])>) -> Self {
-        nodes.sort_unstable_by_key(|n| n.0);
-        nodes.dedup_by_key(|n| n.0);
-        let bounds = nodes
-            .iter()
-            .fold(None, |b: Option<[i32; 4]>, (_, [lon, lat])| {
-                Some(b.map_or([*lon, *lat, *lon, *lat], |b| {
-                    [
-                        b[0].min(*lon),
-                        b[1].min(*lat),
-                        b[2].max(*lon),
-                        b[3].max(*lat),
-                    ]
-                }))
-            });
-        let (ids, coords) = nodes.into_iter().unzip();
-        Self::sorted(vec![NodeChunk { ids, coords }], bounds)
     }
 
     #[must_use]
@@ -147,29 +128,15 @@ impl NodeStore {
         self.len == 0
     }
 
-    // Separate storage allows insertions anywhere in ID order without rewriting packed blocks.
-    pub(super) fn add_replacements(
-        &mut self,
-        replacements: super::Replacements,
-        count: usize,
-        bounds: Option<[i32; 4]>,
-    ) {
-        self.replacements = replacements;
-        self.len += count;
-        self.bounds = merge_bounds(self.bounds, bounds);
-    }
-
     /// Location of node `id` in world space.
     #[must_use]
     pub fn get(&self, id: i64) -> Option<WorldPoint> {
-        let [lon, lat] = self.base(id).or_else(|| self.replacements.coords(id))?;
-        Some(lon_lat_to_world(
-            f64::from(lon) * 1e-7,
-            f64::from(lat) * 1e-7,
-        ))
+        self.get_e7(id).map(project_e7)
     }
 
-    fn base(&self, id: i64) -> Option<[i32; 2]> {
+    /// Original longitude and latitude in 1e-7 degrees, for lossless sorting.
+    #[must_use]
+    pub fn get_e7(&self, id: i64) -> Option<[i32; 2]> {
         match &self.repr {
             Repr::Sorted { chunks, firsts } => {
                 let chunk = &chunks[firsts.partition_point(|&f| f <= id).checked_sub(1)?];

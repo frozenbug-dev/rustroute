@@ -7,7 +7,7 @@ description: Disk space and memory requirements for building and serving a graph
 
 Graph size depends on road segments, junctions, shape points and restrictions. During the build, `--sort-mib` limits the buffers for sorting road references, while the graph and its partitions require additional memory.
 
-Smaller buffers increase temporary disk traffic as the builder writes and merges sorted chunks. Allow space for these files alongside both graph versions until the new graph replaces the old one.
+Smaller buffers can increase temporary disk traffic as the builder writes and merges sorted chunks. Allow space for these files and the new graph. If a running server has the old graph mapped, the old file also occupies disk space until you [restart the server](/serve#replace-the-map).
 
 ## Serving the graph
 

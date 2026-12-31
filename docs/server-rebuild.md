@@ -4,7 +4,7 @@
 
 ## Build
 
-[Install the CLI](content/setup.mdx) on the build host. Run from the updated repository root with the same OSM extract for all three builds. Change `region` to match your extract. The example uses the standard Romania inputs. Keep your server’s existing basemap options and omit any optional inputs you don’t use.
+[Install the CLI](content/tiles/setup.mdx) on the build host. Run from the updated repository root with the same OSM extract for all three builds. Change `region` to match your extract. The example uses the standard Romania inputs. Keep your server’s existing basemap options and omit any optional inputs you don’t use.
 
 ```sh
 set -e
@@ -13,24 +13,24 @@ osm="data/in/$region.osm.pbf"
 mkdir -p data/out
 
 # Basemap, z0–14, including roads under construction
-rustile build --osm "$osm" -o "data/out/$region.pmtiles" \
+reroute tile build --osm "$osm" -o "data/out/$region.mbtiles" \
   --natural-earth data/in/natural-earth \
   --water-polygons data/in/water-polygons-split-3857 \
   --simplified-water-polygons data/in/simplified-water-polygons-split-3857 \
   --timezones data/in/timezones --importance data/in/wikimedia-importance.csv.gz
 
 # Detailed streets, 11 layers at z15
-rustile build --osm "$osm" --streets-only -o "data/out/$region-streets-only.pmtiles"
+reroute tile build --osm "$osm" --streets-only -o "data/out/$region-streets-only.mbtiles"
 
 # Building interiors and outlines, 5 layers at z15
-rustile build --osm "$osm" --indoor-only -o "data/out/$region-indoor-only.pmtiles"
+reroute tile build --osm "$osm" --indoor-only -o "data/out/$region-indoor-only.mbtiles"
 ```
 
-Each `-only` flag sets both zoom limits to 15. Use one per command and leave out basemap inputs. The original `--streets` and `--indoor` flags still produce combined archives. MLT is the default. Use `--format mvt` for MVT or change the output suffix to `.mbtiles` for MBTiles.
+Each `-only` flag sets both zoom limits to 15. Use one per command and leave out basemap inputs. The original `--streets` and `--indoor` flags still produce combined archives. MLT is the default. Use `--format mvt` for MVT or change the output suffix to `.pmtiles` for PMTiles.
 
 ## Serve and verify
 
-With the bundled Compose setup, run `docker compose up -d` to apply the updated Martin sprite configuration and viewer. Open [the Romania viewer](http://localhost:8080/?source=romania) on your server host. The viewer pairs the files by name. Check the floor picker at z15 and lane detail at z16. For a custom deployment, expose all three files as separate Martin sources and keep street names and construction lines on the basemap.
+With the bundled Compose setup, run `docker compose up -d` to apply the updated Martin sprite configuration and viewer. Open [the Romania viewer](http://localhost:8080/?base=archives&source=romania) on your server host. The viewer pairs the files by name. Check the floor picker at z15 and lane detail at z16. For a custom deployment, expose all three files as separate Martin sources and keep street names and construction lines on the basemap.
 
 ## Roads under construction
 

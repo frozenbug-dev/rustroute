@@ -50,7 +50,7 @@ fn delta(lon: f64) -> f64 {
 
 impl Graph {
     /// Which vertices the built-in policy of `mode` connects.
-    pub(super) fn connected(&self, mode: Mode) -> &Table<u32> {
+    pub(super) fn connected(&self, mode: Mode) -> &[u32] {
         self.components[mode as usize].get_or_init(|| self.default_policy(mode).components())
     }
 
@@ -223,7 +223,7 @@ impl Policy<'_> {
 
     // These are necessary connectivity tests only. Search still checks turns,
     // direction and barriers on the chosen pair.
-    pub(super) fn components(&self) -> Table<u32> {
+    fn components(&self) -> Table<u32> {
         fn root(ids: &mut [u32], mut v: u32) -> u32 {
             while ids[v as usize] != v {
                 let next = ids[v as usize];

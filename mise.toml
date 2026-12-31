@@ -107,8 +107,12 @@ run = [
 ]
 
 [tasks."data:planet"]
-description = "Download the latest planet PBF (~90 GB) from planet.openstreetmap.org"
-run = "mkdir -p data/in && test -f data/in/planet.osm.pbf || curl -fL -o data/in/planet.osm.pbf https://planet.openstreetmap.org/pbf/planet-latest.osm.pbf"
+description = "Download the latest planet PBF from planet.openstreetmap.org"
+run = """
+mkdir -p data/in
+f=data/in/planet.osm.pbf
+test -f "$f" || { curl -fL -o "$f.part" https://planet.openstreetmap.org/pbf/planet-latest.osm.pbf && mv "$f.part" "$f"; }
+"""
 
 [tasks."data:water"]
 description = "Download osmdata water polygons (for the ocean layer): simplified (24 MB) and full (935 MB)"
@@ -193,16 +197,24 @@ cargo run --release -- tile build --osm data/in/romania.osm.pbf -o data/out/roma
 """
 
 [tasks."build:planet"]
-description = "Build the planet as MLT (about 420 GB of disk at peak, 64 GB RAM: about 21 min on 16 cores)"
+description = "Build the z0–14 planet basemap as MLT in MBTiles"
 depends = ["data:planet", "data:water", "data:natural-earth", "data:timezones", "data:importance"]
 run = """
 mkdir -p data/out
 /usr/bin/time -v cargo run --release -- tile build --osm data/in/planet.osm.pbf \
-  -o data/out/planet.pmtiles --natural-earth data/in/natural-earth \
+  -o data/out/planet.mbtiles --sort-budget 1024 --natural-earth data/in/natural-earth \
   --water-polygons data/in/water-polygons-split-3857 \
   --simplified-water-polygons data/in/simplified-water-polygons-split-3857 \
   --timezones data/in/timezones --importance data/in/wikimedia-importance.csv.gz
 """
+
+[tasks."build:planet:split"]
+description = "Build separate planet MBTiles for the basemap, streets and indoor layers in sequence"
+depends = ["build:planet"]
+run = [
+  "target/release/reroute tile build --osm data/in/planet.osm.pbf --sort-budget 1024 --streets-only -o data/out/planet-streets-only.mbtiles",
+  "target/release/reroute tile build --osm data/in/planet.osm.pbf --sort-budget 1024 --indoor-only -o data/out/planet-indoor-only.mbtiles",
+]
 
 [tasks."bench:tiles:romania"]
 description = "Benchmark rustile against Planetiler on Romania in Docker (2 runs each, MLT and MVT)"

@@ -3,7 +3,7 @@ use super::{ALL, ArcId, Graph, Mode, SegmentId};
 use anyhow::{Context, Result, ensure};
 use std::collections::{HashMap, HashSet, VecDeque};
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct TurnCondition {
@@ -20,7 +20,7 @@ impl TurnCondition {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone)]
 pub struct Restriction {
     pub relation: i64,
     pub modes: u8,
@@ -73,32 +73,6 @@ pub(super) fn check(graph: &Graph, rules: &[Restriction]) -> Result<()> {
 }
 
 impl Turns {
-    /// Translate prefix numbers by their arc sequences. Inserting a rule early
-    /// in the trie can renumber every unrelated prefix that follows it.
-    pub(super) fn translate(&self, new: &Self, renamed: &mut Vec<ArcId>) -> Vec<u32> {
-        let mut edges = vec![(0, ArcId(0)); self.nodes.len()];
-        for (&edge, &child) in &self.next {
-            edges[child as usize] = edge;
-        }
-        let mut ids = vec![0; edges.len().max(1)];
-        // Parents always precede their children in compilation order.
-        for (i, (parent, arc)) in edges.into_iter().enumerate().skip(1) {
-            ids[i] = new
-                .next
-                .get(&(ids[parent as usize], arc))
-                .copied()
-                .unwrap_or(u32::MAX);
-            if ids[i] != i as u32 && ids[i] != u32::MAX {
-                renamed.push(arc);
-            }
-        }
-        ids
-    }
-
-    pub(super) fn starts(&self, arc: ArcId) -> bool {
-        self.next.contains_key(&(0, arc))
-    }
-
     /// The rules must have passed [`check`]. That is not repeated here, because it looks up
     /// roads all over the graph, which takes long when they have to come from a disk.
     pub(super) fn compile<'a>(rules: impl IntoIterator<Item = &'a Restriction>) -> Result<Self> {
@@ -167,16 +141,9 @@ impl Turns {
 
     /// Every prefix that can be under way on the last arc it names, `0` included where none is.
     pub(super) fn histories(&self) -> HashMap<ArcId, Vec<u32>> {
-        self.histories_for(|_| true)
-    }
-
-    /// Keep a local edit from allocating vectors for every restricted road.
-    pub(super) fn histories_for(&self, keep: impl Fn(ArcId) -> bool) -> HashMap<ArcId, Vec<u32>> {
         let mut all = HashMap::<_, Vec<_>>::new();
         for (&(_, arc), &id) in &self.next {
-            if keep(arc) {
-                all.entry(arc).or_default().push(id);
-            }
+            all.entry(arc).or_default().push(id);
         }
         for (&arc, ids) in &mut all {
             // A prefix of just this arc is under way whenever no longer one is.

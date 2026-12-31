@@ -2,12 +2,10 @@
 pub mod access;
 mod arrange;
 mod cells;
-mod class_usage;
 mod condition;
 mod connectivity;
 pub mod export;
 pub mod guidance;
-mod incremental;
 pub mod lanes;
 pub mod live;
 mod matrix;
@@ -16,7 +14,6 @@ mod policy;
 mod policy_groups;
 pub mod predict;
 mod profile;
-mod reconstruct;
 mod search;
 pub mod section;
 mod spatial;
@@ -29,7 +26,6 @@ mod tags;
 mod tests;
 pub mod trip;
 mod turns;
-mod update;
 
 use access::{Facts, FactsRef};
 use anyhow::{Context, Result, ensure};
@@ -194,7 +190,7 @@ pub struct Segment {
 }
 
 impl Segment {
-    /// A slot retired by an update since RR v6. Real spans contain at least two references.
+    /// A slot retired in RR v6–8. Real spans contain at least two references.
     pub fn retired(&self) -> bool {
         self.span.last == 0
     }
@@ -298,16 +294,12 @@ fn capacity(table: &'static str, used: usize, limit: u64) -> Result<()> {
 
 #[derive(Debug, Default)]
 pub struct GraphBuilder {
-    summaries: Option<incremental::Summaries>,
-    changed_vertices: Vec<VertexId>,
-    // Ordinary builds use RR v4. A patched graph may append vertices outside cell order.
+    // New builds use RR v4. Opened graphs retain their on-disk version.
     format: Option<u32>,
     limits: Limits,
     // Where the tables grow. On the heap without one.
     dir: Option<PathBuf>,
     classes: TagStore,
-    // Assigned in advance when reusing the previous graph's class counts.
-    prepared_groups: Option<Vec<policy_groups::Group>>,
     // Speeds by class, needed only while segments are added.
     potentials: Vec<Speeds>,
     // Tags of nodes whose access depends on the trip, by node ID.
@@ -479,44 +471,21 @@ impl GraphBuilder {
     }
 
     pub fn build(mut self) -> Result<Graph> {
+        self.classes.finish();
+        self.barriers.finish();
+        self.potentials = Vec::new();
+        for v in self.vertices.make_mut() {
+            let set = self.nodes.get(&v.node).copied().unwrap_or_default();
+            v.barrier.copy_from_slice(&set.to_le_bytes()[..3]);
+        }
         let points = &self.points;
         self.segments.make_mut().par_iter_mut().for_each(|s| {
             let start = s.offset as usize;
             s.set_headings(&points[start..=start + (s.span.last - s.span.first) as usize]);
         });
-        self.finish_build(None, &[])
-    }
-
-    fn finish_build(mut self, previous: Option<&Graph>, changed: &[usize]) -> Result<Graph> {
-        self.classes.finish();
-        self.barriers.finish();
-        self.potentials = Vec::new();
-        self.set_barriers(previous, changed)?;
-        let groups = self.prepared_groups.take().unwrap_or_else(|| {
-            policy_groups::group(&self.classes, self.segments.make_mut(), previous)
-        });
-        let (offsets, arcs, edits) = if let Some(old) = previous
-            && let Some(tables) = self.updated_adjacency(old, changed)?
-        {
-            if !tables.2.is_empty() {
-                self.format = Some(storage::INCREMENTAL);
-            }
-            tables
-        } else {
-            let (offsets, arcs) = self.adjacency()?;
-            (offsets, arcs, reconstruct::Edits::default())
-        };
-        // Dense adjacency can be necessary even when the complete recut
-        // list still fits and all speed and geometry deltas are known.
-        let local = previous.filter(|_| changed.len() <= reconstruct::MAX_RECUT_ROWS);
-        let bounds = local
-            .and_then(|old| search::Bounds::updated(old, &self, changed))
-            .unwrap_or_else(|| {
-                if previous.is_some() {
-                    tracing::info!("recomputing speed ceilings and rounding bounds");
-                }
-                search::Bounds::build(&self.segments, &self.classes)
-            });
+        let groups = policy_groups::group(&self.classes, self.segments.make_mut());
+        let (offsets, arcs) = self.adjacency()?;
+        let bounds = search::Bounds::build(&self.segments, &self.classes);
         let mut barrier_use = vec![BarrierUse::default(); self.barriers.len()];
         for (&node, &set) in &self.nodes {
             let used = &mut barrier_use[set as usize - 1];
@@ -528,25 +497,15 @@ impl GraphBuilder {
         }
         let mut graph = Graph {
             barrier_use: barrier_use.into(),
-            node_order: reconstruct::order(
-                &self.vertices,
-                |v| v.node,
-                previous.map(|g| (g.vertices().len(), g.node_order.as_ref())),
-                self.dir.as_deref(),
-            )?,
-            way_order: reconstruct::order(
-                &self.segments,
-                |s| s.span.way,
-                previous.map(|g| (g.segments().len(), g.way_order.as_ref())),
-                self.dir.as_deref(),
-            )?,
+            node_order: order_unless_sorted(&self.vertices, |v| v.node),
+            way_order: order_unless_sorted(&self.segments, |s| s.span.way),
             defaults: Default::default(),
             groups,
             bounds,
             data: self,
             offsets,
             arcs,
-            edits,
+            sparse: None,
             turns: turns::Turns::default(),
             rules: vec![],
             spatial: std::sync::OnceLock::new(),
@@ -555,14 +514,7 @@ impl GraphBuilder {
             repeated_lights: Table::default(),
             cells: None,
         };
-        graph.repeated_lights =
-            if let Some(old) = local.filter(|g| g.by_place && g.index().ids.is_none()) {
-                graph.patch_index(old, changed)?;
-                graph.updated_lights(old, changed)
-            } else {
-                graph.find_repeated_lights()
-            }
-            .into();
+        graph.repeated_lights = graph.find_repeated_lights().into();
         Ok(graph)
     }
 
@@ -630,17 +582,6 @@ fn rows_with<'a, T: Pod>(
     rows: &'a [T],
     order: Option<&'a Table<u32>>,
     wanted: i64,
-    id: impl Fn(&T) -> i64 + Copy + 'a,
-) -> impl Iterator<Item = usize> + 'a {
-    rows_starting_at(rows, order, wanted, id).take_while(move |&i| id(&rows[i]) == wanted)
-}
-
-/// The sorted suffix also lets an update find the next example of a road
-/// class when the way formerly used as its example is removed.
-fn rows_starting_at<'a, T: Pod>(
-    rows: &'a [T],
-    order: Option<&'a Table<u32>>,
-    wanted: i64,
     id: impl Fn(&T) -> i64 + 'a,
 ) -> impl Iterator<Item = usize> + 'a {
     let row = move |k: usize| order.map_or(k, |o| o[k] as usize);
@@ -653,7 +594,9 @@ fn rows_starting_at<'a, T: Pod>(
             high = middle;
         }
     }
-    (low..rows.len()).map(row)
+    (low..rows.len())
+        .map(row)
+        .take_while(move |&i| id(&rows[i]) == wanted)
 }
 
 /// The nodes sharing one set of barrier tags, for coverage reports.
@@ -676,7 +619,7 @@ pub struct Graph {
     data: GraphBuilder,
     offsets: Table<u32>,
     arcs: Table<ArcId>,
-    edits: reconstruct::Edits,
+    sparse: Option<Box<storage::SparseAdjacency>>,
     turns: turns::Turns,
     rules: Vec<Restriction>,
     spatial: std::sync::OnceLock<spatial_index::Index>,
@@ -782,7 +725,7 @@ impl Graph {
             .enumerate()
             .filter(|(_, v)| !v.retired())
     }
-    /// Slots indexed by `SegmentId`, including retired slots in updated graphs.
+    /// Slots indexed by `SegmentId`, including retired slots in RR v6–8.
     /// Use `active_segments` to iterate over roads without losing their IDs.
     pub fn segments(&self) -> &[Segment] {
         &self.data.segments
@@ -794,14 +737,16 @@ impl Graph {
             .filter(|(_, s)| !s.retired())
     }
     pub fn arc_count(&self) -> usize {
-        self.arcs.len().wrapping_add_signed(self.edits.delta)
+        self.sparse
+            .as_ref()
+            .map_or(self.arcs.len(), |rows| rows.arc_count)
     }
     pub fn restrictions(&self) -> &[Restriction] {
         &self.rules
     }
     pub fn outgoing(&self, v: VertexId) -> &[ArcId] {
         let i = v.0 as usize;
-        if let Some(row) = self.edits.get(i) {
+        if let Some(row) = self.sparse.as_ref().and_then(|rows| rows.get(i)) {
             return row;
         }
         &self.arcs[self.offsets[i] as usize..self.offsets[i + 1] as usize]

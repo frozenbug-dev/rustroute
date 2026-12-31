@@ -2,7 +2,9 @@
 
 rustroute keeps a graph in fixed-width tables that are mapped from the graph file, so a graph can be larger than the memory of the machine that serves it. This page records what was measured and where the tables stand. Europe and the whole planet have been built and served on a 61 GiB machine, and served within 6 and 8 GiB.
 
-For the combined routing and tile build, see [planet measurements with streets, indoor layers and replication replay](build-parity.md#planet-with-streets-and-indoor-layers).
+The routing build compresses the temporary rows for the node and way joins and releases consumed files during the merge. The [Romania comparison](build-parity.md) measured the peak size of named files at 599 MB, down from 2,806 MB with the same 64 MiB sort budget. The graph bytes matched.
+
+Routing and tile builds can use the same PBF. Run them one after the other to reuse scratch space. See the [tile build measurements](planet/README.md) for separate disk and memory figures.
 
 ## Europe
 
@@ -39,21 +41,6 @@ What to watch for:
 - **Requests with their own profile, trip context or departure time follow every road**, as before. In Europe they are fast within a city or region and slow beyond about 600 km. A stop that cannot be reached makes them look at a whole continent, which `serve --search-memory-mib` stops: 36 Berlin stops with a trip context ended in `search_too_large` with the server at 14 GiB, and it went on answering. The command line has neither that limit nor a deadline.
 - **Use a fast local disk.** With less memory than the graph file, the first request in an area waits for the disk.
 - **`connected` ignores one-way streets.** A point can snap to a street that belongs to the network but that a car cannot legally leave or reach, which gives `no_path`.
-
-## Incremental updates in Romania
-
-Two synthetic edits were applied separately to the same 339.92 MiB Romania graph on Linux with Btrfs. Way 1760 received a 10 km/h limit in one run. In the other, a new residential road joined an interior node of that way, splitting it. Each update repriced one cell at each of three levels. A separate application of each edit with pyosmium followed by a full build gave identical results for 60 route requests and three matrices per edit with `bench/routing.py`. These are single runs on one machine.
-
-| Edit | Update | Full build from changed PBF | New graph exclusive space | Update peak RSS | Full build peak RSS |
-|---|---:|---:|---:|---:|---:|
-| Speed | 5.09 s | 13.83 s | 4.86 MiB | 1.90 GiB | 1.19 GiB |
-| Road insertion | 5.16 s | 13.73 s | 8.98 MiB | 1.88 GiB | 1.25 GiB |
-
-Exclusive space is the new RR file's unshared extents from `btrfs filesystem du`, excluding the source, journal, temporary tables and metadata. Peak RSS from GNU time includes mapped pages. The scan-based updater reads the compressed PBF for dependencies, joins only changed ways and their affected neighbours, and reconstructs global tables including connectivity, bounds and spatial indexes. Reusing the partition saves pricing work. A disconnected addition or an empty or overfull cell can trigger full repartitioning. Changes to restriction histories or repeated signals can require repricing every cell. Large edits, deletions and changes that shift section offsets can still rewrite most pages. Filesystems without Linux reflinks store full copies.
-
-Replaying the two edits in sequence used about 283 MiB of simultaneously allocated unlinked scratch files per update, sampled from open descriptors on Linux. The kernel charged about 288 and 292 MiB of writes to the two processes. Reserve scratch space separately from the retained graphs.
-
-[Replay local changes](../bench/updates.py) on a dedicated volume to estimate peak and net disk use from sampled free space. Pass the original PBF, matching graph, scratch volume and consecutive numbered change files in order. The benchmark uses a temporary store and reports JSON lines. Free space measurements can miss short spikes or lag delayed allocation. On Linux the script also samples process write counters, resident memory and the allocated blocks of open unlinked files. See [graph updates](serve.md#graph-updates) for storage limits and recovery.
 
 ## Romania route responses
 
@@ -140,7 +127,7 @@ Where it came from:
 
 Cars later gave this sharing up. Turns, traffic lights and the ban on turning back mid-street (see `policies.md`) make the next step depend on the road a car arrives by, so its search holds one label per arc instead of one per vertex. Bucharest–Cluj settles 1.32 M states in 0.79 s and the 60 km route takes 96 ms, while a city route takes 0.75 ms. Bikes and walkers still share labels. The bearings and controls themselves cost no memory: they sit in spare bits of the segment and vertex rows. Leaping over cells has since recovered the time and much more: routes of 500 to 800 km take about 10 ms.
 
-`rustroute validate` reports each table's use against its limit (`capacity`). Germany uses 2.7 % of the shape point table and 0.5 % of the vertex table.
+`reroute validate` reports each table's use against its limit (`capacity`). Germany uses 2.7 % of the shape point table and 0.5 % of the vertex table.
 
 ## Planet
 
@@ -150,9 +137,9 @@ The whole OpenStreetMap planet (96.2 GB PBF of 10 December 2026), built and serv
 |---|---|
 | Time | 1 h 41 min, sort budget 6 GiB |
 | Memory | 29 GiB private at the peak; fits in 40 GiB, of which the kernel can drop the rest |
-| Temporary data written | 1.16 TB |
+| Total temporary writes over the build | 1.16 TB |
 | Graph file | 92.1 GB, of which 14.0 GB are the ways through cells |
-| `rustroute validate` | 27 s, no errors |
+| `reroute validate` | 27 s, no errors |
 
 | Table | Planet | Limit | Used |
 |---|---|---|---|
@@ -184,13 +171,17 @@ What to know:
 
 ## Reproduce
 
+The historical write volume counts data written across all phases. Files from different phases can use the same space. To measure peak disk use, sample free space on a quiet filesystem during a build, including any previous graph still served from that volume.
+
 ```sh
+mkdir -p data/in data/out
+cargo build --release --locked
 curl -fL -o data/in/europe.osm.pbf https://download.geofabrik.de/europe-latest.osm.pbf
 /usr/bin/time -v target/release/reroute build data/in/europe.osm.pbf -o data/out/europe.rr --sort-mib 3072   # needs a few hundred GB of free disk
 python3 bench/routing.py data/out/europe.rr --memory-max 45G --short 16 --long 6 --matrices 1 --load 40 --repeat 2
 
 curl -fL -o data/in/planet.osm.pbf https://planet.openstreetmap.org/pbf/planet-latest.osm.pbf   # a mirror is kinder and faster
-/usr/bin/time -v target/release/reroute build data/in/planet.osm.pbf -o data/out/planet.rr --sort-mib 6144   # needs about 1.5 TB of free disk
+/usr/bin/time -v target/release/reroute build data/in/planet.osm.pbf -o data/out/planet.rr --sort-mib 6144
 python3 bench/routing.py data/out/planet.rr --memory-max 48G --short 20 --matrices 3 --slow-modes-km 9000
 
 curl -fL -o data/in/germany.osm.pbf https://download.geofabrik.de/europe/germany-latest.osm.pbf
@@ -198,122 +189,3 @@ curl -fL -o data/in/germany.osm.pbf https://download.geofabrik.de/europe/germany
 target/release/reroute validate data/out/germany.rr       # includes "capacity"
 target/release/reroute route data/out/germany.rr --from 13.3777,52.5163 --to 11.5755,48.1374 --mode car --connected
 ```
-
-### Indexed source updates
-
-In a second run on the same Romania extract (336,010,569 bytes), the speed edit to way 1760 produced byte-identical RR files with a sequential scan, both index layouts and the shared source store. These are individual warm runs on Linux with Btrfs, using a 256 MiB sort budget. Index size includes the routing rule subset. Temporary writes count compressed sort runs only. The graph update times include validation and publication.
-
-| Source lookup | Index bytes | Index build | Temporary writes | PBF bytes fetched by update | Graph update | Peak RSS |
-|---|---:|---:|---:|---:|---:|---:|
-| Sequential | 0 | — | — | Three passes | 4.95 s | 1.77 GiB |
-| Exact | 59,063,174 | 11.07 s | 55,246,534 | 2,932,181 | 1.72 s | 1.22 GiB |
-| Groups of 16 | 35,507,481 | 10.05 s | 46,531,648 | 7,813,111 | 1.81 s | 1.22 GiB |
-
-The grouped index saved 40% of the exact index size for 90 ms more on this edit. Exact lookup read 25 of 5,822 PBF data blocks. Grouped lookup read 40. These figures count source reads by the process, including any repeated blocks, independently of the OS page cache. Broad edits can touch many more blocks. The replay benchmark includes compact index construction in the first update by default and reports managed index bytes separately. Use `--scan` for the sequential baseline or [prebuild an index](reroute-engine.md) and pass `--index PATH` to measure steady-state updates.
-
-A separate `impact` export for the same edit reached 14 affected IDs and required 46,047 objects per side after expanding all relation members. Limiting member expansion to multipolygon and boundary relations kept all 14 affected IDs and reduced the result to 18 objects per side. Tile consumers should select relation types according to their style. Long-term replication storage remains unmeasured.
-
-With automatic indexing, two consecutive synthetic speed changes on Romania way 1760 took 11.41 s and 1.86 s in one replay. The first update spent 9.57 s building the 35,507,481-byte managed index. The second reused it and read 40 PBF blocks (7,813,111 bytes). These times include graph publication.
-
-## Indexed updates in Europe
-
-Two consecutive synthetic speed changes on Ballards Lane in London (way 74) used the same 35,720,126,217-byte PBF and an existing 32.30 GB RR v4 graph. Each updater ran in a 39 GiB Linux memory cgroup with swap disabled for that scope, a 4 GiB sort budget and a Btrfs store. The managed index took 17 min 29 s to build and occupied 4,634,560,167 bytes (13.0% of the PBF). Each edit fetched 42 of 550,422 source blocks (11,516,272 bytes) after indexing and recut seven roads.
-
-| Edit | Elapsed including publication | New graph exclusive space | Cumulative writes |
-|---|---:|---:|---:|
-| 30 mph to 10 km/h, including indexing | 22 min 20 s | 29.67 GiB | 106.45 GiB |
-| 10 to 20 km/h, reusing the index | 3 min 25 s | 120 KiB | 66.25 GiB |
-
-The initial graph predates ferry support. Its PBF digest matched, but build rules had changed. The first update retained the partition and repriced all cells. The second reused prices outside one dirty cell per level. Treat the first result as a cross-version observation. For production, start with a fresh graph built by the current importer, since updates leave unaffected roads in place.
-
-A 16.761 m car route on the edited way kept identical geometry across all three graphs. The posted limits were 48, 10 and 20 km/h and the durations were 1,588, 7,542 and 3,772 ms. This checks the edited road only. These timings do not establish throughput for real replication batches.
-
-Exclusive graph space comes from Btrfs after each publication. Cumulative writes come from the process filesystem output counters, including scratch. Sampling every two seconds showed about 25 GiB of simultaneous unlinked scratch and up to 6.54 GiB of anonymous memory. Small final revisions still require substantial temporary I/O.
-
-### Updating speed limits in Europe
-
-With [mapped speed-limit updates](reroute-engine.md#updating-speed-limits), replaying the same two London edits from the original graph with the index already available took 48.14 s and 29.71 s including publication. The two revisions used 124 KiB and 120 KiB of exclusive Btrfs space. Process filesystem output counters recorded 21.1 MiB and 31.4 MiB of cumulative writes. Two-second sampling detected no allocated unlinked scratch and peaked at 1.61 GiB of anonymous memory. The memory limit and sort budget were unchanged.
-
-The second edit is the comparable one. Both runs reused the index. It previously took 205.32 s and wrote 66.25 GiB. Route geometry, durations, posted limits and guidance matched the earlier run for both edits. The mapped revisions retained the older base graph’s import diagnostics, including 318,069 conditional objects. The general updater had counted 318,191 under the newer importer. These are single runs on one way. Cache state affects timing and general edits can still need substantial scratch.
-
-On Romania, the second speed edit to way 1760 took 0.407 s with the managed index. The 20 ms sampler in `bench/updates.py` recorded 476 KiB of writes and no allocated unlinked scratch. A fresh Romania build matched the existing graph byte for byte. For the first edit, `bench/routing.py --compare` found no differences in route or matrix answers between the indexed update and the general `--scan` update.
-
-### Mixed and topology-changing updates in Romania
-
-Two disposable Btrfs stores started with the same 356,430,156-byte graph and used the same prebuilt group-16 index. Each applied four consecutive synthetic changes to the Romania extract. The comparison used the release binary from `218f007` and the [updated reconstruction path](reroute-engine.md#mixed-edits-and-changes-to-the-road-network). Elapsed time includes publication. Writes include temporary tables and publication, measured using GNU time filesystem output counters in 512-byte units. They do not measure exclusive space retained by a revision.
-
-| Edit | Previous time | Updated time | Previous writes | Updated writes |
-|---|---:|---:|---:|---:|
-| Change name and speed on way 1760 | 1.86 s | 1.61 s | 181.06 MiB | 14.58 MiB |
-| Add a residential spur at interior node 10699211811 | 1.82 s | 1.56 s | 292.50 MiB | 16.63 MiB |
-| Remove the spur and its new endpoint | 1.78 s | 1.52 s | 292.43 MiB | 16.64 MiB |
-| Delete existing way 1760 | 2.20 s | 2.14 s | 302.68 MiB | 266.21 MiB |
-
-All four graph files matched the previous updater byte for byte. A fresh Romania build also matched the original graph. The route and matrix comparison after adding the spur found zero differing answers. The first three changes retained crossing IDs and affected one cell per level. Deleting the original way shifted arc IDs and required broader repricing. These are single runs on one neighbourhood. Results depend on edit location, cache state and filesystem support for sharing extents.
-
-### Stable arc IDs on the Romania deletion
-
-Replaying the four changes above against `e6a94f9` and the [stable ID updater](serve.md#stable-arc-ids) reduced writes for the final deletion from 266.04 MiB to 30.11 MiB. Elapsed time including publication went from 2.07 s to 1.59 s. Both runs used the same prebuilt index and Btrfs store settings. These are single-run process output counters, including scratch writes.
-
-All 2,025,554 surviving segments kept their slots. The graph contained three retired slots from the four edits. The updater reused cell prices outside one affected cell per level. Filling gaps in the road class table from the tail also avoided rewriting segment rows that previously changed only because their class numbers shifted. The route and matrix benchmark reported zero differing answers against the previous updater after deletion.
-
-### Stable arc IDs on a Europe deletion
-
-The London test deleted Ballards Lane (way 74) from the 32.30 GB Europe graph. The original graph predates ferry support, so a preparatory name and speed edit brought the turn and pricing tables up to date for both runs. That step took 207.06 s and is excluded below. Both release binaries started from separate reflink copies of that same revision, used the prebuilt group-16 index and ran with a 39 GiB memory limit, swap disabled and a 4 GiB sort budget. Each read 42 PBF blocks and recut seven roads.
-
-| Updater | Time including publication | Cumulative writes | Exclusive revision space | Surviving segments renumbered |
-|---|---:|---:|---:|---:|
-| Previous, `e6a94f9` | 218.92 s | 26.39 GiB | 12.04 GiB | 133,089,627 |
-| Stable IDs, `cfe8ca1` | 220.84 s | 25.94 GiB | 11.62 GiB | 0 |
-
-All 185,940,898 surviving segment slots kept their way ID and starting reference index. Three slots on way 74 and one on neighbouring way 1355414952 retired. One surviving span changed its end. Both updaters produced the same ordered active spans, endpoint IDs, lengths and potential speeds. The Europe benchmark with load testing disabled and one repeat returned identical results for 318 route requests (284 successful) and 12 matrices. Both versions routed the original London test points around the deletion in 75.116 m and 11.488 s.
-
-Preserving arc IDs alone gave little storage benefit on this edit. Removing two vertices changed endpoint IDs on 133,090,288 surviving segments, even though no surviving class or policy group number changed. The repeated traffic signal table lost one entry, triggering full cell repricing despite unchanged turn restrictions and only one affected cell per level. Times are single runs. Writes use GNU time filesystem output counters, including temporary writes. Exclusive revision space comes from Btrfs.
-
-### Stable vertices and local cell pricing
-
-The Ballards Lane deletion above was repeated with [stable vertex IDs](serve.md#stable-arc-ids) and [local signal and turn updates](reroute-engine.md#mixed-edits-and-changes-to-the-road-network). This run used the same source, preparatory edit, index, Btrfs settings and 39 GiB memory limit. The earlier stable-arc run provides the baseline. Each measurement covers one update and publication, excluding preparation.
-
-| Europe deletion | Stable arcs only | Stable vertices and local pricing |
-|---|---:|---:|
-| Elapsed | 220.84 s | 157.21 s |
-| Cumulative writes | 25.94 GiB | 3.12 GiB |
-| Exclusive revision space | 11.62 GiB | 2.55 GiB |
-| Surviving segments with changed endpoint IDs | 133,090,288 | 1 |
-
-All 145,671,255 surviving vertex IDs and 185,940,898 surviving segment IDs stayed in place. Two vertices and four segments retired. One remaining span extended to a different endpoint. Removing one repeated signal required pricing just one cell at each of four levels. The turn rules stayed unchanged. All 318 route results and 12 matrices matched the previous run. The London detour matched down to the trace and snap IDs. That version still rebuilt adjacency, lookup and connectivity tables.
-
-Two successive synthetic deletions of real Romanian turn relations compared the previous full pricing pass with local pricing. Both resulting RR files matched byte for byte. Removing relation 28772 inside one cell took 1.48 s and wrote 10.61 MiB, down from 1.97 s and 47.84 MiB. Removing relation 29650 across two finest cells took 1.65 s and wrote 68.60 MiB, previously 1.97 s and 68.64 MiB. In the latter case the updater reconstructed crossing tables and reused unaffected prices. The write figures include temporary tables. The Romania build was also byte-identical to the existing graph and the routing comparison found no differences.
-
-### Reusing derived tables in Europe
-
-The same Ballards Lane deletion used the prebuilt Europe index, a 4 GiB sort budget and a 39 GiB memory limit with swap disabled. Each column represents one timed update including publication. The baseline is the stable-vertex run above. GNU time counts filesystem outputs including scratch files. Btrfs reports the space exclusive to the new revision. Both graph files have a logical size of 30.08 GiB.
-
-| Metric | Stable vertices | Reused tables |
-|---|---:|---:|
-| Elapsed | 157.21 s | 141.38 s |
-| Cumulative writes | 3.12 GiB | 598.68 MiB |
-| Exclusive revision space | 2.55 GiB | 544 KiB |
-| Peak process RSS | 49.96 GiB | 55.11 GiB |
-
-The base adjacency offsets, arcs and both OSM lookup sections kept their positions, sizes and checksums. The replacement adjacency section used 72 bytes. All three modes reused connectivity labels. Every surviving vertex and segment kept its ID. All 318 route results and 12 matrices matched. The London detour differed only in the reported graph format. Peak process RSS includes mapped pages and can count shared pages multiple times. It rose in this run even though the same cgroup memory limit held. The storage savings depend on reflinks and the layout of the particular edit.
-
-### Local verification of routing updates
-
-A graph store published with a replication source keeps a [disposable summary](reroute-engine.md#graph-publication) for each revision. Budget 16 bytes per road class including the reserved slot, four bytes per finest cell and four bytes per active junction with a barrier tag set, plus a small header. The 92,166,732,036-byte planet graph used 519,084,436 bytes for this cache. On Btrfs, after the first partial minute the new summary had 5.01 MiB of exclusive extents and the new graph had 2.96 GiB. Logical store limits still count the full files.
-
-The [planet replay](build-parity.md#planet-routing-updates) used a shared OSM store and kept the graph and scratch files on one Btrfs volume. Plan for larger temporary files when a new crossing shifts the packed cell price tables or when new OSM IDs sort early in the node and way indexes. Reflinks let the writer share aligned, shifted runs directly with the scratch file. Repacking the suffix still takes space and time. The graph updater also processes summary rows, interned tag dictionaries, the rule context and the cumulative edit fingerprint on each mixed update.
-
-For the Romania regression check, the previous and updated binaries built byte-identical graphs from the same PBF with a 512 MiB sort budget. Fresh builds took 14.84 s and 14.30 s respectively. The warm server comparison with `bench/routing.py --short 10 --long 4 --load 50 --matrices 2 --repeat 2` found no differences in route or matrix answers across the three modes.
-
-### Live replication in batches
-
-The [two 15-minute planet windows](build-parity.md#fifteen-minute-planet-replication) used the same original graph and tile format. At publication, Btrfs reported 16.69 GiB and 15.40 GiB of exclusive graph extents respectively, plus 6.63 MiB and 6.53 MiB for their update summaries. These are incremental extents while the previous revision is retained. They exclude temporary tables. The graph processes had 39.67 GiB and 38.38 GiB peak RSS, which includes shared and multiply mapped pages. GNU time reported filesystem input of 232.68 GiB and 104.57 GiB and output of 19.67 GiB and 16.09 GiB for routing alone. A first pass over the packed road data or a full mode rebuild can dominate the cost of a small compressed download.
-
-Keep the served MBTiles file on a filesystem that supports reflinks if using the [live publisher](reroute-engine.md#publish-every-15-minutes). The previous file and a private staging file each have the full logical length. They share unchanged extents. Allow extra space for SQLite's rollback journal, changed pages, and any old revisions pinned by readers. A rendering hook that restarts a single container can interrupt requests briefly.
-
-For the second window the 282.25 GB archive used 113.36 MB of exclusive extents with the previous copy still retained. Sampling the SQLite journal every 250 ms observed a high of 109.93 MB. This can miss shorter peaks and excludes other scratch files. The archive included two small audit tables that recorded changed tile addresses and contributor keys for comparison.
-
-The [eight-window parallel replay](build-parity.md#eight-consecutive-windows-with-parallel-updates) used a shared 39 GiB publisher scope with swap disabled. This limit included filesystem cache and excluded the serving processes. The scope reached its limit. Sampling every 500 ms observed up to 11.60 GiB of anonymous memory and a 123.08 MiB SQLite journal. Sampling began during the first batch and can miss peaks. Individual peak RSS figures of 40.37 GiB for routing and 1.97 GiB for tiles include mapped pages and should not be added together. Pass `--serial` to the publisher to avoid overlapping the two commands on a smaller machine.
-
-With the preceding graph still retained, Btrfs reported 17.63 GiB of exclusive extents for the final 92.18 GB graph and 6.56 MiB for its summary. The final 282.29 GB MBTiles archive had 368.55 MiB of exclusive extents with the first hour's archive retained. The latter figure covers four updates. These measurements exclude scratch space and older revisions pinned by readers.

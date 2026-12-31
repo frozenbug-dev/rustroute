@@ -6,7 +6,7 @@ use crate::tags::TagStore;
 
 /// A short segment may cost less than the straight-line estimate after rounding.
 /// Store just the sum of those deficits per mode, shared by every policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Bounds {
     top_kph: u8,
     deficit_mm: u64,
@@ -20,95 +20,6 @@ pub(crate) struct Bounds {
 const SCALE_PERCENT: u64 = 98;
 
 impl Bounds {
-    fn deficit(self, s: &crate::Segment, speed: u8, bias: f64) -> u64 {
-        // Each shape piece lost at most half a millimetre. Allow a full mm.
-        let length = u64::from(s.length_mm);
-        let upper = (length + u64::from(s.span.last - s.span.first)) * SCALE_PERCENT;
-        let min_ms = length * 36 / (10 * u64::from(speed));
-        let weight = (min_ms as f64 * bias) as u64;
-        let deficit = |least: u64, top_kph: u8| {
-            let paid = least * u64::from(top_kph) * 1000 / 36;
-            upper.saturating_sub(paid).div_ceil(100)
-        };
-        deficit(weight, self.top_kph).max(deficit(min_ms, self.ferry_kph))
-    }
-
-    /// The rounding sum is additive while the global speed ceilings stay fixed.
-    /// A change to a possible maximum needs the full reduction over the graph.
-    pub(crate) fn changed_road(mut self, s: &crate::Segment, new: crate::Speeds) -> Option<Self> {
-        let car = crate::Mode::Car as usize;
-        let speed = |v: crate::Speeds| v[0][car].max(v[1][car]).max(GRANTED_KPH[car]);
-        let (old, new) = (speed(s.speeds), speed(new));
-        if old == new {
-            return Some(self);
-        }
-        if old >= self.top_kph
-            || new > self.top_kph
-            || old >= self.ferry_kph
-            || new > self.ferry_kph
-        {
-            return None;
-        }
-        self.deficit_mm = self
-            .deficit_mm
-            .checked_sub(self.deficit(s, old, 1.))?
-            .checked_add(self.deficit(s, new, 1.))?;
-        Some(self)
-    }
-
-    /// The rounding allowance is additive. If a changed road sets a new
-    /// ceiling or might have been its last witness, rebuild the allowance.
-    pub(crate) fn updated(
-        old: &Graph,
-        new: &crate::GraphBuilder,
-        changed: &[usize],
-    ) -> Option<[Self; 3]> {
-        let mut bounds = old.bounds;
-        let mut top = [GRANTED_KPH; 2];
-        let mut ferry = top;
-        for (k, data) in [&old.data, new].into_iter().enumerate() {
-            for s in changed.iter().filter_map(|&i| data.segments.get(i)) {
-                let (potential, bias) =
-                    data.classes
-                        .get(s.class)
-                        .map_or(([[0; 3]; 2], [1.; 3]), |facts| {
-                            let pairs = access::pairs(facts);
-                            let tags = Tags(&pairs);
-                            (
-                                tags.potential().unwrap_or_default(),
-                                if tags.ferry() {
-                                    access::MODES.map(|mode| tags.ferry_bias(mode))
-                                } else {
-                                    [1.; 3]
-                                },
-                            )
-                        });
-                for (m, b) in bounds.iter_mut().enumerate() {
-                    let speed = s.speeds[0][m]
-                        .max(s.speeds[1][m])
-                        .max(potential[0][m])
-                        .max(potential[1][m]);
-                    ferry[k][m] = ferry[k][m].max(speed);
-                    top[k][m] = top[k][m].max((f64::from(speed) / bias[m]).round() as u8);
-                    let cost = b.deficit(s, speed.max(GRANTED_KPH[m]), bias[m]);
-                    b.deficit_mm = if k == 0 {
-                        b.deficit_mm.checked_sub(cost)?
-                    } else {
-                        b.deficit_mm.checked_add(cost)?
-                    };
-                }
-            }
-        }
-        let stable = |[before, after]: [[u8; 3]; 2], m: usize, limit: u8| {
-            after[m] <= limit && (before[m] < limit || after[m] == limit)
-        };
-        bounds
-            .iter()
-            .enumerate()
-            .all(|(m, b)| stable(top, m, b.top_kph) && stable(ferry, m, b.ferry_kph))
-            .then_some(bounds)
-    }
-
     pub(crate) fn build(segments: &[crate::Segment], classes: &TagStore) -> [Self; 3] {
         // Speed rows are fixed when the graph is built, but policies read speeds from the tags
         // with the current rules. Take the faster of both, so a graph built before a speed was
@@ -154,8 +65,18 @@ impl Bounds {
             }
         }
         for s in segments {
+            // Each shape piece lost at most half a millimetre. Allow a full mm.
+            let length = u64::from(s.length_mm);
+            let upper = (length + u64::from(s.span.last - s.span.first)) * SCALE_PERCENT;
             for (m, b) in bounds.iter_mut().enumerate() {
-                b.deficit_mm += b.deficit(s, fastest(s, m).max(GRANTED_KPH[m]), bias(s, m));
+                let speed = fastest(s, m).max(GRANTED_KPH[m]);
+                let min_ms = length * 36 / (10 * u64::from(speed));
+                let weight = (min_ms as f64 * bias(s, m)) as u64;
+                let deficit = |least: u64, top_kph: u8| {
+                    let paid = least * u64::from(top_kph) * 1000 / 36;
+                    upper.saturating_sub(paid).div_ceil(100)
+                };
+                b.deficit_mm += deficit(weight, b.top_kph).max(deficit(min_ms, b.ferry_kph));
             }
         }
         bounds

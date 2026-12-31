@@ -217,57 +217,6 @@ impl Index {
     }
 }
 
-impl Graph {
-    /// Segment slots survive a local splice. Replace the boxes on each
-    /// changed leaf's path to the root, including any newly appended levels.
-    pub(super) fn patch_index(&mut self, old: &Self, changed: &[usize]) -> Result<()> {
-        let mut touched = changed.to_vec();
-        let mut count = self.segments().len();
-        let mut levels: Vec<Table<Bounds>> = Vec::new();
-        loop {
-            let n = count.div_ceil(FANOUT);
-            let prev = old.index().levels.get(levels.len());
-            let mut rows = if let Some(mapped) =
-                prev.filter(|v| v.len() == n).and_then(Table::share_mapping)
-            {
-                mapped
-            } else {
-                let mut rows = Table::new_in(self.data.dir.as_deref())?;
-                if let Some(v) = prev {
-                    rows.copy_prefix(v)?;
-                }
-                touched.extend((rows.len()..n).map(|i| i * FANOUT));
-                rows.extend(&vec![Bounds::zeroed(); n - rows.len()])?;
-                rows
-            };
-            for i in &mut touched {
-                *i /= FANOUT;
-            }
-            touched.sort_unstable();
-            touched.dedup();
-            for &i in &touched {
-                let bounds = (i * FANOUT..((i + 1) * FANOUT).min(count))
-                    .map(|j| {
-                        levels.last().map_or_else(
-                            || Bounds::shape(self.shape(SegmentId(j as u32))),
-                            |children| children[j],
-                        )
-                    })
-                    .reduce(Bounds::union)
-                    .unwrap();
-                rows.edit_range(i..i + 1)?[0] = bounds;
-            }
-            levels.push(rows);
-            if n <= FANOUT {
-                break;
-            }
-            count = n;
-        }
-        self.spatial = Index { ids: None, levels }.into();
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crate::{ALL, Coord, GraphBuilder, Mode, SegmentId, Span};

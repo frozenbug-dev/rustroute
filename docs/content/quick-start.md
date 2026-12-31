@@ -66,7 +66,7 @@ A selection of [response fields](/reference#route-fields) for this walk shows ab
 
 ## See the route on a map (optional)
 
-In the second terminal, start the viewer on the router's Docker network using a hosted base map. The viewer is a separate image. If you cannot pull it, run `docker build -t quay.io/frozenbug/reroute-viewer ./viewer` from the [matching checkout](/cli#matching-source-checkout) first.
+In the second terminal, start the viewer on the router's Docker network using a hosted base map. The viewer is a separate image. If you cannot pull it, run `docker build -t quay.io/frozenbug/reroute-viewer ./viewer` from the [source checkout](/cli#source-checkout) first.
 
 ```sh
 docker run --rm --network container:monaco-router \
@@ -79,4 +79,4 @@ Open [the Monaco walk](http://localhost:8090/?graph=monaco&mode=walk&a=7.4212,43
 
 ## Where to go next
 
-Reuse the graph from [step 3](#3-start-the-server) to [try a custom profile](/customize), [serve your own region](/serve) with another extract or [keep routing and tiles in sync](/replication) with a matching OSM feed.
+Try a [custom profile](/customize) on the Monaco graph or [serve your own region](/serve). You can also use the same PBF to [build separate base, indoor and streets archives](/tiles/formats#three-independent-files).

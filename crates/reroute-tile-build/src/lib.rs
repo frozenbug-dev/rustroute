@@ -31,22 +31,6 @@ struct Cli {
 pub enum Command {
     /// Build a tile archive from an OSM PBF extract, using the Shortbread profile.
     Build(Box<BuildArgs>),
-    /// Create or incrementally refresh an indexed .mbtiles archive from a complete PBF.
-    Update {
-        #[command(flatten)]
-        args: Box<BuildArgs>,
-        /// All .osc or .osc.gz files since --osm, repeated in chronological order.
-        #[arg(long)]
-        changes: Vec<PathBuf>,
-        /// Shared OSM index for selective basemap updates. Supply on the first run and each refresh.
-        #[arg(long)]
-        index: Option<PathBuf>,
-        /// Read cumulative changes from a retained source revision.
-        #[arg(long, requires_all=["sequence","index"],conflicts_with="changes")]
-        source_store: Option<PathBuf>,
-        #[arg(long, requires = "source_store")]
-        sequence: Option<u64>,
-    },
     /// Decode every tile of a .pmtiles or .mbtiles archive (MLT or MVT) and print statistics.
     Inspect {
         /// Archive to inspect.
@@ -77,7 +61,7 @@ pub enum Command {
     "natural_earth", "land_cover", "timezones", "importance",
 ]))]
 pub struct BuildArgs {
-    /// Input PBF, ingested source directory or packed objects for indexed refreshes.
+    /// Input OSM PBF file.
     #[arg(long)]
     osm: PathBuf,
     /// Output archive: .pmtiles (one static file) or .mbtiles (SQLite).
@@ -123,11 +107,14 @@ pub struct BuildArgs {
     #[arg(long, value_parser = parse_bounds)]
     bounds: Option<[f64; 4]>,
     /// Directory for temporary data: the build works in `rustile-<output name>` inside it
-    /// (default: `<output>.tmp`), which is deleted after a successful build. Rendered
-    /// features are checkpointed there; rerunning a failed build with the same inputs resumes
-    /// from them.
+    /// (default: `<output>.tmp`), which is deleted after a successful build.
     #[arg(long)]
     tmp_dir: Option<PathBuf>,
+    /// Keep a full copy of the sorted runs until the archive is complete, so a failed
+    /// encode can resume. Uses more disk. `MBTiles` frees runs as it writes by default.
+    /// `PMTiles` automatically checkpoints after a minute of rendering. Requires spill.
+    #[arg(long)]
+    keep_checkpoint: bool,
     /// How rendered features are sorted on disk.
     #[arg(long, value_enum, default_value_t = Store::Spill)]
     store: Store,
@@ -268,12 +255,7 @@ fn read_importance(path: &Path) -> anyhow::Result<Importance> {
     Ok(importance)
 }
 
-fn build(
-    args: BuildArgs,
-    update: Option<reroute_tile_osm::Changes>,
-    reader: Option<reroute_osm::Reader>,
-    index: Option<PathBuf>,
-) -> anyhow::Result<()> {
+fn build(args: BuildArgs) -> anyhow::Result<()> {
     let BuildArgs {
         osm,
         output,
@@ -290,6 +272,7 @@ fn build(
         simplified_water_polygons,
         bounds,
         tmp_dir,
+        keep_checkpoint,
         store,
         sort_budget,
         progress,
@@ -307,24 +290,25 @@ fn build(
     } else {
         Layers::Basemap { streets, indoor }
     };
-    let default_max_zoom = layers.default_max_zoom();
+    let default_max_zoom = if layers.streets() {
+        streets::ZOOM
+    } else if layers.indoor() {
+        reroute_tile_shortbread::INDOOR_ZOOM
+    } else {
+        14
+    };
     progress::set_interval(progress);
     let sort_budget = sort_budget.map_or_else(
         || {
             // A missing input is reported by the build itself.
-            let input =
-                std::fs::metadata(reroute_osm::Index::data_path(&osm)).map_or(0, |m| m.len());
+            let input = std::fs::metadata(&osm).map_or(0, |m| m.len());
             let budget = default_sort_budget(input, physical_memory());
             tracing::info!(mib = budget >> 20, "sort budget");
             budget
         },
         |mib| mib << 20,
     );
-    let incremental = update.is_some();
     let config = pipeline::BuildConfig {
-        changes: update.unwrap_or_default(),
-        reader,
-        index,
         osm,
         output,
         format: tile_format(format, mlt_target),
@@ -340,6 +324,7 @@ fn build(
         simplified_water_polygons,
         bounds,
         tmp_dir,
+        keep_checkpoint,
         store: match store {
             Store::Spill => Backend::Spill {
                 budget: sort_budget,
@@ -369,47 +354,15 @@ fn build(
         standalone: layers.standalone(),
     };
     if no_merge {
-        render(&pipeline::NoMerge(profile), &config, incremental)
+        pipeline::build(&pipeline::NoMerge(profile), &config)
     } else {
-        render(&profile, &config, incremental)
-    }
-}
-
-fn render(
-    profile: &impl reroute_tile_core::Profile,
-    config: &pipeline::BuildConfig,
-    incremental: bool,
-) -> anyhow::Result<()> {
-    if incremental {
-        pipeline::update(profile, config)
-    } else {
-        pipeline::build(profile, config)
+        pipeline::build(&profile, &config)
     }
 }
 
 pub fn run(command: Command) -> anyhow::Result<()> {
     match command {
-        Command::Build(args) => build(*args, None, None, None),
-        Command::Update {
-            args,
-            changes,
-            index,
-            source_store,
-            sequence,
-        } => {
-            let reader =
-                if let (Some(store), Some(seq), Some(path)) = (source_store, sequence, &index) {
-                    let source = reroute_osm::Index::open(&args.osm, path)?;
-                    Some(reroute_osm::Store::reader(&store, &source, seq)?)
-                } else {
-                    None
-                };
-            let mut overlay = reroute_tile_osm::Changes::default();
-            for path in changes {
-                overlay.merge(reroute_tile_osm::Changes::read(&path)?);
-            }
-            build(*args, Some(overlay), reader, index)
-        }
+        Command::Build(args) => build(*args),
         Command::Diff { a, b, zoom } => {
             let report = diff::diff(&a, &b, zoom)?;
             // Stdout is the command's output.

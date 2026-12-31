@@ -1,6 +1,6 @@
-//! `rustroute serve`: a bounded HTTP JSON service over one graph, on axum and tokio.
+//! `reroute serve`: a bounded HTTP JSON service over one graph, on axum and tokio.
 //!
-//! Each request pins one immutable graph revision. Searches are CPU-bound, so they run on
+//! One graph is shared read-only by every request. Searches are CPU-bound, so they run on
 //! tokio's blocking pool, at most `--workers` at a time. Every request is admitted against a
 //! fixed capacity (`--workers` plus `--queue`); past it the server answers 503 at once instead
 //! of letting latency grow. Every search runs under a deadline. A live store, if given, is
@@ -14,7 +14,7 @@ use super::{
     predict::{Sources, TypicalFlag},
     write_json,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::{
     extract::{Request, State},
     http::{HeaderValue, Method, StatusCode, header},
@@ -47,13 +47,8 @@ const API_KEY_ENV: &str = "RUSTROUTE_API_KEY";
 
 #[derive(Args)]
 pub(super) struct ServeArgs {
-    /// A graph file, or a revision directory with --graph-store.
+    /// Path to a routing graph (.rr).
     graph: PathBuf,
-    /// Follow the CURRENT manifest in the graph directory.
-    #[arg(long)]
-    graph_store: bool,
-    #[arg(long, default_value_t = 1000)]
-    graph_refresh_ms: u64,
     /// Address to listen on. Port 0 picks a free port; the bound address is printed.
     #[arg(long, default_value = "127.0.0.1:8091")]
     listen: String,
@@ -91,11 +86,11 @@ pub(super) struct ServeArgs {
 
 type Policies<'g> = [Policy<'g>; 3];
 
-// Policies borrow mapped tables. The owner must outlive all three, even when a search
-// finishes after the HTTP connection or another graph becomes current.
+// Policies borrow the graph's mapped tables. A search that outlives its HTTP connection
+// must retain those tables and the live data it started with.
 self_cell::self_cell! {
     struct Prepared {
-        owner: Arc<crate::store::Revision>,
+        owner: Arc<Graph>,
         #[covariant]
         dependent: Policies,
     }
@@ -107,12 +102,10 @@ pub(super) struct Prebuilt {
 }
 
 impl Prebuilt {
-    fn build(revision: Arc<crate::store::Revision>, live: Option<Arc<Live>>) -> Result<Self> {
-        let prepared = Prepared::try_new(revision, |r| -> Result<_> {
+    fn build(graph: Arc<Graph>, live: Option<Arc<Live>>) -> Result<Self> {
+        let prepared = Prepared::try_new(graph, |graph| -> Result<_> {
             let policy = |mode| -> Result<_> {
-                let p = r
-                    .graph
-                    .policy(&Profile::new(mode), &TripContext::default())?;
+                let p = graph.policy(&Profile::new(mode), &TripContext::default())?;
                 Ok(match &live {
                     Some(l) => p.with_live(Arc::clone(l)),
                     None => p,
@@ -123,12 +116,8 @@ impl Prebuilt {
         Ok(Self { live, prepared })
     }
 
-    fn revision(&self) -> &Arc<crate::store::Revision> {
+    fn graph(&self) -> &Arc<Graph> {
         self.prepared.borrow_owner()
-    }
-
-    fn graph(&self) -> &Graph {
-        &self.revision().graph
     }
 
     fn sources(&self, state: &AppState) -> Sources {
@@ -148,15 +137,7 @@ impl Prebuilt {
     }
 }
 
-#[derive(Default)]
-struct Reload {
-    desired: Option<u64>,
-    error: Option<String>,
-    retired: std::sync::Weak<crate::store::Revision>,
-}
-
 struct AppState {
-    reload: Mutex<Reload>,
     /// The graph file's stem, e.g. `romania` for `romania.rr`, so clients can tell servers apart.
     name: String,
     store: Option<Store>,
@@ -219,7 +200,7 @@ fn refresh(state: &AppState) -> Result<()> {
     if unchanged {
         return Ok(());
     }
-    let next = Prebuilt::build(Arc::clone(current.revision()), live.map(Arc::new))?;
+    let next = Prebuilt::build(Arc::clone(current.graph()), live.map(Arc::new))?;
     let revision = next.live.as_ref().map(|l| l.report().revision);
     let previous = std::mem::replace(
         &mut *state.prebuilt.write().expect("prebuilt lock"),
@@ -238,93 +219,28 @@ pub(super) fn run(args: &ServeArgs) -> Result<()> {
         .block_on(serve(args))
 }
 
-/// The `OpenAPI` document of the server, for `rustroute openapi`.
+/// The `OpenAPI` document of the server, for `reroute openapi`.
 pub(super) fn openapi() -> utoipa::openapi::OpenApi {
     api::router().1
 }
 
-fn prepare(revision: crate::store::Revision, store: Option<&Store>) -> Result<Prebuilt> {
-    let graph = &revision.graph;
+async fn serve(args: &ServeArgs) -> Result<()> {
+    let graph =
+        Graph::open(&args.graph).with_context(|| format!("opening {}", args.graph.display()))?;
+    let store = args.live.as_deref().map(Store::open).transpose()?;
     let live = store
-        .map(|s| compile(graph, s))
+        .as_ref()
+        .map(|s| compile(&graph, s))
         .transpose()?
         .flatten()
         .map(Arc::new);
+    // Warm up snapping before accepting the first request.
     let _ = graph.snap(
         reroute_route_core::Coord::from_degrees(0., 0.),
         Mode::Car,
         0.,
     );
-    Prebuilt::build(Arc::new(revision), live)
-}
-
-fn reload(state: &AppState, dir: &std::path::Path) -> Result<()> {
-    let manifest = crate::store::current(dir)?;
-    {
-        let mut status = state.reload.lock().expect("reload lock");
-        status.desired = Some(manifest.number);
-        // Keep at most two graph generations resident, even if a slow client holds a body open.
-        if status.retired.strong_count() > 0 {
-            return Ok(());
-        }
-    }
-    if state.pin().revision().number == manifest.number {
-        return Ok(());
-    }
-    let revision = manifest.open(dir)?;
-    let _writing = state.live_writes.lock().expect("live write lock");
-    let next = prepare(revision, state.store.as_ref())?;
-    let latest = state
-        .store
-        .as_ref()
-        .map(Store::current)
-        .transpose()?
-        .flatten();
-    if latest == next.live.as_ref().map(|l| l.report().revision)
-        && crate::store::current(dir)?.number == manifest.number
-    {
-        let previous = std::mem::replace(
-            &mut *state.prebuilt.write().expect("prebuilt lock"),
-            Arc::new(next),
-        );
-        state.reload.lock().expect("reload lock").retired = Arc::downgrade(previous.revision());
-        tracing::info!(
-            revision = manifest.number,
-            previous = previous.revision().number,
-            "graph reloaded"
-        );
-    }
-    Ok(())
-}
-
-fn watch(state: Arc<AppState>, dir: PathBuf, every: Duration) {
-    tokio::spawn(async move {
-        while !state.draining.load(Ordering::SeqCst) {
-            tokio::time::sleep(every).await;
-            let state = Arc::clone(&state);
-            let dir = dir.clone();
-            if let Err(e) = tokio::task::spawn_blocking(move || {
-                let error = reload(&state, &dir).err().map(|e| format!("{e:#}"));
-                let mut status = state.reload.lock().expect("reload lock");
-                if error != status.error
-                    && let Some(message) = &error
-                {
-                    tracing::warn!(message, "keeping the last graph");
-                }
-                status.error = error;
-            })
-            .await
-            {
-                tracing::warn!("graph reload failed: {e}");
-            }
-        }
-    });
-}
-
-async fn serve(args: &ServeArgs) -> Result<()> {
-    let revision = crate::store::Revision::start(&args.graph, args.graph_store)?;
-    let store = args.live.as_deref().map(Store::open).transpose()?;
-    let initial = prepare(revision, store.as_ref())?;
+    let initial = Prebuilt::build(Arc::new(graph), live)?;
     let api_key = std::env::var(API_KEY_ENV).ok().filter(|k| !k.is_empty());
     match &api_key {
         Some(k) if k.len() < 16 => {
@@ -338,7 +254,6 @@ async fn serve(args: &ServeArgs) -> Result<()> {
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, usize::from))
         .max(1);
     let state = Arc::new(AppState {
-        reload: Mutex::default(),
         name: args
             .graph
             .file_stem()
@@ -363,13 +278,6 @@ async fn serve(args: &ServeArgs) -> Result<()> {
         live_writes: Mutex::new(()),
     });
 
-    if args.graph_store {
-        watch(
-            Arc::clone(&state),
-            args.graph.clone(),
-            Duration::from_millis(args.graph_refresh_ms.max(10)),
-        );
-    }
     if state.store.is_some() {
         let state = Arc::clone(&state);
         let every = Duration::from_millis(args.live_refresh_ms.max(10));
@@ -474,21 +382,9 @@ async fn admit(State(state): State<Arc<AppState>>, mut request: Request, next: N
         api::ApiError::overloaded().into_response()
     } else {
         let _slot = Admitted(Arc::clone(&state));
-        let snapshot = state.pin();
-        let number = snapshot.revision().number;
-        request.extensions_mut().insert(snapshot);
-        let mut response = next.run(request).await;
-        if method == Method::GET || matches!(path.as_str(), "/route" | "/matrix" | "/trip") {
-            response
-                .headers_mut()
-                .insert("x-graph-revision", number.into());
-        }
-        response
+        request.extensions_mut().insert(state.pin());
+        next.run(request).await
     };
-    response.headers_mut().insert(
-        header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static("X-Graph-Revision"),
-    );
     response.headers_mut().insert(
         header::ACCESS_CONTROL_ALLOW_ORIGIN,
         HeaderValue::from_static("*"),

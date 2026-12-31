@@ -509,83 +509,6 @@ impl Graph {
         arcs
     }
 
-    /// A changed road can be anywhere between two lights. Include the first
-    /// light downstream on both sides of the edit, even if the road itself
-    /// ends at an unlit junction. Unchanged lights keep their sorted slots.
-    pub(super) fn updated_lights(&self, old: &Graph, changed: &[usize]) -> Vec<ArcId> {
-        let mut targets = Vec::new();
-        for &i in changed {
-            for reverse in [false, true] {
-                let arc = SegmentId(i as u32).arc(reverse);
-                targets.push(arc);
-                for graph in [old, self] {
-                    if graph.segments().get(i).is_some_and(|s| !s.retired()) && graph.drivable(arc)
-                    {
-                        targets.extend(graph.next_lights(arc));
-                    }
-                }
-            }
-        }
-        targets.sort_unstable();
-        targets.dedup();
-        let mut retained = &old.repeated_lights[..];
-        let mut updated = Vec::with_capacity(retained.len());
-        for target in targets {
-            let n = retained.partition_point(|&arc| arc < target);
-            updated.extend_from_slice(&retained[..n]);
-            retained = &retained[n..];
-            if retained.first() == Some(&target) {
-                retained = &retained[1..];
-            }
-            if !self.segment(target).retired()
-                && self.drivable(target)
-                && self.faces(target, access::LIGHT)
-                && self.has_previous_light(target)
-            {
-                updated.push(target);
-            }
-        }
-        updated.extend_from_slice(retained);
-        updated
-    }
-
-    /// Search incoming roads, including one-way arrivals. The distance
-    /// between the signals includes the target arc and excludes the arc
-    /// arriving at the earlier signal, just as in `next_lights`.
-    fn has_previous_light(&self, target: ArcId) -> bool {
-        let mut reached: Vec<(ArcId, u32)> = Vec::new();
-        let mut open = vec![(target, 0u32)];
-        while let Some((arc, distance)) = open.pop() {
-            let segment = self.segment(arc);
-            let distance = segment.length_mm.saturating_add(distance);
-            if distance > SAME_LIGHT_MM {
-                continue;
-            }
-            let tail = segment.ends(arc.reverse()).0;
-            for id in self.incident(tail) {
-                if id == arc.segment() {
-                    continue;
-                }
-                for reverse in [false, true] {
-                    let prev = id.arc(reverse);
-                    if self.segment(prev).ends(reverse).1 != tail || !self.drivable(prev) {
-                        continue;
-                    }
-                    if self.faces(prev, access::LIGHT) {
-                        return true;
-                    }
-                    match reached.iter_mut().find(|(a, _)| *a == prev) {
-                        Some((_, best)) if *best <= distance => continue,
-                        Some((_, best)) => *best = distance,
-                        None => reached.push((prev, distance)),
-                    }
-                    open.push((prev, distance));
-                }
-            }
-        }
-        false
-    }
-
     /// The arcs ending at the first light on each way on from the light at the end of `light`,
     /// within [`SAME_LIGHT_MM`].
     fn next_lights(&self, light: ArcId) -> Vec<ArcId> {
@@ -1043,7 +966,7 @@ impl Policy<'_> {
         v.pass & self.mode.bit() != 0 || self.barriers[v.barrier() as usize]
     }
 
-    pub(super) fn turns(&self) -> &Turns {
+    fn turns(&self) -> &Turns {
         self.turns.as_ref().unwrap_or(&self.graph.turns)
     }
 
@@ -1291,108 +1214,5 @@ impl Policy<'_> {
                 .unwrap_or_default(),
             wet: self.live.as_ref().is_some_and(|l| l.is_wet(arc.segment())),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{ALL, Coord, GraphBuilder, Segment, Span};
-    use bytemuck::Zeroable;
-
-    // One-way roads in travel order. Store the segment in increasing node
-    // order to exercise both directions. A zero length retires that slot.
-    fn signals(lights: &[(usize, usize)], roads: &[(usize, usize, u32)]) -> Graph {
-        let mut builder = GraphBuilder::default();
-        let mut controls = [ALL; 8];
-        for &(node, direction) in lights {
-            controls[node] |= access::LIGHT[direction];
-        }
-        let vertices: Vec<_> = controls
-            .into_iter()
-            .enumerate()
-            .map(|(i, pass)| {
-                builder
-                    .vertex(
-                        i as i64,
-                        Coord {
-                            lat_e7: 0,
-                            lon_e7: i as i32 * 1000,
-                        },
-                        pass,
-                    )
-                    .unwrap()
-            })
-            .collect();
-        for (i, &(from, to, length_mm)) in roads.iter().enumerate() {
-            let mut speeds = [[0; 3]; 2];
-            speeds[usize::from(from > to)] = [30; 3];
-            builder
-                .segment(
-                    vertices[from.min(to)],
-                    vertices[from.max(to)],
-                    Span {
-                        way: i as i64 + 1,
-                        first: 0,
-                        last: 1,
-                    },
-                    &[],
-                    speeds,
-                )
-                .unwrap();
-            let road = &mut builder.segments.make_mut()[i];
-            if length_mm == 0 {
-                *road = Segment::zeroed();
-            } else {
-                road.length_mm = length_mm;
-            }
-        }
-        builder.build().unwrap()
-    }
-
-    fn check_change(old: &Graph, new: &Graph, slots: &[usize]) {
-        assert_eq!(new.updated_lights(old, slots), new.find_repeated_lights());
-        assert_eq!(old.updated_lights(new, slots), old.find_repeated_lights());
-    }
-
-    #[test]
-    fn updated_lights_track_one_way_links_between_signals() {
-        let mut roads = [
-            (0, 1, 100_000),
-            (1, 3, 30_000),
-            (3, 2, 40_000),
-            (2, 4, 50_000),
-            (5, 6, 80_000),
-            (6, 7, 50_000),
-        ];
-        let lights = [(1, 0), (2, 1), (4, 0), (6, 0), (7, 0)];
-        let old = signals(&lights, &roads);
-        assert_eq!(&old.repeated_lights[..], &[ArcId(5), ArcId(6), ArcId(10)]);
-        // The middle road has no signal. One extra millimetre breaks the pair.
-        roads[1].2 += 1;
-        check_change(&old, &signals(&lights, &roads), &[1]);
-        roads[1].2 = 0;
-        check_change(&old, &signals(&lights, &roads), &[1]);
-        roads[1].2 = 30_000;
-        roads[2].2 = 0;
-        check_change(&old, &signals(&lights, &roads), &[2]);
-    }
-
-    #[test]
-    fn updated_lights_track_control_changes_loops_and_new_incoming_roads() {
-        let roads = [
-            (0, 1, 20_000),
-            (1, 2, 20_000),
-            (2, 3, 20_000),
-            (2, 0, 20_000),
-        ];
-        let lights = [(1, 0), (3, 0)];
-        let old = signals(&lights, &roads[..3]);
-        let new = signals(&lights, &roads);
-        assert_eq!(&old.repeated_lights[..], &[ArcId(4)]);
-        assert_eq!(&new.repeated_lights[..], &[ArcId(0), ArcId(4)]);
-        assert_eq!(new.updated_lights(&old, &[3]), new.find_repeated_lights());
-        let reversed = signals(&[(1, 1), (3, 0)], &roads);
-        check_change(&new, &reversed, &[0, 1]);
     }
 }

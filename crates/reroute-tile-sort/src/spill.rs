@@ -15,10 +15,12 @@
 //! heap: chunks were larger than the budget and, with fast readers, several were being written
 //! at once.
 //!
-//! Each sparse index interval is a separately compressed LZ4 block with decoded length
+//! Each sparse index interval is a separately compressed Zstandard block with decoded length
 //! and CRC32. Cuts still use raw sizes, so compressible areas do not inflate merge memory.
-//! Run file record: key (u64 BE), source (u64 BE), length (u32 LE), encoded feature.
+//! Each block starts a fresh sequence of key deltas, signed source deltas and lengths
+//! (all varints), each followed by the record's payload. Blocks can be read independently.
 
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
@@ -26,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
-use rayon::slice::ParallelSliceMut;
+use rayon::prelude::*;
 
 use crate::{Batch, Error};
 
@@ -36,6 +38,9 @@ const WRITER_BYTES: usize = 4 << 20;
 const MIN_WRITER_BYTES: usize = 256 << 10;
 /// Write buffer size of run files.
 const IO_BUFFER: usize = 1 << 20;
+/// Split each sorted run at this many uncompressed bytes so the merge can
+/// release its prefix while later parts are still being encoded.
+const SEGMENT_BYTES: usize = 16 << 20;
 /// Bytes of a run between two entries of its index. A part reads up to this much too much at
 /// each end of each run.
 const INDEX_STEP: u64 = 32 << 10;
@@ -43,12 +48,12 @@ const INDEX_STEP: u64 = 32 << 10;
 /// busy to the end, but with many runs they would be mostly seeks and bytes of their neighbours.
 const PART_BYTES: usize = 1 << 20;
 const PART_BYTES_PER_RUN: usize = 64 << 10;
-/// Bytes of a record in a run besides the encoded feature.
-const RECORD_HEADER: usize = 20;
+/// Use in-memory record sizes for the merge budget, independent of compression ratio.
+const RECORD_HEADER: usize = size_of::<Rec>();
 /// File listing the runs of a checkpointed store.
 const MANIFEST: &str = "manifest";
 /// First line of the manifest; bump when the run format changes.
-const MANIFEST_VERSION: &str = "rustile-spill 3";
+const MANIFEST_VERSION: &str = "rustile-spill 4";
 
 /// One record in a chunk: its sort key and where its bytes are.
 #[derive(Debug, Clone, Copy)]
@@ -146,31 +151,70 @@ struct IndexEntry {
     offset: u64,
 }
 
+fn put_varint(mut x: u64, out: &mut Vec<u8>) {
+    while x >= 128 {
+        out.push(x as u8 | 128);
+        x >>= 7;
+    }
+    out.push(x as u8);
+}
+
+fn varint(bytes: &[u8], at: &mut usize) -> io::Result<u64> {
+    let mut x = 0;
+    for shift in (0..64).step_by(7) {
+        let b = *bytes.get(*at).ok_or_else(corrupt)?;
+        *at += 1;
+        if shift == 63 && b > 1 {
+            return Err(corrupt());
+        }
+        x |= u64::from(b & 127) << shift;
+        if b < 128 {
+            return Ok(x);
+        }
+    }
+    Err(corrupt())
+}
+
+fn corrupt() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "corrupt tile sort block")
+}
+
 /// Keep complete records together, including a single feature larger than the target.
-fn write_blocks(chunk: &Chunk, mut out: impl Write) -> io::Result<(Vec<IndexEntry>, u64)> {
+fn write_blocks(
+    records: &[Rec],
+    data: &[u8],
+    mut out: impl Write,
+) -> io::Result<(Vec<IndexEntry>, u64)> {
     let mut index = Vec::new();
     let mut offset = 0;
     let mut raw = Vec::new();
     let mut encoded = Vec::new();
-    let mut records = chunk.recs.iter().peekable();
+    let mut compressor = zstd::bulk::Compressor::new(1)?;
+    let mut records = records.iter().peekable();
     while let Some(first) = records.peek() {
         index.push(IndexEntry {
             key: first.key,
             offset,
         });
         raw.clear();
+        let (mut key, mut source) = (0, 0);
+        let mut used = 0;
         for r in records.by_ref() {
-            raw.extend(r.key.to_be_bytes());
-            raw.extend(r.source.to_be_bytes());
-            raw.extend(r.len.to_le_bytes());
-            raw.extend_from_slice(r.bytes(&chunk.data));
-            if raw.len() >= INDEX_STEP as usize {
+            put_varint(r.key - key, &mut raw);
+            let d = r.source.wrapping_sub(source) as i64;
+            put_varint(((d << 1) ^ (d >> 63)) as u64, &mut raw);
+            put_varint(u64::from(r.len), &mut raw);
+            key = r.key;
+            source = r.source;
+            raw.extend_from_slice(r.bytes(data));
+            used += RECORD_HEADER + r.len as usize;
+            if used >= INDEX_STEP as usize {
                 break;
             }
         }
         let len = u32::try_from(raw.len()).map_err(io::Error::other)?;
-        encoded.resize(lz4_flex::block::get_maximum_output_size(raw.len()), 0);
-        let size = lz4_flex::block::compress_into(&raw, &mut encoded).map_err(io::Error::other)?;
+        encoded.resize(zstd::zstd_safe::compress_bound(raw.len()), 0);
+        let size = compressor.compress_to_buffer(&raw, encoded.as_mut_slice())?;
         out.write_all(&len.to_le_bytes())?;
         out.write_all(&crc32fast::hash(&raw).to_le_bytes())?;
         out.write_all(&encoded[..size])?;
@@ -180,20 +224,20 @@ fn write_blocks(chunk: &Chunk, mut out: impl Write) -> io::Result<(Vec<IndexEntr
 }
 
 fn decode_block(bytes: &[u8], data: &mut Vec<u8>) -> io::Result<()> {
-    let corrupt = || io::Error::new(io::ErrorKind::InvalidData, "corrupt tile sort block");
     let (header, block) = bytes.split_first_chunk::<8>().ok_or_else(corrupt)?;
     let len = u32::from_le_bytes(header[..4].try_into().expect("4 bytes")) as usize;
     let crc = u32::from_le_bytes(header[4..].try_into().expect("4 bytes"));
     let start = data.len();
-    if len < RECORD_HEADER
-        || len > block.len().saturating_mul(256)
-        || start + len > u32::MAX as usize
+    if len < 3
+        || len > u32::MAX as usize - start
+        || zstd::zstd_safe::get_frame_content_size(block).map_err(|_| corrupt())?
+            != Some(len as u64)
     {
         return Err(corrupt());
     }
     data.resize(start + len, 0);
     let output = &mut data[start..];
-    if lz4_flex::block::decompress_into(block, output).map_err(|_| corrupt())? != len
+    if zstd::bulk::decompress_to_buffer(block, output).map_err(|_| corrupt())? != len
         || crc32fast::hash(output) != crc
     {
         return Err(corrupt());
@@ -201,22 +245,36 @@ fn decode_block(bytes: &[u8], data: &mut Vec<u8>) -> io::Result<()> {
     Ok(())
 }
 
-/// A sorted run on disk.
-#[derive(Debug, Clone)]
-struct Run {
+/// One file of a sorted run. A key, even a single tile, may span several files.
+#[derive(Debug)]
+struct Segment {
+    last_key: u64,
+    discard: bool,
     path: PathBuf,
     index: Vec<IndexEntry>,
     /// File size.
     len: u64,
 }
 
-impl Run {
+impl Drop for Segment {
+    fn drop(&mut self) {
+        if self.discard {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+impl Segment {
+    fn path(dir: &Path, run: usize, file: usize) -> PathBuf {
+        dir.join(format!("run-{run:05}-{file:05}.bin"))
+    }
+
     /// Where the index is kept once checkpointed.
     fn index_path(&self) -> PathBuf {
         self.path.with_extension("index")
     }
 
-    fn write_index(&self) -> io::Result<()> {
+    fn write_index(&self) -> io::Result<u32> {
         let bytes: Vec<u8> = self
             .index
             .iter()
@@ -225,11 +283,15 @@ impl Run {
             .collect();
         let mut file = File::create(self.index_path())?;
         file.write_all(&bytes)?;
-        file.sync_all()
+        file.sync_all()?;
+        Ok(crc32fast::hash(&bytes))
     }
 
-    fn read_index(&mut self) -> io::Result<()> {
+    fn read_index(&mut self, crc: u32) -> io::Result<()> {
         let bytes = std::fs::read(self.index_path())?;
+        if bytes.is_empty() || !bytes.len().is_multiple_of(16) || crc32fast::hash(&bytes) != crc {
+            return Err(corrupt());
+        }
         let (words, _) = bytes.as_chunks::<8>();
         let (entries, _) = words.as_chunks::<2>();
         self.index = entries
@@ -253,7 +315,6 @@ impl Run {
         }
         let start = self.index[lo].offset;
         let end = self.index.get(hi).map_or(self.len, |e| e.offset);
-        let mut at = chunk.data.len();
         if end <= start || end > self.len {
             return Err(io::Error::other("invalid run interval"));
         }
@@ -272,34 +333,47 @@ impl Run {
             let (block, tail) = rest
                 .split_at_checked(len as usize)
                 .ok_or_else(|| io::Error::other("bad block length"))?;
+            let start = chunk.data.len();
             decode_block(block, &mut chunk.data)?;
-            rest = tail;
-        }
-        while at < chunk.data.len() {
-            let corrupt = || io::Error::other(format!("corrupt run {}", self.path.display()));
-            let header: &[u8; RECORD_HEADER] =
-                chunk.data[at..].first_chunk().ok_or_else(corrupt)?;
-            let key = u64::from_be_bytes(header[..8].try_into().expect("8 bytes"));
-            let source = u64::from_be_bytes(header[8..16].try_into().expect("8 bytes"));
-            let len = u32::from_le_bytes(header[16..].try_into().expect("4 bytes"));
-            if !keys.before_end(key) {
+            if !chunk.read_records(start, keys)? {
                 break;
             }
-            let offset = at + RECORD_HEADER;
-            at = offset + len as usize;
-            if at > chunk.data.len() {
+            rest = tail;
+        }
+        Ok(())
+    }
+}
+
+impl Chunk {
+    /// Returns false once this range ends, even in the middle of a block.
+    fn read_records(&mut self, mut at: usize, keys: &KeyRange) -> io::Result<bool> {
+        let mut key = 0_u64;
+        let mut source = 0_u64;
+        while at < self.data.len() {
+            key = key
+                .checked_add(varint(&self.data, &mut at)?)
+                .ok_or_else(corrupt)?;
+            if !keys.before_end(key) {
+                return Ok(false);
+            }
+            let d = varint(&self.data, &mut at)?;
+            source = source.wrapping_add((d >> 1) ^ (0u64.wrapping_sub(d & 1)));
+            let len = u32::try_from(varint(&self.data, &mut at)?).map_err(|_| corrupt())?;
+            let offset = at as u32;
+            at = at.checked_add(len as usize).ok_or_else(corrupt)?;
+            if at > self.data.len() {
                 return Err(corrupt());
             }
             if key >= keys.from {
-                chunk.recs.push(Rec {
+                self.recs.push(Rec {
                     key,
                     source,
-                    offset: offset as u32,
+                    offset,
                     len,
                 });
             }
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -358,7 +432,7 @@ pub(crate) struct SpillStore {
     /// Sorts full chunks while the reading threads, which may be waiting for that sort, keep
     /// their own pool.
     sorter: rayon::ThreadPool,
-    runs: Mutex<Vec<Run>>,
+    runs: Mutex<Vec<Vec<Segment>>>,
     count: AtomicU64,
     disk: AtomicU64,
     /// First failed run write.
@@ -401,25 +475,25 @@ impl SpillStore {
         if let Some(e) = self.error.lock().expect("lock poisoned").take() {
             return Err(e.into());
         }
-        let mut manifest = format!(
-            "{MANIFEST_VERSION}\ncount {}\ndisk {}\n",
-            self.len(),
-            self.disk_space()
-        );
+        let mut manifest = format!("count {}\n", self.len());
         for run in self.runs.lock().expect("lock poisoned").iter() {
-            File::open(&run.path)?.sync_all()?;
-            run.write_index()?;
-            let name = run
-                .path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .expect("run names are ASCII");
-            let _ = writeln!(manifest, "run {name} {} {}", run.len, run.index.len());
+            manifest.push_str("run\n");
+            for file in run {
+                File::open(&file.path)?.sync_all()?;
+                let crc = file.write_index()?;
+                let _ = writeln!(manifest, "file {} {} {crc}", file.len, file.last_key);
+            }
         }
         manifest += "meta\n";
         manifest += meta;
         let tmp = self.dir.join(format!("{MANIFEST}.tmp"));
         let mut file = File::create(&tmp)?;
+        // A bad boundary or index can skip a whole block without ever reading its CRC.
+        writeln!(
+            file,
+            "{MANIFEST_VERSION}\n{}",
+            crc32fast::hash(manifest.as_bytes())
+        )?;
         file.write_all(manifest.as_bytes())?;
         file.sync_all()?;
         std::fs::rename(&tmp, self.dir.join(MANIFEST))?;
@@ -435,53 +509,72 @@ impl SpillStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        let Some((head, meta)) = manifest.split_once("\nmeta\n") else {
+        let Some((version, rest)) = manifest.split_once('\n') else {
+            return Ok(None);
+        };
+        let Some((crc, body)) = rest.split_once('\n') else {
+            return Ok(None);
+        };
+        if version != MANIFEST_VERSION || crc.parse() != Ok(crc32fast::hash(body.as_bytes())) {
+            return Ok(None);
+        }
+        let Some((head, meta)) = body.split_once("\nmeta\n") else {
             return Ok(None);
         };
         let mut lines = head.lines();
-        if lines.next() != Some(MANIFEST_VERSION) {
+        let Some(count) = lines
+            .next()
+            .and_then(|l| l.strip_prefix("count "))
+            .and_then(|n| n.parse().ok())
+        else {
             return Ok(None);
+        };
+        let mut runs: Vec<Vec<Segment>> = Vec::new();
+        let mut disk = 0;
+        for line in lines {
+            if line == "run" {
+                runs.push(Vec::new());
+                continue;
+            }
+            let mut fields = line.split(' ');
+            let (Some("file"), Some(len), Some(last), Some(index_crc), None) = (
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+            ) else {
+                return Ok(None);
+            };
+            let (Ok(len), Ok(last_key), Ok(index_crc)) =
+                (len.parse(), last.parse(), index_crc.parse())
+            else {
+                return Ok(None);
+            };
+            let number = runs.len();
+            let Some(run) = runs.last_mut() else {
+                return Ok(None);
+            };
+            let mut file = Segment {
+                path: Segment::path(dir, number - 1, run.len()),
+                index: Vec::new(),
+                len,
+                last_key,
+                discard: false,
+            };
+            if !std::fs::metadata(&file.path).is_ok_and(|m| m.len() == len)
+                || file.read_index(index_crc).is_err()
+            {
+                return Ok(None);
+            }
+            disk += len;
+            run.push(file);
         }
         let store = Self::create(dir, budget)?;
         store.keep.store(true, Ordering::Relaxed);
-        for line in lines {
-            let mut parts = line.split(' ');
-            let number = |p: Option<&str>| p.and_then(|n| n.parse::<u64>().ok());
-            match parts.next() {
-                Some("count") => {
-                    let Some(n) = number(parts.next()) else {
-                        return Ok(None);
-                    };
-                    store.count.store(n, Ordering::Relaxed);
-                }
-                Some("disk") => {
-                    let Some(n) = number(parts.next()) else {
-                        return Ok(None);
-                    };
-                    store.disk.store(n, Ordering::Relaxed);
-                }
-                Some("run") => {
-                    let (Some(name), Some(len), Some(entries)) =
-                        (parts.next(), number(parts.next()), number(parts.next()))
-                    else {
-                        return Ok(None);
-                    };
-                    let mut run = Run {
-                        path: dir.join(name),
-                        index: Vec::new(),
-                        len,
-                    };
-                    let whole = std::fs::metadata(&run.path).is_ok_and(|m| m.len() == len)
-                        && run.read_index().is_ok()
-                        && run.index.len() as u64 == entries;
-                    if !whole {
-                        return Ok(None);
-                    }
-                    store.runs.lock().expect("lock poisoned").push(run);
-                }
-                _ => return Ok(None),
-            }
-        }
+        store.count.store(count, Ordering::Relaxed);
+        store.disk.store(disk, Ordering::Relaxed);
+        *store.runs.lock().expect("lock poisoned") = runs;
         Ok(Some((store, meta.to_owned())))
     }
 
@@ -556,22 +649,59 @@ impl SpillStore {
         // waited for another pool would meanwhile run queued reading jobs, and one of them could
         // wait in `take` for this very spill to end.
         std::thread::scope(|s| {
-            s.spawn(|| self.sorter.install(|| chunk.sort()))
-                .join()
-                .expect("sorting a chunk panicked");
-        });
+            s.spawn(|| {
+                self.sorter.install(|| {
+                    chunk.sort();
+                    self.write_run(chunk)
+                })
+            })
+            .join()
+            .expect("sorting a chunk panicked")
+        })
+    }
+
+    fn write_run(&self, chunk: &Chunk) -> io::Result<()> {
         // One spill runs at a time, so the number is not taken before the run is added below.
         let number = self.runs.lock().expect("lock poisoned").len();
-        let path = self.dir.join(format!("run-{number:05}.bin"));
-        let mut out = BufWriter::with_capacity(IO_BUFFER, File::create(&path)?);
-        let (index, len) = write_blocks(chunk, &mut out)?;
-        let file = out.into_inner().map_err(io::IntoInnerError::into_error)?;
-        drop_from_cache(&file)?;
-        self.disk.fetch_add(len, Ordering::Relaxed);
-        self.runs
-            .lock()
-            .expect("lock poisoned")
-            .push(Run { path, index, len });
+        let limit = (self.budget / 16).clamp(256 << 10, SEGMENT_BYTES);
+        let mut segments = Vec::new();
+        let mut rest = chunk.recs.as_slice();
+        while !rest.is_empty() {
+            let mut used = 0;
+            let mut count = 0;
+            for rec in rest {
+                used += RECORD_HEADER + rec.len as usize;
+                count += 1;
+                if used >= limit {
+                    break;
+                }
+            }
+            let (records, tail) = rest.split_at(count);
+            rest = tail;
+            segments.push(records);
+        }
+        // Each worker compresses straight to its own file. Indexed collection
+        // preserves key order regardless of when the writes complete.
+        let run = segments
+            .into_par_iter()
+            .enumerate()
+            .map(|(i, records)| {
+                let path = Segment::path(&self.dir, number, i);
+                let mut out = BufWriter::with_capacity(IO_BUFFER.min(limit), File::create(&path)?);
+                let (index, len) = write_blocks(records, &chunk.data, &mut out)?;
+                let file = out.into_inner().map_err(io::IntoInnerError::into_error)?;
+                drop_from_cache(&file)?;
+                self.disk.fetch_add(len, Ordering::Relaxed);
+                Ok(Segment {
+                    path,
+                    index,
+                    len,
+                    last_key: records[records.len() - 1].key,
+                    discard: false,
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        self.runs.lock().expect("lock poisoned").push(run);
         Ok(())
     }
 
@@ -589,11 +719,12 @@ impl SpillStore {
         }
         let mut last = self.take_last();
         last.sort();
-        let runs = self.runs.lock().expect("lock poisoned").clone();
+        let runs = std::mem::take(&mut *self.runs.lock().expect("lock poisoned"));
         // Every index entry stands for about the same number of bytes.
         let mut groups: Vec<u64> = runs
             .iter()
-            .flat_map(|run| &run.index)
+            .flatten()
+            .flat_map(|file| &file.index)
             .chain(&last.index())
             .map(|e| e.key >> shift)
             .collect();
@@ -603,8 +734,22 @@ impl SpillStore {
             .map(|c| c[0])
             .collect();
         cuts.dedup();
+        let discard = !self.keep.load(Ordering::Relaxed);
+        let runs = runs
+            .into_iter()
+            .map(|run| {
+                run.into_iter()
+                    .map(|mut file| {
+                        file.discard = discard;
+                        Arc::new(file)
+                    })
+                    .collect()
+            })
+            .collect();
         Ok(SpillParts {
-            data: Arc::new(Sorted { shift, runs, last }),
+            runs,
+            shift,
+            last: Arc::new(last),
             cuts: cuts.into_iter(),
             part_bytes,
         })
@@ -627,8 +772,7 @@ pub(crate) struct SpillWriter<'a> {
 impl SpillWriter<'_> {
     pub(crate) fn add(&mut self, key: u64, source: u64, data: &[u8]) {
         self.chunk.push(key, source, data);
-        // Records count too: index records carry no bytes, and a writer that only counted bytes
-        // kept all of Europe's 1.2 billion `element_tiles` records (28 GB) to itself.
+        // Count the record even when it carries no payload.
         if self.chunk.used() >= self.store.writer_bytes {
             self.flush();
         }
@@ -646,17 +790,11 @@ impl Drop for SpillWriter<'_> {
     }
 }
 
-/// The runs and the sorted chunk that stayed in memory.
-#[derive(Debug)]
-struct Sorted {
-    shift: u32,
-    runs: Vec<Run>,
-    last: Chunk,
-}
-
 /// Parts of a store in key order; see [`SpillStore::parts`].
 pub(crate) struct SpillParts {
-    data: Arc<Sorted>,
+    runs: Vec<VecDeque<Arc<Segment>>>,
+    shift: u32,
+    last: Arc<Chunk>,
     /// The first group of each part left.
     cuts: std::vec::IntoIter<u64>,
     part_bytes: usize,
@@ -672,19 +810,38 @@ impl Iterator for SpillParts {
     type Item = SpillPart;
 
     fn next(&mut self) -> Option<SpillPart> {
-        let shift = self.data.shift;
-        let from = self.cuts.next()? << shift;
-        let to = self.cuts.as_slice().first().map(|group| group << shift);
+        let from = self.cuts.next()? << self.shift;
+        let to = self
+            .cuts
+            .as_slice()
+            .first()
+            .map(|group| group << self.shift);
+        let keys = KeyRange { from, to };
+        let mut files = Vec::new();
+        for run in &mut self.runs {
+            // Parts can finish out of order. Lend each one exactly the files it reads.
+            // A file disappears only after the last such reader releases its Arc.
+            for file in run.iter().take_while(|f| keys.before_end(f.index[0].key)) {
+                files.push(Arc::clone(file));
+            }
+            while run.front().is_some_and(|f| keys.before_end(f.last_key)) {
+                run.pop_front();
+            }
+        }
         Some(SpillPart {
-            data: Arc::clone(&self.data),
-            keys: KeyRange { from, to },
+            files,
+            keys,
+            shift: self.shift,
+            last: Arc::clone(&self.last),
         })
     }
 }
 
 /// A range of groups, not read yet.
 pub(crate) struct SpillPart {
-    data: Arc<Sorted>,
+    files: Vec<Arc<Segment>>,
+    shift: u32,
+    last: Arc<Chunk>,
     keys: KeyRange,
 }
 
@@ -692,7 +849,7 @@ impl SpillPart {
     /// Reads and merges the part's records.
     pub(crate) fn load(&self) -> Result<Batch, Error> {
         let mut chunk = Chunk::default();
-        let last = &self.data.last;
+        let last = &self.last;
         let from = last.recs.partition_point(|r| r.key < self.keys.from);
         for r in &last.recs[from..] {
             if !self.keys.before_end(r.key) {
@@ -701,12 +858,12 @@ impl SpillPart {
             chunk.push(r.key, r.source, r.bytes(&last.data));
         }
         let mut buffer = Vec::new();
-        for run in &self.data.runs {
-            run.read(&self.keys, &mut chunk, &mut buffer)?;
+        for file in &self.files {
+            file.read(&self.keys, &mut chunk, &mut buffer)?;
         }
         // The stable sort finds the sorted stretches, one per run, and merges them.
         chunk.recs.sort_by_key(Rec::order);
-        Ok(Batch::new(chunk, self.data.shift))
+        Ok(Batch::new(chunk, self.shift))
     }
 }
 
@@ -720,17 +877,86 @@ mod tests {
         chunk.push(1, 2, &vec![7; 200_000]);
         chunk.push(1, 3, &[1; 130]);
         let mut bytes = Vec::new();
-        let (index, len) = write_blocks(&chunk, &mut bytes).unwrap();
+        let (index, len) = write_blocks(&chunk.recs, &chunk.data, &mut bytes).unwrap();
         assert_eq!(index.len(), 2);
         assert_eq!(len, bytes.len() as u64);
         assert!(len < 10_000);
         let end = index[1].offset as usize;
         let mut raw = Vec::new();
         decode_block(&bytes[..end], &mut raw).unwrap();
-        assert_eq!(&raw[RECORD_HEADER..], &chunk.data[..200_000]);
+        let mut decoded = Chunk {
+            data: raw,
+            recs: Vec::new(),
+        };
+        assert!(
+            decoded
+                .read_records(0, &KeyRange { from: 0, to: None })
+                .unwrap()
+        );
+        assert_eq!(decoded.recs[0].bytes(&decoded.data), &chunk.data[..200_000]);
         bytes[4] ^= 1;
         assert!(decode_block(&bytes[..end], &mut Vec::new()).is_err());
         assert!(decode_block(&bytes[..5], &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn deltas_cover_every_source_and_reject_bad_lengths() {
+        let mut original = Chunk::default();
+        for (i, source) in [u64::MAX, 0, 1 << 63, 1].into_iter().enumerate() {
+            original.push(if i == 3 { u64::MAX } else { i as u64 }, source, &[]);
+        }
+        let mut bytes = Vec::new();
+        write_blocks(&original.recs, &original.data, &mut bytes).unwrap();
+        let mut decoded = Chunk::default();
+        decode_block(&bytes, &mut decoded.data).unwrap();
+        let all = KeyRange { from: 0, to: None };
+        decoded.read_records(0, &all).unwrap();
+        assert!(
+            original
+                .recs
+                .iter()
+                .map(Rec::order)
+                .eq(decoded.recs.iter().map(Rec::order))
+        );
+        for data in [vec![0, 0, 1], vec![255; 10], vec![0, 128]] {
+            decoded.data = data;
+            assert!(decoded.read_records(0, &all).is_err());
+        }
+    }
+
+    #[test]
+    fn last_reader_releases_segments_even_out_of_order() {
+        let dir = std::env::temp_dir().join(format!("reroute-release-{}", std::process::id()));
+        let store = SpillStore::create(&dir, 1 << 20).unwrap();
+        let mut chunk = Chunk::default();
+        let payload = vec![42; 65536];
+        for i in 0..12 {
+            chunk.push(i, 0, &payload);
+        }
+        store.spill(&mut chunk).unwrap();
+        let files = store.runs.lock().unwrap()[0]
+            .iter()
+            .map(|f| f.path.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(files.len(), 3);
+        let mut parts = store.parts_of(0, 1).unwrap();
+        let delayed = parts.next().unwrap();
+        for part in parts.by_ref().take(7) {
+            assert_eq!(part.load().unwrap().tiles().count(), 1);
+        }
+        assert!(
+            files[0].exists(),
+            "an earlier worker still needs this segment"
+        );
+        assert!(!files[1].exists(), "readers no longer need this segment");
+        assert!(files[2].exists(), "iterator still needs this segment");
+        assert_eq!(delayed.load().unwrap().tiles().count(), 1);
+        drop(delayed);
+        assert!(!files[0].exists());
+        for part in parts {
+            assert_eq!(part.load().unwrap().tiles().count(), 1);
+        }
+        assert!(!files[2].exists());
     }
 
     /// Parts of every size, down to one per index entry, give back every record in order, with

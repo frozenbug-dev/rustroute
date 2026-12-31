@@ -11,13 +11,9 @@ name = "reroute"
 path = "src/main.rs"
 
 [dependencies]
-rayon.workspace = true
 reroute-tile-build.workspace = true
-reroute-osm.workspace = true
 jiff.workspace = true
 self_cell.workspace = true
-sha2.workspace = true
-rustix.workspace = true
 reroute-route-core = { workspace = true, features = ["openapi"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -32,6 +28,10 @@ mimalloc.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 reroute-route-osm.workspace = true
+
+[dev-dependencies]
+reroute-tile-archive.workspace = true
+reroute-tile-mlt.workspace = true
 
 [lints]
 workspace = true
