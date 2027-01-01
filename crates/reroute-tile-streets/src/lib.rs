@@ -9,6 +9,7 @@ pub use connectivity::Connectivity;
 mod crossings;
 pub use crossings::{Crossing, Stripes};
 mod divided;
+mod holds;
 mod junction;
 mod lanes;
 pub use lanes::{PocketArm, PocketShifts, Road, add_slip_lanes, pocket_shifts};

@@ -1,8 +1,9 @@
 //! Smooth joins between trimmed road ends, in metres around a shared node.
 use crate::{
     CrossSection, Frame, MarkingKind, PartKind, RoadClass,
+    holds::holds,
     markings::{beside, distance, project, sample},
-    offset::{parallel, remove_spikes},
+    offset::{parallel, remove_spikes, union},
 };
 use i_overlay::{
     core::{fill_rule::FillRule, overlay_rule::OverlayRule},
@@ -20,6 +21,9 @@ use std::f64::consts::{PI, TAU};
 /// How far along an arm two curbs may meet, in metres. Keeps a junction within the street
 /// tile's neighbourhood.
 const REACH: f64 = 80.;
+/// Steps per metre of the grid that the pieces of a junction are joined on. It is far finer than
+/// what is drawn, and far coarser than the last bits in which two ways to compute an edge differ.
+const GRID: f64 = 100_000.;
 /// The longest cut a sharp side road takes from the road it joins, in metres. The side road
 /// keeps the whole cut: its lanes start where the two are apart.
 const SHARP_CUT: f64 = 8.;
@@ -428,14 +432,19 @@ fn round(a: &End, x: Edge, b: &End, y: Edge, corner: Corner) -> Ring {
     line
 }
 
-fn between(mut left: Ring, right: Ring) -> Vec<Polygon> {
+/// The ring along two lines with the same direction.
+fn ring(mut left: Ring, right: Ring) -> Ring {
     left.extend(right.into_iter().rev());
-    left.simplify_shape(FillRule::NonZero)
+    left
 }
 
-fn through(a: &End, b: &End, outer: bool) -> Vec<Polygon> {
+fn between(left: Ring, right: Ring) -> Vec<Polygon> {
+    ring(left, right).simplify_shape(FillRule::NonZero)
+}
+
+fn through(a: &End, b: &End, outer: bool) -> Ring {
     let edge = if outer { Edge::Outer } else { Edge::Curb };
-    between(
+    ring(
         follow(a, edge(0), b, edge(1)),
         follow(a, edge(1), b, edge(0)),
     )
@@ -602,31 +611,47 @@ fn boundary(ends: &[End], corners: &Corners, outer: bool) -> Vec<Polygon> {
     let mut pieces = ring.simplify_shape(FillRule::NonZero);
     // Opposing arms need a full-width path through the intersection, even
     // when an oblique side road would otherwise pinch its corners.
+    let mut more = Vec::new();
     for (i, a) in ends.iter().enumerate() {
         for b in &ends[i + 1..] {
             if opposite(a, b) {
-                pieces.extend(through(a, b, outer));
+                more.push(through(a, b, outer));
             }
         }
     }
     // Curves on short or sharply angled arms can fold over. The arms themselves always
     // reach the node.
-    pieces.extend(stubs(ends, outer));
-    pieces.simplify_shape(FillRule::NonZero)
+    more.extend(stubs(ends, outer));
+    // The corners of a regular intersection cover all of that already.
+    if let [whole] = pieces.as_slice()
+        && let [whole] = whole.as_slice()
+    {
+        more.retain(|piece| !holds(whole, piece));
+        if more.is_empty() {
+            return pieces;
+        }
+    }
+    for piece in more {
+        pieces.extend(piece.simplify_shape(FillRule::NonZero));
+    }
+    union(&pieces, GRID)
 }
 
 /// Each arm between the node and its cut.
-fn stubs(ends: &[End], outer: bool) -> Vec<Polygon> {
-    ends.iter()
-        .filter(|e| e.trim > 0.01)
-        .flat_map(|e| {
-            let [l, r] = e.width(outer);
-            between(
-                e.edge(Edge::At(l), 0., e.trim),
-                e.edge(Edge::At(-r), 0., e.trim),
-            )
-        })
-        .collect()
+fn stubs(ends: &[End], outer: bool) -> impl Iterator<Item = Ring> {
+    ends.iter().filter(|e| e.trim > 0.01).map(move |e| {
+        let [l, r] = e.width(outer);
+        ring(
+            e.edge(Edge::At(l), 0., e.trim),
+            e.edge(Edge::At(-r), 0., e.trim),
+        )
+    })
+}
+
+fn with_stubs(area: &Vec<Polygon>, ends: &[End], outer: bool) -> Vec<Polygon> {
+    let stubs = stubs(ends, outer).flat_map(|stub| stub.simplify_shape(FillRule::NonZero));
+    let stubs = stubs.collect::<Vec<_>>();
+    area.overlay(&stubs, OverlayRule::Union, FillRule::NonZero)
 }
 
 /// Drop the crumbs that nearly touching curves leave behind. A corner that reaches past a
@@ -1246,6 +1271,8 @@ fn fork(
                 pieces.extend(ring.simplify_shape(FillRule::NonZero));
             }
         }
+        // Branches can meet in a single point, and then the last bits decide whether they are
+        // one piece below. Another grid would decide otherwise and redraw many forks.
         pieces.simplify_shape(FillRule::NonZero)
     };
     let paved = ends.iter().all(End::all_asphalt);
@@ -1261,9 +1288,8 @@ fn fork(
         (outline, carriageway)
     } else {
         // Branches that bend hard right at the node: join them through it as well.
-        let union = |a: Vec<Polygon>, b| a.overlay(&b, OverlayRule::Union, FillRule::NonZero);
-        let outline = union(outline, stubs(ends, true));
-        let asphalt = union(area(false), stubs(ends, false));
+        let outline = with_stubs(&outline, ends, true);
+        let asphalt = with_stubs(&area(false), ends, false);
         let asphalt = asphalt.overlay(&outline, OverlayRule::Intersect, FillRule::NonZero);
         (outline, without_crumbs(asphalt)?)
     };
