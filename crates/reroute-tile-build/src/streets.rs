@@ -9,7 +9,9 @@ use reroute_tile_core::{
     ColId, ColumnDef, ColumnType, EXTENT, LayerId, LayerSchema, RenderedFeature, TileCoord,
     TileGeom, Value, WorldPoint, lon_lat_to_world,
 };
-use reroute_tile_geom::{Polygon, RenderOptions, Ring, TileMask, WORLD_METERS, WorldGeom, render};
+use reroute_tile_geom::{
+    Polygon, RenderOptions, Ring, TileMask, WORLD_METERS, WorldGeom, render, render_tile,
+};
 use reroute_tile_osm::{Delta, NodeStore, OsmElement, OsmGeometry, project_e7};
 use reroute_tile_sort::{FeatureStore, SortWriter, Sorter, Tile as Group, Writer, pack_key};
 use reroute_tile_streets::{
@@ -182,10 +184,8 @@ impl Tiles<'_, '_> {
             || (matches!(layer, Layer::Junction)
                 && matches!(attrs.first(), Some((_, Value::Str(kind))) if kind.as_ref() == "carriageway"));
         let attrs = Arc::from(attrs);
-        render(geometry, ZOOM, &opts, |tile, mut geom| {
-            if self.owner.is_some_and(|owner| owner != tile) {
-                return;
-            }
+        let owner = self.owner;
+        let mut emit = |tile: TileCoord, mut geom: TileGeom| {
             if let Some(mask) = self.paint_masks.get_mut(&level) {
                 if surface {
                     mask.add(&geom);
@@ -207,7 +207,12 @@ impl Tiles<'_, '_> {
                     attrs: Arc::clone(&attrs),
                 },
             );
-        });
+        };
+        if let Some(tile) = owner {
+            render_tile(geometry, tile, &opts, |geom| emit(tile, geom));
+        } else {
+            render(geometry, ZOOM, &opts, emit);
+        }
         self.key += 1;
     }
 

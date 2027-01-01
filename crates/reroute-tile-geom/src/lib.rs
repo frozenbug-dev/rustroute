@@ -11,7 +11,7 @@ mod simplify;
 
 use reroute_tile_core::{TileCoord, TileGeom, WorldPoint};
 
-pub use clip::{clip_line, clip_ring};
+pub use clip::{clip_line, clip_polygons, clip_ring};
 pub use mask::TileMask;
 pub use measure::{
     WORLD_METERS, line_length, line_middle, point_in_ring, point_on_surface, polygons_area,
@@ -68,6 +68,13 @@ impl Range {
         ]
     }
 
+    /// Whether any wanted tile is in the range: `only` that one, or all if there is none.
+    fn wanted(self, only: Option<TileCoord>) -> bool {
+        only.is_none_or(|t| {
+            (self.x0..=self.x1).contains(&t.x) && (self.y0..=self.y1).contains(&t.y)
+        })
+    }
+
     /// Splits along the longer side, or returns `None` for a single tile.
     fn split(self) -> Option<(Self, Self)> {
         if self.x1 - self.x0 >= self.y1 - self.y0 {
@@ -99,6 +106,8 @@ struct Ctx<'e, F> {
     z: u8,
     extent: f64,
     buffer: f64,
+    /// The one tile wanted, if not all of them.
+    only: Option<TileCoord>,
     emit: &'e mut F,
 }
 
@@ -109,6 +118,26 @@ struct Ctx<'e, F> {
 pub fn render(
     geom: &WorldGeom,
     z: u8,
+    opts: &RenderOptions,
+    emit: impl FnMut(TileCoord, TileGeom),
+) {
+    render_range(geom, z, None, opts, emit);
+}
+
+/// Like [`render`], for a single tile: what falls in other tiles is skipped instead of cut.
+pub fn render_tile(
+    geom: &WorldGeom,
+    tile: TileCoord,
+    opts: &RenderOptions,
+    mut emit: impl FnMut(TileGeom),
+) {
+    render_range(geom, tile.z, Some(tile), opts, |_, geom| emit(geom));
+}
+
+fn render_range(
+    geom: &WorldGeom,
+    z: u8,
+    only: Option<TileCoord>,
     opts: &RenderOptions,
     mut emit: impl FnMut(TileCoord, TileGeom),
 ) {
@@ -129,6 +158,7 @@ pub fn render(
         z,
         extent,
         buffer: opts.buffer,
+        only,
         emit: &mut emit,
     };
 
@@ -138,8 +168,11 @@ pub fn render(
             let r = range(p, p);
             for tx in r.x0..=r.x1 {
                 for ty in r.y0..=r.y1 {
-                    let local = quantize(p, tx, ty, extent);
-                    (ctx.emit)(TileCoord::new(z, tx, ty), TileGeom::Points(vec![local]));
+                    let tile = TileCoord::new(z, tx, ty);
+                    if only.is_none_or(|t| t == tile) {
+                        let local = quantize(p, tx, ty, extent);
+                        (ctx.emit)(tile, TileGeom::Points(vec![local]));
+                    }
                 }
             }
         }
@@ -153,7 +186,10 @@ pub fn render(
                 return;
             }
             let (min, max) = bbox(&px);
-            split_lines(&[px], range(min, max), &mut ctx);
+            let r = range(min, max);
+            if r.wanted(only) {
+                split_lines(&[px], r, &mut ctx);
+            }
         }
         WorldGeom::Polygons(polygons) => {
             let mut px_polygons: Vec<Parts> = Vec::with_capacity(polygons.len());
@@ -177,8 +213,12 @@ pub fn render(
                 max = [max[0].max(hi[0]), max[1].max(hi[1])];
                 px_polygons.push(rings);
             }
-            if !px_polygons.is_empty() {
-                split_polygons(&px_polygons, range(min, max), &mut ctx);
+            if px_polygons.is_empty() {
+                return;
+            }
+            let r = range(min, max);
+            if r.wanted(only) {
+                split_polygons(&px_polygons, r, &mut ctx);
             }
         }
     }
@@ -197,6 +237,9 @@ fn split_lines<F: FnMut(TileCoord, TileGeom)>(parts: &[Vec<Pt>], r: Range, ctx: 
         return;
     };
     for half in [halves.0, halves.1] {
+        if !half.wanted(ctx.only) {
+            continue;
+        }
         let rect = half.rect(ctx.extent, ctx.buffer);
         let clipped: Parts = parts
             .iter()
@@ -235,24 +278,11 @@ fn split_polygons<F: FnMut(TileCoord, TileGeom)>(
         return;
     };
     for half in [halves.0, halves.1] {
+        if !half.wanted(ctx.only) {
+            continue;
+        }
         let rect = half.rect(ctx.extent, ctx.buffer);
-        let clipped: Vec<Parts> = polygons
-            .iter()
-            .filter_map(|rings| {
-                let exterior = clip_ring(&rings[0], rect);
-                if exterior.len() < 3 {
-                    return None;
-                }
-                let mut out = vec![exterior];
-                out.extend(
-                    rings[1..]
-                        .iter()
-                        .map(|hole| clip_ring(hole, rect))
-                        .filter(|hole| hole.len() >= 3),
-                );
-                Some(out)
-            })
-            .collect();
+        let clipped = clip_polygons(polygons, rect);
         if !clipped.is_empty() {
             split_polygons(&clipped, half, ctx);
         }
@@ -492,6 +522,29 @@ mod tests {
         };
         assert_eq!(p[0][0].len(), 4);
         assert!(p[0][0].iter().all(|c| c[0] == -64 || c[0] == 4160));
+    }
+
+    #[test]
+    fn a_single_tile_gets_the_pieces_it_gets_from_all() {
+        // A ring road around a lake, a river on into the next tiles and a point on a corner.
+        let ring = vec![[0.1, 0.1], [0.9, 0.15], [0.85, 0.9], [0.12, 0.8]];
+        let lake = vec![[0.3, 0.3], [0.3, 0.7], [0.6, 0.65], [0.7, 0.35]];
+        let river = vec![[0.05, 0.4], [0.33, 0.52], [0.5, 0.5], [0.97, 0.49]];
+        for geom in [
+            WorldGeom::Polygons(vec![vec![ring, lake]]),
+            WorldGeom::Line(river),
+            WorldGeom::Point([0.5, 0.25]),
+        ] {
+            let all = collect(&geom, 3, &OPTS);
+            assert!(all.len() > 1 && all.len() < 64);
+            for (x, y) in (0..8).flat_map(|x| (0..8).map(move |y| (x, y))) {
+                let tile = TileCoord::new(3, x, y);
+                let mut one = Vec::new();
+                render_tile(&geom, tile, &OPTS, |g| one.push((tile, g)));
+                let expected = all.iter().filter(|(t, _)| *t == tile).cloned();
+                assert_eq!(one, expected.collect::<Vec<_>>());
+            }
+        }
     }
 
     #[test]

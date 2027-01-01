@@ -1,5 +1,7 @@
 //! Clipping against an axis-aligned rectangle `[min_x, min_y, max_x, max_y]`.
 
+use crate::Polygon;
+
 type Pt = [f64; 2];
 
 /// Clips a polyline, returning the parts inside `rect`.
@@ -112,6 +114,27 @@ pub fn clip_ring(ring: &[Pt], [x0, y0, x1, y1]: [f64; 4]) -> Vec<Pt> {
         }
     }
     out
+}
+
+/// Clips polygons, so that whatever works on them next does not have to look at all of a long
+/// road. Parts of one polygon stay joined along the border as in [`clip_ring`]: to hide that,
+/// clip to more than what is drawn.
+#[must_use]
+pub fn clip_polygons(polygons: &[Polygon], rect: [f64; 4]) -> Vec<Polygon> {
+    polygons
+        .iter()
+        .filter_map(|rings| {
+            let exterior = clip_ring(&rings[0], rect);
+            if exterior.len() < 3 {
+                return None;
+            }
+            let holes = rings[1..]
+                .iter()
+                .map(|hole| clip_ring(hole, rect))
+                .filter(|hole| hole.len() >= 3);
+            Some(std::iter::once(exterior).chain(holes).collect())
+        })
+        .collect()
 }
 
 #[cfg(test)]
