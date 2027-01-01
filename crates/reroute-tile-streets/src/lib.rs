@@ -96,6 +96,9 @@ pub struct StreetShapes {
     pub oneway: Option<Ring>,
 }
 
+/// One cell of the street tiles' grid, in square metres. Nothing smaller can be drawn.
+const GRID_CELL: f64 = 0.01;
+
 /// Local metres east and north of the first node. Mercator scale varies with latitude.
 struct Frame {
     origin: WorldPoint,

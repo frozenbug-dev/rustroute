@@ -4,17 +4,23 @@ use crate::{
     junction::extents,
     markings::{distance, project, sample},
     network::Ends,
+    offset::{remove_spikes, union},
     trim,
 };
 use i_overlay::{
     core::{fill_rule::FillRule, overlay_rule::OverlayRule},
-    float::{clip::FloatClip, simplify::SimplifyShape, single::SingleFloatOverlay},
+    float::{clip::FloatClip, single::SingleFloatOverlay},
     mesh::float::{outline::offset::OutlineOffset, style::OutlineStyle},
     string::clip::ClipRule,
 };
 use reroute_tile_core::WorldPoint;
-use reroute_tile_geom::{Polygon, Ring, line_length};
+use reroute_tile_geom::{Polygon, Ring, clip_polygons, fill_pinholes, line_length};
 use std::collections::BTreeMap;
+
+/// Areas closer than twice this are one surface, in metres. A lane can have a vertex in the
+/// middle of its neighbour's edge, and rounding then leaves a slit under a millimetre wide that
+/// an inset would turn into a gap of 32 cm.
+const SEAM: f64 = 0.005;
 
 #[derive(Debug, Clone)]
 pub struct Crossing {
@@ -68,14 +74,6 @@ impl Stripes {
             )
             .map(|p| p.iter().map(local).collect::<Polygon>())
             .collect::<Vec<_>>();
-            // Union before insetting so lane seams do not cut across the paint.
-            // Leave room for independent rounding of curb and paint on the z15 grid.
-            let mask = areas
-                .simplify_shape(FillRule::NonZero)
-                .outline(&OutlineStyle::new(-0.16));
-            if mask.is_empty() {
-                continue;
-            }
             // Centre half-metre bars at one-metre intervals along each crossing, measured
             // square to the road when the crossing is oblique.
             let sine = |d: [f64; 2]| {
@@ -104,6 +102,13 @@ impl Stripes {
                     corner(-0.25, HALF_WIDTH),
                 ]);
             }
+            // Join the areas and close their seams before insetting, or the seams would cut
+            // across the paint. Leave room for independent rounding of curb and paint on the
+            // z15 grid.
+            let areas = clip_polygons(&areas, box_around(bars.iter().flatten(), 1.));
+            let mask = joined(&areas)
+                .outline(&OutlineStyle::new(SEAM))
+                .outline(&OutlineStyle::new(-0.16 - SEAM));
             for polygon in bars.overlay(&mask, OverlayRule::Intersect, FillRule::NonZero) {
                 self.polygons
                     .push(polygon.iter().map(|r| frame.line(r)).collect());
@@ -472,10 +477,40 @@ impl Crossing {
             }
         }
         // Grow the pieces a little, or a seam between two of them would end the crossing.
-        areas
-            .simplify_shape(FillRule::NonZero)
-            .outline(&OutlineStyle::new(0.02))
+        joined(&clip_polygons(&areas, box_around(line, 1.))).outline(&OutlineStyle::new(0.02))
     }
+}
+
+/// The box around points, `margin` metres wider on all sides: left, bottom, right and top.
+fn box_around<'p>(points: impl IntoIterator<Item = &'p [f64; 2]>, margin: f64) -> [f64; 4] {
+    let mut b = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    for p in points {
+        for i in 0..2 {
+            b[i] = b[i].min(p[i] - margin);
+            b[i + 2] = b[i + 2].max(p[i] + margin);
+        }
+    }
+    b
+}
+
+/// The union of neighbouring areas in metres, without the pinholes and slits that rounding
+/// leaves along their seams.
+fn joined(areas: &Vec<Polygon>) -> Vec<Polygon> {
+    /// Steps per metre: wide enough to hide the nanometres lost on the way to world coordinates
+    /// and back.
+    const GRID: f64 = 1000.;
+    let mut union = union(areas, GRID);
+    fill_pinholes(&mut union, crate::GRID_CELL);
+    for ring in union.iter_mut().flatten() {
+        remove_spikes(ring);
+    }
+    union.retain(|p| p[0].len() >= 3);
+    union
 }
 
 /// Crossings this close to a junction may stand in the main road's lanes, in metres: the

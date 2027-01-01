@@ -1812,6 +1812,54 @@ fn crossing_bars_lie_along_the_road_even_when_the_path_is_oblique() {
     assert!(spread(&bars(true, [[-15., -1.], [15., 1.]])) < 3.1);
 }
 
+/// Roads in 24 directions through one place, as functions that turn metres along the road and to
+/// its left into a point. Mappers often split a road in the middle, and its halves are rounded on
+/// their own. In most directions they then meet with a seam a fraction of a millimetre wide.
+fn directions() -> impl Iterator<Item = impl Fn(f64, f64) -> [f64; 2]> {
+    (0..24).map(|step| {
+        // No multiple of 45 degrees, where the edges of both halves are exact.
+        let (sin, cos) = (f64::from(step) * std::f64::consts::TAU / 24. + 0.01).sin_cos();
+        move |along: f64, left: f64| [along * cos - left * sin, along * sin + left * cos]
+    })
+}
+
+#[test]
+fn stripes_are_whole_where_a_road_is_split_at_the_crossing() {
+    let painted = |segments: &[RoadSegment], crossing: &Crossing| {
+        let network = render_network_with_crossings(segments, std::slice::from_ref(crossing));
+        let bars = local(&network.crossings[0].polygons);
+        (bars.len(), polygons_area(&bars))
+    };
+    for tags in [
+        &[("highway", "secondary"), ("lanes", "2")][..],
+        &[
+            ("highway", "secondary"),
+            ("lanes", "3"),
+            ("lanes:forward", "2"),
+        ],
+        &[("highway", "primary"), ("lanes", "4"), ("sidewalk", "both")],
+    ] {
+        let section = road(tags);
+        for (i, at) in directions().enumerate() {
+            let [start, node, end] = [-60., 0., 60.].map(|along| at(along, 0.));
+            let crossing = node_crossing(node, [at(0., -12.), at(0., 12.)], true);
+            let whole = frame().line(&[start, node, end]);
+            let halves = [[start, node], [node, end]].map(|half| frame().line(&half));
+            let (bars, area) = painted(&[segment([1, 3], &whole, &section)], &crossing);
+            let split = painted(
+                &[
+                    segment([1, 2], &halves[0], &section),
+                    segment([2, 3], &halves[1], &section),
+                ],
+                &crossing,
+            );
+            assert!(bars > 0);
+            assert_eq!(split.0, bars, "{tags:?}, direction {i}");
+            assert!((split.1 - area).abs() < 0.01, "{tags:?}, direction {i}");
+        }
+    }
+}
+
 #[test]
 fn lane_lines_stop_at_the_stripes() {
     let line = frame().line(&[[-50., 0.], [50., 0.]]);

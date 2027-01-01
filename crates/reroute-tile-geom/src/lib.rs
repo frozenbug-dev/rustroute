@@ -12,7 +12,7 @@ mod simplify;
 use reroute_tile_core::{TileCoord, TileGeom, WorldPoint};
 
 pub use clip::{clip_line, clip_polygons, clip_ring};
-pub use mask::TileMask;
+pub use mask::{TileMask, fill_pinholes};
 pub use measure::{
     WORLD_METERS, line_length, line_middle, point_in_ring, point_on_surface, polygons_area,
     ring_signed_area,

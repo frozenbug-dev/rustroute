@@ -2,7 +2,7 @@
 
 use i_overlay::{
     core::{fill_rule::FillRule, overlay_rule::OverlayRule},
-    float::{simplify::SimplifyShape, single::SingleFloatOverlay},
+    float::{scale::FixedScaleFloatOverlay, simplify::SimplifyShape, single::SingleFloatOverlay},
 };
 use reroute_tile_geom::{Polygon, Ring, polygons_area};
 
@@ -160,6 +160,16 @@ impl Side {
                 .overlay(&right.area, OverlayRule::Union, FillRule::NonZero)
         }
     }
+}
+
+/// The union of areas on a grid of `steps` per metre. The library's own choice is the finest
+/// grid the areas fit on. There, areas that share an edge cross each other many times along it,
+/// which takes several passes to sort out and can leave slits between them.
+pub(super) fn union(areas: &Vec<Polygon>, steps: f64) -> Vec<Polygon> {
+    let nothing = Vec::<Polygon>::new();
+    areas
+        .overlay_with_fixed_scale(&nothing, OverlayRule::Subject, FillRule::NonZero, steps)
+        .unwrap_or_else(|_| areas.simplify_shape(FillRule::NonZero))
 }
 
 /// A difference of two buffers can run out and back along the same end
