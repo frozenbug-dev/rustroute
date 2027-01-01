@@ -4,6 +4,7 @@ use crate::{
     holds::holds,
     markings::{beside, distance, project, sample},
     offset::{parallel, remove_spikes, union},
+    scope::Scope,
 };
 use i_overlay::{
     core::{fill_rule::FillRule, overlay_rule::OverlayRule},
@@ -21,6 +22,8 @@ use std::f64::consts::{PI, TAU};
 /// How far along an arm two curbs may meet, in metres. Keeps a junction within the street
 /// tile's neighbourhood.
 const REACH: f64 = 80.;
+/// Pieces of asphalt up to this size are left out, in square metres.
+const CRUMB: f64 = 0.5;
 /// Steps per metre of the grid that the pieces of a junction are joined on. It is far finer than
 /// what is drawn, and far coarser than the last bits in which two ways to compute an edge differ.
 const GRID: f64 = 100_000.;
@@ -60,6 +63,16 @@ pub struct Junction {
     pub strips: Vec<(PartKind, Vec<Polygon>)>,
     /// Some corner reaches past an arm's cut, over the arm's own sidewalk.
     pub overflows: bool,
+}
+
+impl Junction {
+    /// The cuts of a junction whose shapes nobody sees.
+    fn cut(trims: Vec<f64>) -> Self {
+        Self {
+            trims,
+            ..Self::default()
+        }
+    }
 }
 
 struct End {
@@ -505,7 +518,13 @@ fn taper_length(a: &End, b: &End, bend: f64) -> f64 {
     (width_step(a, b) * rate + half * bend.tan() + 0.01).min(most)
 }
 
-fn continuation(a: &mut End, b: &mut End, bend: f64, frame: &Frame) -> Option<Junction> {
+fn continuation(
+    a: &mut End,
+    b: &mut End,
+    bend: f64,
+    frame: &Frame,
+    scope: Option<&Scope>,
+) -> Option<Junction> {
     let left = (a.curb[0] - b.curb[1]).abs();
     let right = (a.curb[1] - b.curb[0]).abs();
     let step = width_step(a, b);
@@ -521,6 +540,9 @@ fn continuation(a: &mut End, b: &mut End, bend: f64, frame: &Frame) -> Option<Ju
     );
     if carriageway.len() != 1 {
         return None;
+    }
+    if scope.is_some_and(|s| !s.meets_junction(frame, [&*a, &*b], &[])) {
+        return Some(Junction::cut(vec![a.trim, b.trim]));
     }
     let mut result = Junction {
         trims: vec![a.trim, b.trim],
@@ -593,6 +615,32 @@ fn gap(a: &End, b: &End) -> f64 {
 /// The corner between each arm and the next counterclockwise.
 type Corners = Vec<Option<Corner>>;
 
+impl Scope {
+    /// Whether any shape of a junction can show in the scope. Curves and corners stay within
+    /// a road's width of the arms, up to their cuts or the ends of the corners' arcs.
+    fn meets_junction<'e>(
+        &self,
+        frame: &Frame,
+        ends: impl IntoIterator<Item = &'e End>,
+        corners: &[&Corners],
+    ) -> bool {
+        let mut hull = Ring::new();
+        let mut width = 0_f64;
+        for (i, e) in ends.into_iter().enumerate() {
+            let arcs = corners.iter().flat_map(|c| {
+                let before = c[(i + c.len() - 1) % c.len()];
+                [c[i].map(|c| c.arc[0]), before.map(|c| c.arc[1])]
+            });
+            let along = arcs.flatten().fold(e.trim, f64::max);
+            hull.extend(stretch(&e.axis, 0., along));
+            for side in [e.outer, e.curb, e.beyond.0, e.beyond.1] {
+                width = width.max(side[0] + side[1]);
+            }
+        }
+        self.meets(&frame.line(&hull), width + 1.)
+    }
+}
+
 fn boundary(ends: &[End], corners: &Corners, outer: bool) -> Vec<Polygon> {
     let mut ring = Ring::new();
     for (i, (a, corner)) in ends.iter().zip(corners).enumerate() {
@@ -654,11 +702,20 @@ fn with_stubs(area: &Vec<Polygon>, ends: &[End], outer: bool) -> Vec<Polygon> {
     area.overlay(&stubs, OverlayRule::Union, FillRule::NonZero)
 }
 
+/// Whether the asphalt is sure to hold more than a crumb: every arm is paved from the node to
+/// its cut. Short or nearly uncut arms have to be looked at.
+fn is_paved(ends: &[End]) -> bool {
+    ends.iter().any(|e| {
+        let straight = e.trim.min(distance(e.axis[0], e.axis[1]));
+        straight * (e.curb[0] + e.curb[1]) > 2. * CRUMB
+    })
+}
+
 /// Drop the crumbs that nearly touching curves leave behind. A corner that reaches past a
 /// short arm may stay a piece of its own: the arm's asphalt joins it to the rest.
 fn without_crumbs(mut asphalt: Vec<Polygon>) -> Option<Vec<Polygon>> {
     if asphalt.len() > 1 {
-        asphalt.retain(|p| polygons_area(std::slice::from_ref(p)) > 0.5);
+        asphalt.retain(|p| polygons_area(std::slice::from_ref(p)) > CRUMB);
     }
     (!asphalt.is_empty()).then_some(asphalt)
 }
@@ -687,13 +744,14 @@ fn cut_corners(ends: &mut [End], corners: [&Corners; 2]) {
 /// carriageway. On closely spaced junctions the corner curves can cross and
 /// leave separate pieces of asphalt, in which case the roads keep their ends.
 pub fn junction(arms: &[Arm<'_>]) -> Option<Junction> {
-    at_split(arms, None, None).map(|(junction, _)| junction)
+    at_split(arms, None, None, None).map(|(junction, _)| junction)
 }
 
 pub(super) fn at_split(
     arms: &[Arm<'_>],
     split: Option<&crate::divided::Split>,
     groups: Option<&crate::connectivity::Groups>,
+    scope: Option<&Scope>,
 ) -> Option<(Junction, Option<[usize; 2]>)> {
     let structure = crate::Structure::shared(arms.iter().map(|arm| &arm.section.structure));
     let (mut result, median) = build_junction(
@@ -701,6 +759,7 @@ pub(super) fn at_split(
         structure.kind == crate::StructureKind::Bridge,
         split,
         groups,
+        scope,
     )?;
     result.structure = structure;
     Some((result, median))
@@ -711,6 +770,7 @@ fn build_junction(
     bridge: bool,
     split: Option<&crate::divided::Split>,
     groups: Option<&crate::connectivity::Groups>,
+    scope: Option<&Scope>,
 ) -> Option<(Junction, Option<[usize; 2]>)> {
     let first = arms.first()?;
     let origin = *if first.at_start {
@@ -730,7 +790,7 @@ fn build_junction(
     if let [a, b] = ends.as_mut_slice() {
         let bend = (gap(a, b) - PI).abs();
         if bend <= 35_f64.to_radians() {
-            let mut j = continuation(a, b, bend, &frame)?;
+            let mut j = continuation(a, b, bend, &frame, scope)?;
             if bridge {
                 j.edges = vec![
                     frame.line(&curve(a, a.outer[0], b, -b.outer[1])),
@@ -768,6 +828,12 @@ fn build_junction(
     let branches = Branches::open(&mut ends, groups);
     let median = branches.as_ref().and_then(|b| b.median(&ends));
     let pair = median.as_ref().map(|m| m.roads);
+    // Only now is it known how far the junction reaches, and where its roads are cut.
+    if scope.is_some_and(|s| !s.meets_junction(&frame, &ends, &[&curbs, &outers]))
+        && is_paved(&ends)
+    {
+        return Some((Junction::cut(trims(&ends)), pair));
+    }
     let mut result = if let Some(branches) = branches {
         let seam = split.map_or(&[][..], |s| &s.seam);
         fork(

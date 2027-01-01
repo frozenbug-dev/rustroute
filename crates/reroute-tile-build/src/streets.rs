@@ -136,10 +136,6 @@ struct Tiles<'a, 'b> {
     elevation: Option<(ColId, Value)>,
 }
 
-fn raised(s: &Structure) -> bool {
-    s.kind == StructureKind::Bridge || (s.layer > 0 && s.kind != StructureKind::Tunnel)
-}
-
 impl Tiles<'_, '_> {
     fn add(&mut self, layer: Layer, structure: &Structure, kind: &str, geometry: &WorldGeom) {
         let mut attrs = vec![
@@ -339,9 +335,13 @@ impl Tiles<'_, '_> {
         sources: &[u64],
         connectivity: &Connectivity,
     ) {
-        let network = render_network_with_connectivity(segments, crossings, connectivity, |i| {
-            (sources[i] >> SEGMENT_BITS) as i64
-        });
+        let network = render_network_with_connectivity(
+            segments,
+            crossings,
+            connectivity,
+            |i| (sources[i] >> SEGMENT_BITS) as i64,
+            self.owner.map(view),
+        );
         for portal in reroute_tile_streets::tunnel_portals(segments, &network) {
             self.portal(portal);
         }
@@ -377,13 +377,13 @@ impl Tiles<'_, '_> {
                 continue;
             };
             self.elevation = None;
-            if raised(&segment.section.structure) {
+            if segment.section.structure.raised() {
                 let profile = Value::from(source.to_string());
                 self.elevation = Some((ColId(5), profile.clone()));
                 self.profile(segment, heights, street.trims, &profile);
             }
             let s = &segment.section.structure;
-            if raised(s) || s.kind == StructureKind::Tunnel {
+            if s.edged() {
                 for edge in street.edges {
                     self.add(Layer::Edge, s, "edge", &WorldGeom::Line(edge));
                 }
@@ -635,7 +635,7 @@ impl Way {
     /// Roads that crossings are painted on.
     fn shared_at(&self, i: usize, shared: impl Fn(i64) -> bool) -> bool {
         if self.path {
-            raised(&self.section.structure) && shared(-self.refs[i])
+            self.section.structure.raised() && shared(-self.refs[i])
         } else {
             shared(self.refs[i])
         }
@@ -862,7 +862,7 @@ impl Extension {
                 }
             }
         }
-        if !path || raised(&section.structure) {
+        if !path || section.structure.raised() {
             for &id in refs {
                 self.shared.add(if path { -id } else { id });
             }
@@ -901,6 +901,18 @@ fn neighbors(line: &[WorldPoint]) -> Rect {
         }
     }
     (lo, hi)
+}
+
+/// What a tile can show, including its buffer, in world coordinates.
+fn view(tile: TileCoord) -> [f64; 4] {
+    let n = f64::from(1_u32 << tile.z);
+    let buffer = BUFFER / f64::from(EXTENT);
+    [
+        (f64::from(tile.x) - buffer) / n,
+        (f64::from(tile.y) - buffer) / n,
+        (f64::from(tile.x + 1) + buffer) / n,
+        (f64::from(tile.y + 1) + buffer) / n,
+    ]
 }
 
 fn rect_tiles((lo, hi): Rect) -> impl Iterator<Item = TileCoord> {
@@ -1144,7 +1156,7 @@ fn segment_ways(
         |(tile_out, junction_out, buf, entry), group| {
             for data in group.features() {
                 let mut way = Way::decode(data);
-                if way.path && !raised(&way.section.structure) {
+                if way.path && !way.section.structure.raised() {
                     for &id in &way.refs {
                         if path_nodes.binary_search(&-id).is_ok() {
                             junction_out.add((-id) as u64, segment_source(way.id, 0), &[0]);
@@ -1187,7 +1199,7 @@ fn segment_ways(
                     }
                     // Skip geometry decoding at junctions without a bridge or a turn pocket.
                     entry.push(
-                        u8::from(raised(&way.section.structure))
+                        u8::from(way.section.structure.raised())
                             | u8::from(way.section.has_pockets()) << 1
                             | u8::from(way.restricted) << 2,
                     );
@@ -1195,7 +1207,7 @@ fn segment_ways(
                     // A lone ground arm cannot carry a shift or trim into
                     // another road. Raised ends still feed the bridge graph.
                     for node in nodes.into_iter().filter(|&n| {
-                        raised(&way.section.structure) || (n >= 0 && shared.contains(n))
+                        way.section.structure.raised() || (n >= 0 && shared.contains(n))
                     }) {
                         junction_out.add(node as u64, source, entry);
                     }

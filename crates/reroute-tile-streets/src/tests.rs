@@ -24,7 +24,7 @@ const STREET: [StreetPart; 3] = [
     },
 ];
 
-fn frame() -> Frame {
+pub(crate) fn frame() -> Frame {
     Frame::new(lon_lat_to_world(26.1, 44.43))
 }
 
@@ -325,6 +325,7 @@ fn signals_stop_incoming_lanes_and_clear_crossings() {
             trims,
             signals: &[signal],
             crossings,
+            scope: None,
         };
         section
             .render(&east(100.), &ctx)
@@ -2433,7 +2434,7 @@ fn connectivity_places_the_shared_lane_at_the_correct_branch() {
     });
     let mut c = Connectivity::default();
     let render = |c: &Connectivity| {
-        render_network_with_connectivity(&segments, &[], c, |i| i as i64 + 10)
+        render_network_with_connectivity(&segments, &[], c, |i| i as i64 + 10, None)
             .junctions
             .remove(&1)
             .unwrap()
@@ -2503,7 +2504,7 @@ fn revolutiei_keeps_five_lanes_between_the_merge_and_split() {
     c.insert(1, 12, 10, "1:(1),2|2:(3),4,(5)");
     c.insert(2, 10, 13, "1:1|2:2");
     c.insert(2, 10, 14, "3:1|4:2|5:3");
-    let network = render_network_with_connectivity(&segments, &[], &c, |i| i as i64 + 10);
+    let network = render_network_with_connectivity(&segments, &[], &c, |i| i as i64 + 10, None);
     assert!(network.roads.iter().all(Option::is_some));
     assert!(network.junctions.contains_key(&6));
     let untagged = render_network(&segments);
@@ -3099,7 +3100,7 @@ fn curved_exit_keeps_the_fork_clear_between_separate_lane_groups() {
     connections.insert(1, 10, 11, "1:1|2:2");
     connections.insert(1, 10, 12, "3:1|4:2");
     let network =
-        render_network_with_connectivity(&segments, &[], &connections, |i| [10, 11, 12][i]);
+        render_network_with_connectivity(&segments, &[], &connections, |i| [10, 11, 12][i], None);
     let j = &network.junctions[&1];
     // Two full lanes on either side of the common edge. Measure
     // perpendicular to the incoming tangent at the split, in metres.
@@ -3165,7 +3166,7 @@ fn shared_merge_does_not_squeeze_two_dividers_into_one_lane() {
     let mut c = Connectivity::default();
     c.insert(2, 10, 12, "1:(1),2|2:3,(4)");
     c.insert(2, 11, 12, "1:1|2:2,3|3:4");
-    let network = render_network_with_connectivity(&segments, &[], &c, |i| [10, 11, 12][i]);
+    let network = render_network_with_connectivity(&segments, &[], &c, |i| [10, 11, 12][i], None);
     let j = &network.junctions[&2];
     // The incoming branches share a lane. Independent divider curves
     // used to squeeze it to 1.6 m beside the node.

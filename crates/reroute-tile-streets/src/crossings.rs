@@ -599,6 +599,7 @@ fn main_road(
 }
 
 // Bounds in world coordinates. A margin lets nearby stripes affect stop lines.
+#[derive(Debug)]
 pub(super) struct Bounds([f64; 4]);
 
 impl Bounds {
@@ -642,6 +643,17 @@ impl Bounds {
         let [x, y, r, b] = self.0;
         let [x2, y2, r2, b2] = other.0;
         x <= r2 && x2 <= r && y <= b2 && y2 <= b
+    }
+    pub(super) fn contains(&self, other: &Self) -> bool {
+        let [x, y, r, b] = self.0;
+        let [x2, y2, r2, b2] = other.0;
+        x <= x2 && r2 <= r && y <= y2 && b2 <= b
+    }
+    /// Left, bottom, right and top in local metres, `margin` metres wider on all sides.
+    pub(super) fn local(&self, frame: &Frame, margin: f64) -> [f64; 4] {
+        let [x, y, r, b] = self.0;
+        let [[left, bottom], [right, top]] = [frame.local([x, b]), frame.local([r, y])];
+        [left - margin, bottom - margin, right + margin, top + margin]
     }
 }
 

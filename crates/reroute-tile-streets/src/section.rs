@@ -592,6 +592,11 @@ fn placement(parts: &[StreetPart], oneway: Option<Direction>, t: &Tags<'_>) -> f
 }
 
 impl CrossSection {
+    /// The widest extent to either side of the line, in metres.
+    pub(crate) fn reach(&self) -> f64 {
+        crate::reach(&self.parts, self.line_offset)
+    }
+
     /// Standalone walking routes may carry a parallel cycle strip.
     pub fn walking_path(&self) -> bool {
         matches!(self.parts.as_slice(), [walk] | [walk, StreetPart { kind: CycleTrack(_), .. }] if walk.kind.is_pedestrian())

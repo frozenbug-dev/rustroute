@@ -1,7 +1,7 @@
 //! Parking bays, lane arrows and stop bars. Distances are in local metres.
 use crate::{
     CrossSection, Direction, Frame, MarkingKind, ParkingOrientation, PartKind, Side, StreetPart,
-    StreetShapes, build, trim,
+    StreetShapes, build_within, scope::Scope, trim,
 };
 use reroute_tile_core::WorldPoint;
 use reroute_tile_geom::{Ring, line_length};
@@ -52,6 +52,8 @@ pub struct Approaches<'a> {
     pub signals: &'a [Signal],
     /// Nearby zebra crossing center lines in world coordinates.
     pub crossings: &'a [Ring],
+    /// What has to be drawn, if not everything.
+    pub(crate) scope: Option<&'a Scope>,
 }
 
 pub(crate) fn distance(a: Point, b: Point) -> f64 {
@@ -225,7 +227,14 @@ fn canonical(turn: &str) -> String {
 impl CrossSection {
     /// Construct lane geometry and markings from a world line and nearby mapped features.
     pub fn render(&self, line: &[WorldPoint], ctx: &Approaches<'_>) -> Option<StreetShapes> {
-        let mut shapes = build(line, &self.parts, self.line_offset, self.marked, ctx.trims)?;
+        let mut shapes = build_within(
+            line,
+            &self.parts,
+            self.line_offset,
+            self.marked,
+            ctx.trims,
+            ctx.scope,
+        )?;
         let frame = Frame::new(line[0]);
         let local = |points: &[Point]| points.iter().map(|&p| frame.local(p)).collect::<Ring>();
         let road = local(line);

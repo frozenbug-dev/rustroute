@@ -67,6 +67,9 @@ impl CrossSection {
     }
 }
 
+/// The longest approach, in metres.
+pub(crate) const APPROACH: f64 = 60.;
+
 #[derive(Debug)]
 pub struct Portal {
     pub node: i64,
@@ -143,7 +146,7 @@ pub fn tunnel_portals(roads: &[RoadSegment<'_>], network: &crate::Network) -> Ve
                 0.9
             };
             let length = line_length(&line);
-            let mut run = (length * fraction).min(60.);
+            let mut run = (length * fraction).min(APPROACH);
             if road.section.walking_path() {
                 let surface = &network.roads[index].as_ref()?.surface;
                 // Keep the entire mouth at the tagged endpoint. Stop short of the

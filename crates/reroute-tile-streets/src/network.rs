@@ -7,6 +7,7 @@ use crate::{
     crossings::Bounds,
     junction::at_split,
     markings::{project, sample},
+    scope::Scope,
 };
 use i_overlay::{
     core::{fill_rule::FillRule, overlay_rule::OverlayRule},
@@ -61,15 +62,25 @@ pub fn render_network_with_crossings(
     segments: &[RoadSegment<'_>],
     crossings: &[Crossing],
 ) -> Network {
-    render_network_with_connectivity(segments, crossings, &crate::Connectivity::default(), |_| 0)
+    render_network_with_connectivity(
+        segments,
+        crossings,
+        &crate::Connectivity::default(),
+        |_| 0,
+        None,
+    )
 }
 
-/// The way lookup follows the segment order, including pieces split at slip roads.
+/// The way lookup follows the segment order, including pieces split at slip roads. With a
+/// `tile` (left, top, right and bottom in world coordinates, including its buffer), only the
+/// shapes that can show in it are complete: other roads are left out or cut short, and other
+/// junctions are empty.
 pub fn render_network_with_connectivity(
     segments: &[RoadSegment<'_>],
     crossings: &[Crossing],
     connectivity: &crate::Connectivity,
     way: impl Fn(usize) -> i64,
+    tile: Option<[f64; 4]>,
 ) -> Network {
     let (ends, mut contexts) = connect(segments);
     let groups = connectivity.at_nodes(&ends, segments, &way);
@@ -77,6 +88,8 @@ pub fn render_network_with_connectivity(
     crate::divided::pair_forks(segments, &ends, &groups, &mut splits, &mut lines);
     let crossings = follow(crossings, segments, &lines);
     let segments = &*with_lines(segments, &lines);
+    let scope = tile.map(|tile| Scope::new(tile, segments, &crossings));
+    let scope = scope.as_ref();
     let mut junctions = BTreeMap::new();
     let mut medians = Vec::new();
     for (&node, roads) in &ends {
@@ -95,7 +108,7 @@ pub fn render_network_with_connectivity(
         for &(i, end) in roads {
             contexts[i].arms[end] = arms.len();
         }
-        let Some((j, median)) = at_split(&arms, splits.get(&node), groups.get(&node)) else {
+        let Some((j, median)) = at_split(&arms, splits.get(&node), groups.get(&node), scope) else {
             continue;
         };
         for (&(i, end), &trim) in roads.iter().zip(&j.trims) {
@@ -109,6 +122,7 @@ pub fn render_network_with_connectivity(
     let mut boxes = Boxes::new(segments, &junctions);
     let mut crossings: Vec<_> = crossings
         .iter()
+        .filter(|c| scope.is_none_or(|s| s.needs(c)))
         .filter_map(|c| match c.at {
             Some(at) => c.place(at, segments, &contexts, &junctions, &boxes, &ends),
             None => c.clip(segments, &contexts, &junctions, &boxes),
@@ -118,7 +132,11 @@ pub fn render_network_with_connectivity(
         .iter()
         .zip(contexts)
         .enumerate()
-        .map(|(i, (s, ctx))| {
+        .map(|(i, (s, mut ctx))| {
+            if scope.is_some_and(|scope| !scope.meets(s.line, s.section.reach())) {
+                return None;
+            }
+            ctx.scope = scope;
             let mut road = render_road(s, &ctx, &crossings)?;
             if ctx.arms.iter().all(|&n| n >= 3) {
                 omit_isolated_markings(&mut road, segments, &ends, &junctions, i);
@@ -145,7 +163,7 @@ pub fn render_network_with_connectivity(
         crossing.paint(segments, &roads, &junctions, &boxes);
         crossing.interrupt(&mut roads, &mut junctions, segments, &boxes);
     }
-    clip_walkways(segments, &mut roads, &junctions, &boxes);
+    clip_walkways(segments, &mut roads, &junctions, &boxes, scope);
     clip_sidewalks(segments, &ends, &mut roads, &mut junctions);
     Network {
         roads,
@@ -657,6 +675,7 @@ fn clip_walkways(
     roads: &mut [Option<StreetShapes>],
     junctions: &BTreeMap<i64, Junction>,
     boxes: &Boxes,
+    scope: Option<&Scope>,
 ) {
     for (i, segment) in segments.iter().enumerate() {
         let section = segment.section;
@@ -685,6 +704,7 @@ fn clip_walkways(
         let pieces = segment
             .line
             .windows(2)
+            .filter(|piece| scope.is_none_or(|s| s.meets(piece, width)))
             .map(|piece| Bounds::new(piece, width / frame.scale))
             .collect::<Vec<_>>();
         let bounds = Bounds::around(&pieces);
@@ -708,6 +728,7 @@ fn clip_walkways(
         let caps = [segment.line.first(), segment.line.last()]
             .into_iter()
             .flatten()
+            .filter(|&&p| scope.is_none_or(|s| s.meets(&[p], width)))
             .map(|&p| vec![cap(frame.local(p), radius)]);
         // The ends and the path wind the same way, so together they fill as one area.
         let rounded = path
@@ -742,7 +763,7 @@ fn clip_walkways(
                 }
             }
         }
-        if mask.is_empty() {
+        if mask.is_empty() || (scope.is_some() && !section.structure.edged()) {
             continue;
         }
         let rule = ClipRule {

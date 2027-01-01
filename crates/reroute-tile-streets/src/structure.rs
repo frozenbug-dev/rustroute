@@ -99,6 +99,18 @@ impl Structure {
         result
     }
 
+    /// Above the ground: bridges, and anything else on a positive layer.
+    #[must_use]
+    pub fn raised(&self) -> bool {
+        self.kind == StructureKind::Bridge || (self.layer > 0 && self.kind != StructureKind::Tunnel)
+    }
+
+    /// Whether tiles show lines along the sides of the street. On the ground nobody sees them.
+    #[must_use]
+    pub fn edged(&self) -> bool {
+        self.raised() || self.kind == StructureKind::Tunnel
+    }
+
     /// A positive or negative layer can be implicit on a bridge or tunnel.
     /// Covered streets remain at street level unless tagged otherwise.
     pub(crate) fn level(&self) -> i8 {

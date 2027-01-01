@@ -22,6 +22,7 @@ pub use network::{
 mod offset;
 mod parking;
 pub use parking::round_parking_lot;
+mod scope;
 mod section;
 mod structure;
 mod tunnel;
@@ -36,6 +37,7 @@ mod tests;
 use offset::Side;
 use reroute_tile_core::WorldPoint;
 use reroute_tile_geom::{Polygon, Ring, WORLD_METERS, line_length};
+use scope::Scope;
 use std::f64::consts::PI;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +174,12 @@ fn trim(line: &[[f64; 2]], start: f64, end: f64) -> Option<Ring> {
     (result.len() >= 2).then_some(result)
 }
 
+/// The widest extent of a street to either side of its line, in metres.
+fn reach(parts: &[StreetPart], line_offset: f64) -> f64 {
+    let width = parts.iter().map(|p| p.width).sum::<f64>();
+    line_offset.abs().max((width - line_offset).abs())
+}
+
 /// Build strips along a world line. The line offset is measured in metres from the
 /// left edge. Trims are metres from the start and end of the way, respectively.
 pub fn build(
@@ -180,6 +188,18 @@ pub fn build(
     line_offset: f64,
     marked: bool,
     trims: [f64; 2],
+) -> Option<StreetShapes> {
+    build_within(line, parts, line_offset, marked, trims, None)
+}
+
+/// Like [`build`], but only the stretch in `scope` needs its areas and edges.
+fn build_within(
+    line: &[WorldPoint],
+    parts: &[StreetPart],
+    line_offset: f64,
+    marked: bool,
+    trims: [f64; 2],
+    scope: Option<&Scope>,
 ) -> Option<StreetShapes> {
     if parts.is_empty()
         || parts.iter().any(|p| !p.width.is_finite() || p.width <= 0.0)
@@ -191,8 +211,12 @@ pub fn build(
     let frame = Frame::new(*line.first()?);
     let local: Vec<_> = line.iter().map(|&p| frame.local(p)).collect();
     let line = trim(&local, trims[0], trims[1])?;
+    let near = match scope {
+        Some(scope) => scope.crop(&frame, &line, reach(parts, line_offset))?,
+        None => &line,
+    };
     // Round at the shared boundary, so neighbouring lanes use exactly the same edge.
-    let side = |d: f64| Side::new(&line, (d * 1000.0 + 0.5).floor() / 1000.0);
+    let side = |d: f64| Side::new(near, (d * 1000.0 + 0.5).floor() / 1000.0);
     let mut offset = line_offset;
     let mut sides = vec![side(offset)];
     for part in parts {
