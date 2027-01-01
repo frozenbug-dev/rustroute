@@ -765,39 +765,32 @@ fn build_junction(
         corners(&ends, true)
     };
     cut_corners(&mut ends, [&curbs, &outers]);
-    let mut median = None;
-    let mut result = if ends.len() >= 3
-        && let Some(single) = ends
-            .iter()
-            .position(|a| ends.iter().all(|b| a.index == b.index || opposite(a, b)))
-    {
-        let mut j = fork(
-            &mut ends,
-            single,
+    let branches = Branches::open(&mut ends, groups);
+    let median = branches.as_ref().and_then(|b| b.median(&ends));
+    let pair = median.as_ref().map(|m| m.roads);
+    let mut result = if let Some(branches) = branches {
+        let seam = split.map_or(&[][..], |s| &s.seam);
+        fork(
+            &ends,
+            &branches,
             &frame,
             bridge,
             [&curbs, &outers],
             groups,
-            split.map_or(&[][..], |s| &s.seam),
-        )?;
-        if ends.len() == 3 {
-            let out = &ends[(single + 1) % 3];
-            let back = &ends[(single + 2) % 3];
-            if let Some(lines) = median_lines(&ends[single], out, back) {
-                j.markings
-                    .retain(|(kind, _)| !matches!(kind, MarkingKind::Lane | MarkingKind::Center));
-                j.markings.extend(
-                    lines
-                        .into_iter()
-                        .map(|(kind, line)| (kind, frame.line(&line))),
-                );
-                median = Some([out.index, back.index]);
-            }
-        }
-        j
+            seam,
+        )?
     } else {
         intersection(&ends, &frame, bridge, [&curbs, &outers])?
     };
+    if let Some(Median { lines, .. }) = median {
+        result
+            .markings
+            .retain(|(kind, _)| !matches!(kind, MarkingKind::Lane | MarkingKind::Center));
+        let lines = lines.into_iter();
+        result
+            .markings
+            .extend(lines.map(|(kind, line)| (kind, frame.line(&line))));
+    }
     result.overflows = [&curbs, &outers].into_iter().any(|corners| {
         corners.iter().enumerate().any(|(i, c)| {
             c.is_some_and(|c| {
@@ -808,7 +801,16 @@ fn build_junction(
     // Forks can change the trims, and their lane counts need not match for
     // a cycle or bus lane to have one clear continuation across the split.
     connect_strips(&ends, &curbs, arms, &frame, &mut result);
-    Some((result, median))
+    Some((result, pair))
+}
+
+/// Where each road is cut, in the order of the input.
+fn trims(ends: &[End]) -> Vec<f64> {
+    let mut trims = vec![0.; ends.len()];
+    for e in ends {
+        trims[e.index] = e.trim;
+    }
+    trims
 }
 
 fn intersection(
@@ -827,12 +829,8 @@ fn intersection(
         let sidewalk = corners(&outline, &carriageway);
         (outline, carriageway, sidewalk)
     };
-    let mut trims = vec![0.; ends.len()];
-    for e in ends {
-        trims[e.index] = e.trim;
-    }
     Some(Junction {
-        trims,
+        trims: trims(ends),
         edges: if bridge {
             deck_edges(frame, ends, &outline)
         } else {
@@ -1200,48 +1198,91 @@ fn widen_median(ends: &mut [End], single: usize, order: &[usize], taper: f64) {
     }
 }
 
+/// The roads of a split or merge: one faces all the others.
+struct Branches {
+    single: usize,
+    /// The others, counterclockwise from the single road.
+    order: Vec<usize>,
+    /// What each of them continues of the single road.
+    shares: Vec<Share>,
+}
+
+/// The median between the two halves of a road, which replaces their own lane lines.
+struct Median {
+    /// The roads beside it, as places in the input.
+    roads: [usize; 2],
+    lines: Vec<(MarkingKind, Ring)>,
+}
+
+impl Branches {
+    /// Cuts the roads of a fork back to where its tapers start. None if this is no fork.
+    fn open(ends: &mut [End], groups: Option<&crate::connectivity::Groups>) -> Option<Self> {
+        let count = ends.len();
+        let faces_all = |a: &End| ends.iter().all(|b| a.index == b.index || opposite(a, b));
+        let single = ends.iter().position(faces_all).filter(|_| count >= 3)?;
+        let order = (1..count).map(|i| (single + i) % count).collect::<Vec<_>>();
+        let shares = {
+            let branches = order.iter().map(|&i| &ends[i]).collect::<Vec<_>>();
+            shares(&ends[single], &branches, groups)
+        };
+        // Taper over the distance each branch has to move sideways or change its width.
+        let mut taper = 0_f64;
+        for (&i, share) in order.iter().zip(&shares) {
+            let (a, b) = (&ends[single], &ends[i]);
+            let step = (share.range[0] - b.curb[1])
+                .abs()
+                .max((share.range[1] + b.curb[0]).abs());
+            let bend = (gap(a, b) - PI).abs();
+            let half = (share.range[0] - share.range[1]) / 2.;
+            let rate = if a.class == RoadClass::Fast { 8. } else { 4. };
+            taper = taper.max((step * rate + half * bend.tan() + 0.01).min(20.));
+        }
+        widen_median(ends, single, &order, taper);
+        for e in ends {
+            e.trim = e.trim.max(taper.min(e.limit));
+        }
+        Some(Self {
+            single,
+            order,
+            shares,
+        })
+    }
+
+    /// Where a two-way road divides, if this is such a fork.
+    fn median(&self, ends: &[End]) -> Option<Median> {
+        let [out, back] = self.order[..] else {
+            return None;
+        };
+        let (out, back) = (&ends[out], &ends[back]);
+        Some(Median {
+            roads: [out.index, back.index],
+            lines: median_lines(&ends[self.single], out, back)?,
+        })
+    }
+}
+
 /// A split or merge has no inside corner between its branches. Join each branch to the
 /// lanes it continues, and close the wedge between neighbours up to the nose.
 fn fork(
-    ends: &mut [End],
-    single: usize,
+    ends: &[End],
+    branches: &Branches,
     frame: &Frame,
     bridge: bool,
     [curbs, outers]: [&Corners; 2],
     groups: Option<&crate::connectivity::Groups>,
     seam: &[[f64; 2]],
 ) -> Option<Junction> {
-    let count = ends.len();
-    let order = (1..count).map(|i| (single + i) % count).collect::<Vec<_>>();
-    let shares = {
-        let branches = order.iter().map(|&i| &ends[i]).collect::<Vec<_>>();
-        shares(&ends[single], &branches, groups)
-    };
-    // Taper over the distance each branch has to move sideways or change its width.
-    let mut taper = 0_f64;
-    for (&i, share) in order.iter().zip(&shares) {
-        let (a, b) = (&ends[single], &ends[i]);
-        let step = (share.range[0] - b.curb[1])
-            .abs()
-            .max((share.range[1] + b.curb[0]).abs());
-        let bend = (gap(a, b) - PI).abs();
-        let half = (share.range[0] - share.range[1]) / 2.;
-        let rate = if a.class == RoadClass::Fast { 8. } else { 4. };
-        taper = taper.max((step * rate + half * bend.tan() + 0.01).min(20.));
-    }
-    widen_median(ends, single, &order, taper);
-    let mut trims = vec![0.; count];
-    for e in &mut *ends {
-        e.trim = e.trim.max(taper.min(e.limit));
-        trims[e.index] = e.trim;
-    }
-    let ends = &*ends;
-    let a = &ends[single];
+    let Branches {
+        single,
+        order,
+        shares,
+    } = branches;
+    let a = &ends[*single];
     let area = |outer: bool| {
         let corners = if outer { outers } else { curbs };
         let mut pieces = Vec::<Polygon>::new();
         let mut sides = Vec::new();
-        for (&i, share) in order.iter().zip(&shares) {
+        for (&i, share) in order.iter().zip(shares) {
             let b = &ends[i];
             let [mut l, mut r] = share.range;
             let width = b.width(outer);
@@ -1299,7 +1340,7 @@ fn fork(
         corners(&outline, &carriageway)
     };
     Some(Junction {
-        trims,
+        trims: trims(ends),
         edges: if bridge {
             deck_edges(frame, ends, &outline)
         } else {
@@ -1308,8 +1349,8 @@ fn fork(
         carriageway: world(frame, carriageway),
         sidewalk: world(frame, sidewalk),
         markings: groups
-            .and_then(|g| merge_markings(a, ends, &order, g))
-            .unwrap_or_else(|| fork_markings(a, ends, &order, &shares, seam))
+            .and_then(|g| merge_markings(a, ends, order, g))
+            .unwrap_or_else(|| fork_markings(a, ends, order, shares, seam))
             .into_iter()
             .map(|(kind, line)| (kind, frame.line(&line)))
             .collect(),
