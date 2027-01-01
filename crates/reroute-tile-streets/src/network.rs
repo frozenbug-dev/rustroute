@@ -10,7 +10,7 @@ use crate::{
 };
 use i_overlay::{
     core::{fill_rule::FillRule, overlay_rule::OverlayRule},
-    float::{clip::FloatClip, single::SingleFloatOverlay},
+    float::{clip::FloatClip, simplify::SimplifyShape, single::SingleFloatOverlay},
     string::clip::ClipRule,
 };
 use reroute_tile_core::WorldPoint;
@@ -71,21 +71,7 @@ pub fn render_network_with_connectivity(
     connectivity: &crate::Connectivity,
     way: impl Fn(usize) -> i64,
 ) -> Network {
-    let mut ends = Ends::new();
-    let mut contexts = Vec::new();
-    for (i, s) in segments.iter().enumerate() {
-        for (end, node) in s.nodes.into_iter().enumerate() {
-            // Negative ids connect walking elevations without creating motor junctions.
-            if node >= 0 {
-                ends.entry(node).or_default().push((i, end));
-            }
-        }
-        contexts.push(Approaches {
-            signals: s.signals,
-            crossings: s.crossings,
-            ..Approaches::default()
-        });
-    }
+    let (ends, mut contexts) = connect(segments);
     let groups = connectivity.at_nodes(&ends, segments, &way);
     let (mut splits, mut lines) = crate::divided::align(segments, &ends);
     crate::divided::pair_forks(segments, &ends, &groups, &mut splits, &mut lines);
@@ -120,11 +106,12 @@ pub fn render_network_with_connectivity(
         }
         junctions.insert(node, j);
     }
+    let mut boxes = Boxes::new(segments, &junctions);
     let mut crossings: Vec<_> = crossings
         .iter()
         .filter_map(|c| match c.at {
-            Some(at) => c.place(at, segments, &contexts, &junctions, &ends),
-            None => c.clip(segments, &contexts, &junctions),
+            Some(at) => c.place(at, segments, &contexts, &junctions, &boxes, &ends),
+            None => c.clip(segments, &contexts, &junctions, &boxes),
         })
         .collect();
     let mut roads = segments
@@ -153,16 +140,69 @@ pub fn render_network_with_connectivity(
             clip_intersection(j, arms, segments, &roads);
         }
     }
+    boxes.add_roads(&roads);
     for crossing in &mut crossings {
-        crossing.paint(segments, &roads, &junctions);
-        crossing.interrupt(&mut roads, &mut junctions, segments);
+        crossing.paint(segments, &roads, &junctions, &boxes);
+        crossing.interrupt(&mut roads, &mut junctions, segments, &boxes);
     }
-    clip_walkways(segments, &mut roads, &junctions);
+    clip_walkways(segments, &mut roads, &junctions, &boxes);
     clip_sidewalks(segments, &ends, &mut roads, &mut junctions);
     Network {
         roads,
         crossings,
         junctions,
+    }
+}
+
+/// Which segments meet at each node, and what each of them passes.
+fn connect<'a>(segments: &[RoadSegment<'a>]) -> (Ends, Vec<Approaches<'a>>) {
+    let mut ends = Ends::new();
+    let mut contexts = Vec::new();
+    for (i, s) in segments.iter().enumerate() {
+        for (end, node) in s.nodes.into_iter().enumerate() {
+            // Negative ids connect walking elevations without creating motor junctions.
+            if node >= 0 {
+                ends.entry(node).or_default().push((i, end));
+            }
+        }
+        contexts.push(Approaches {
+            signals: s.signals,
+            crossings: s.crossings,
+            ..Approaches::default()
+        });
+    }
+    (ends, contexts)
+}
+
+/// Boxes around the parts of a network, worked out once: every crossing and footpath looks for
+/// the roads next to it, and a city tile has thousands of both.
+pub(super) struct Boxes {
+    /// Around the line of each segment.
+    pub(super) lines: Vec<Bounds>,
+    /// Around the asphalt of each junction, in the order of their nodes.
+    pub(super) junctions: Vec<Bounds>,
+    /// Around the strips of each road.
+    roads: Vec<Bounds>,
+}
+
+impl Boxes {
+    pub(super) fn new(segments: &[RoadSegment<'_>], junctions: &BTreeMap<i64, Junction>) -> Self {
+        Self {
+            lines: segments.iter().map(|s| Bounds::new(s.line, 0.)).collect(),
+            junctions: junctions
+                .values()
+                .map(|j| Bounds::of(&j.carriageway))
+                .collect(),
+            roads: Vec::new(),
+        }
+    }
+
+    /// Later steps only cut strips back, so their boxes stay large enough.
+    fn add_roads(&mut self, roads: &[Option<StreetShapes>]) {
+        self.roads = roads
+            .iter()
+            .map(|road| Bounds::of(road.iter().flat_map(|r| r.parts.iter().flatten())))
+            .collect();
     }
 }
 
@@ -570,6 +610,9 @@ fn clip_sidewalks(
 }
 
 fn subtract(areas: &mut Vec<Polygon>, mask: &[Polygon]) {
+    if !Bounds::of(&*areas).overlaps(&Bounds::of(mask)) {
+        return;
+    }
     let Some(origin) = areas.first().and_then(|p| p.first()?.first().copied()) else {
         return;
     };
@@ -613,6 +656,7 @@ fn clip_walkways(
     segments: &[RoadSegment<'_>],
     roads: &mut [Option<StreetShapes>],
     junctions: &BTreeMap<i64, Junction>,
+    boxes: &Boxes,
 ) {
     for (i, segment) in segments.iter().enumerate() {
         let section = segment.section;
@@ -636,21 +680,44 @@ fn clip_walkways(
             section.structure.level()
         };
         let width: f64 = section.parts.iter().map(|p| p.width).sum();
-        let bounds = Bounds::new(segment.line, width / frame.scale);
-        let mask = carriageway(segments, roads, junctions, level, below_grade, &bounds)
-            .map(polygon)
+        // One box for each piece of the path: one around all of a winding path holds most of
+        // the roads around it as well. The round ends reach no further than its sides.
+        let pieces = segment
+            .line
+            .windows(2)
+            .map(|piece| Bounds::new(piece, width / frame.scale))
             .collect::<Vec<_>>();
+        let bounds = Bounds::around(&pieces);
+        let mask = carriageway(
+            segments,
+            roads,
+            junctions,
+            boxes,
+            level,
+            below_grade,
+            &bounds,
+        )
+        .filter(|p| {
+            let area = Bounds::new(&p[0], 0.);
+            pieces.iter().any(|b| b.overlaps(&area))
+        })
+        .map(polygon)
+        .collect::<Vec<_>>();
         let Some(path) = &mut roads[i] else { continue };
         let radius = width / 2.;
         let caps = [segment.line.first(), segment.line.last()]
             .into_iter()
             .flatten()
-            .map(|&p| vec![cap(frame.local(p), radius)])
+            .map(|&p| vec![cap(frame.local(p), radius)]);
+        // The ends and the path wind the same way, so together they fill as one area.
+        let rounded = path
+            .surface
+            .iter()
+            .map(polygon)
+            .chain(caps)
             .collect::<Vec<_>>();
-        let subject = path.surface.iter().map(polygon).collect::<Vec<_>>();
-        let rounded = subject.overlay(&caps, OverlayRule::Union, FillRule::NonZero);
         let mut visible = if mask.is_empty() {
-            rounded
+            rounded.simplify_shape(FillRule::NonZero)
         } else {
             rounded.overlay(&mask, OverlayRule::Difference, FillRule::NonZero)
         };
@@ -675,19 +742,21 @@ fn clip_walkways(
                 }
             }
         }
+        if mask.is_empty() {
+            continue;
+        }
         let rule = ClipRule {
             invert: true,
             boundary_included: false,
         };
-        if mask.is_empty() {
-            continue;
-        }
         path.edges = path
             .edges
             .iter()
             .map(local)
-            .flat_map(|edge| edge.clip_by(&mask, FillRule::NonZero, rule))
-            .map(|edge| frame.line(&edge))
+            .collect::<Vec<_>>()
+            .clip_by(&mask, FillRule::NonZero, rule)
+            .iter()
+            .map(|edge| frame.line(edge))
             .collect();
     }
 }
@@ -697,15 +766,18 @@ pub(super) fn carriageway<'a>(
     segments: &'a [RoadSegment<'_>],
     roads: &'a [Option<StreetShapes>],
     junctions: &'a BTreeMap<i64, Junction>,
+    boxes: &'a Boxes,
     level: i8,
     below_grade: bool,
     bounds: &'a Bounds,
 ) -> impl Iterator<Item = &'a Polygon> {
     let lanes = segments
         .iter()
-        .zip(roads.iter())
-        .filter_map(move |(road, shapes)| {
-            (road.section.structure.level() == level).then_some((road.section, shapes.as_ref()?))
+        .zip(roads)
+        .zip(&boxes.roads)
+        .filter_map(move |((road, shapes), area)| {
+            (road.section.structure.level() == level && bounds.overlaps(area))
+                .then_some((road.section, shapes.as_ref()?))
         })
         .flat_map(|(road, shapes)| road.parts.iter().zip(&shapes.parts))
         // An open descent cannot continue through a cycle track beside the road.
@@ -716,7 +788,8 @@ pub(super) fn carriageway<'a>(
         .flat_map(|(_, areas)| areas);
     let junctions = junctions
         .values()
-        .filter(move |j| j.structure.level() == level)
-        .flat_map(|j| &j.carriageway);
+        .zip(&boxes.junctions)
+        .filter(move |(j, area)| j.structure.level() == level && bounds.overlaps(area))
+        .flat_map(|(j, _)| &j.carriageway);
     lanes.chain(junctions).filter(move |p| bounds.meets(&p[0]))
 }

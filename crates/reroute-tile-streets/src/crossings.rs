@@ -3,7 +3,7 @@ use crate::{
     Approaches, Frame, Junction, MarkingKind, RoadSegment, Side,
     junction::extents,
     markings::{distance, project, sample},
-    network::Ends,
+    network::{Boxes, Ends},
     offset::{remove_spikes, union},
     trim,
 };
@@ -53,6 +53,7 @@ impl Stripes {
         segments: &[RoadSegment<'_>],
         roads: &[Option<crate::StreetShapes>],
         junctions: &BTreeMap<i64, Junction>,
+        boxes: &Boxes,
     ) {
         const HALF_WIDTH: f64 = 1.5;
         for line in &self.lines {
@@ -68,6 +69,7 @@ impl Stripes {
                 segments,
                 roads,
                 junctions,
+                boxes,
                 self.structure.level(),
                 false,
                 &bounds,
@@ -122,6 +124,7 @@ impl Stripes {
         roads: &mut [Option<crate::StreetShapes>],
         junctions: &mut BTreeMap<i64, Junction>,
         segments: &[RoadSegment<'_>],
+        boxes: &Boxes,
     ) {
         const HALF: f64 = 1.8;
         let level = self.structure.level();
@@ -134,6 +137,9 @@ impl Stripes {
             let bounds = Bounds::new(line, HALF / frame.scale);
             let band = Side::new(&path, HALF).band(&Side::new(&path, -HALF));
             let cut = |markings: &mut Vec<(MarkingKind, Ring)>| {
+                if !markings.iter().any(|(_, line)| bounds.meets(line)) {
+                    return;
+                }
                 let rule = ClipRule {
                     invert: true,
                     boundary_included: false,
@@ -158,17 +164,16 @@ impl Stripes {
                     })
                     .collect();
             };
-            for (road, shapes) in segments.iter().zip(roads.iter_mut()) {
+            for ((road, shapes), area) in segments.iter().zip(roads.iter_mut()).zip(&boxes.lines) {
                 if let Some(shapes) = shapes
                     && road.section.structure.level() == level
-                    && !shapes.markings.is_empty()
-                    && bounds.meets(road.line)
+                    && bounds.overlaps(area)
                 {
                     cut(&mut shapes.markings);
                 }
             }
             for j in junctions.values_mut() {
-                if j.structure.level() == level && !j.markings.is_empty() {
+                if j.structure.level() == level {
                     cut(&mut j.markings);
                 }
             }
@@ -217,6 +222,7 @@ impl Crossing {
         roads: &[RoadSegment<'_>],
         approaches: &[Approaches<'_>],
         junctions: &BTreeMap<i64, Junction>,
+        boxes: &Boxes,
     ) -> Option<Stripes> {
         if self.line.len() < 2 {
             return None;
@@ -228,9 +234,9 @@ impl Crossing {
         let last = original.len() - 1;
         let bounds = Bounds::new(&self.line, 0.);
         let mut areas = Vec::<Polygon>::new();
-        for (road, ctx) in roads.iter().zip(approaches) {
+        for ((road, ctx), area) in roads.iter().zip(approaches).zip(&boxes.lines) {
             if self.structure.level() != road.section.structure.level()
-                || !bounds.meets(road.line)
+                || !bounds.overlaps(area)
                 || !road.section.parts.iter().any(|p| p.kind.travel())
             {
                 continue;
@@ -263,8 +269,9 @@ impl Crossing {
         }
         for polygon in junctions
             .values()
-            .filter(|j| j.structure.level() == self.structure.level())
-            .flat_map(|j| &j.carriageway)
+            .zip(&boxes.junctions)
+            .filter(|(j, b)| j.structure.level() == self.structure.level() && bounds.overlaps(b))
+            .flat_map(|(j, _)| &j.carriageway)
         {
             if bounds.meets(&polygon[0]) {
                 // Flipping world y back to north restores the winding of the local bands.
@@ -301,10 +308,11 @@ impl Crossing {
         roads: &[RoadSegment<'_>],
         approaches: &[Approaches<'_>],
         junctions: &BTreeMap<i64, Junction>,
+        boxes: &Boxes,
         ends: &Ends,
     ) -> Option<Stripes> {
         let frame = Frame::new(at);
-        let (road, line, start) = self.road_below(&frame, at, roads)?;
+        let (road, line, start) = self.road_below(&frame, at, roads, boxes)?;
         let length = line_length(&line);
         let [first, last] = [self.line[0], self.line[self.line.len() - 1]].map(|p| frame.local(p));
         let mapped = {
@@ -363,7 +371,7 @@ impl Crossing {
         let point = |t: f64| [p[0] + t * d[0], p[1] + t * d[1]];
         let natural = [curb[0] / sine, curb[1] / sine];
         let reach = vec![point(-natural[1] - FLARE), point(natural[0] + FLARE)];
-        let areas = self.asphalt(&frame, &reach, roads, approaches, junctions);
+        let areas = self.asphalt(&frame, &reach, roads, approaches, junctions, boxes);
         let rule = ClipRule {
             invert: false,
             boundary_included: true,
@@ -405,13 +413,14 @@ impl Crossing {
         frame: &Frame,
         at: WorldPoint,
         roads: &[RoadSegment<'_>],
+        boxes: &Boxes,
     ) -> Option<(usize, Ring, f64)> {
         let bounds = Bounds::new(&[at], 0.1 / frame.scale);
         let [first, last] = [self.line[0], self.line[self.line.len() - 1]].map(|p| frame.local(p));
         let mut best: Option<(f64, (usize, Ring, f64))> = None;
         for (i, road) in roads.iter().enumerate() {
             if self.structure.level() != road.section.structure.level()
-                || !bounds.meets(road.line)
+                || !bounds.overlaps(&boxes.lines[i])
                 || !road.section.parts.iter().any(|p| p.kind.travel())
             {
                 continue;
@@ -444,13 +453,14 @@ impl Crossing {
         roads: &[RoadSegment<'_>],
         approaches: &[Approaches<'_>],
         junctions: &BTreeMap<i64, Junction>,
+        boxes: &Boxes,
     ) -> Vec<Polygon> {
         let near = Bounds::new(&frame.line(line), 15. / frame.scale);
         let touching = Bounds::new(&frame.line(line), 0.);
         let mut areas = Vec::new();
-        for (road, ctx) in roads.iter().zip(approaches) {
+        for ((road, ctx), area) in roads.iter().zip(approaches).zip(&boxes.lines) {
             if self.structure.level() != road.section.structure.level()
-                || !near.meets(road.line)
+                || !near.overlaps(area)
                 || !road.section.parts.iter().any(|p| p.kind.travel())
             {
                 continue;
@@ -464,8 +474,9 @@ impl Crossing {
         }
         for polygon in junctions
             .values()
-            .filter(|j| j.structure.level() == self.structure.level())
-            .flat_map(|j| &j.carriageway)
+            .zip(&boxes.junctions)
+            .filter(|(j, b)| j.structure.level() == self.structure.level() && touching.overlaps(b))
+            .flat_map(|(j, _)| &j.carriageway)
         {
             if touching.meets(&polygon[0]) {
                 areas.push(
@@ -606,9 +617,30 @@ impl Bounds {
         }
         Self(b)
     }
+    /// The box around areas.
+    pub(super) fn of<'p>(areas: impl IntoIterator<Item = &'p Polygon>) -> Self {
+        let boxes = areas.into_iter().map(|p| Self::new(&p[0], 0.));
+        Self::around(&boxes.collect::<Vec<_>>())
+    }
+    /// The smallest box around others.
+    pub(super) fn around(boxes: &[Self]) -> Self {
+        let mut all = Self::new(&[], 0.);
+        for Self(b) in boxes {
+            all.0 = [
+                all.0[0].min(b[0]),
+                all.0[1].min(b[1]),
+                all.0[2].max(b[2]),
+                all.0[3].max(b[3]),
+            ];
+        }
+        all
+    }
     pub(super) fn meets(&self, line: &[WorldPoint]) -> bool {
+        self.overlaps(&Self::new(line, 0.))
+    }
+    pub(super) fn overlaps(&self, other: &Self) -> bool {
         let [x, y, r, b] = self.0;
-        let [x2, y2, r2, b2] = Self::new(line, 0.).0;
+        let [x2, y2, r2, b2] = other.0;
         x <= r2 && x2 <= r && y <= b2 && y2 <= b
     }
 }

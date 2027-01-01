@@ -754,12 +754,12 @@ fn zebra_stripes_use_the_final_junction_footprint() {
         at: None,
         mapped: true,
     };
+    let clip = |junctions: &_| {
+        let boxes = network::Boxes::new(&segments, junctions);
+        crossing.clip(&segments, std::slice::from_ref(&ctx), junctions, &boxes)
+    };
     let mut junctions = std::collections::BTreeMap::new();
-    assert!(
-        crossing
-            .clip(&segments, std::slice::from_ref(&ctx), &junctions)
-            .is_none()
-    );
+    assert!(clip(&junctions).is_none());
     let ring = frame().line(&[[0., -2.], [10., -2.], [10., 2.], [0., 2.]]);
     junctions.insert(
         1,
@@ -768,7 +768,7 @@ fn zebra_stripes_use_the_final_junction_footprint() {
             ..Junction::default()
         },
     );
-    let stripes = crossing.clip(&segments, &[ctx], &junctions).unwrap();
+    let stripes = clip(&junctions).unwrap();
     assert_eq!(stripes.lines.len(), 1);
     close(line_length(&stripes.lines[0]) * frame().scale, 4.);
 }
