@@ -10,7 +10,7 @@ use reroute_tile_core::{
     TileGeom, Value, WorldPoint, lon_lat_to_world,
 };
 use reroute_tile_geom::{
-    Polygon, RenderOptions, Ring, TileMask, WORLD_METERS, WorldGeom, render, render_tile,
+    Polygon, RenderOptions, Ring, TileMask, WORLD_METERS, WorldGeom, render, render_tile, unfold,
 };
 use reroute_tile_osm::{Delta, NodeStore, OsmElement, OsmGeometry, project_e7};
 use reroute_tile_sort::{FeatureStore, SortWriter, Sorter, Tile as Group, Writer, pack_key};
@@ -191,6 +191,9 @@ impl Tiles<'_, '_> {
                         return;
                     }
                 }
+            }
+            if let TileGeom::Polygons(polygons) = &mut geom {
+                unfold(polygons);
             }
             let layer = LayerId(self.first + layer as u8);
             self.out.add(
@@ -1772,6 +1775,51 @@ mod tests {
         assert_eq!(tiles.len(), 4);
         tiles.dedup();
         assert_eq!(tiles.len(), 4);
+    }
+
+    #[test]
+    fn areas_that_rounding_folds_over_are_rebuilt() -> Result<()> {
+        // A square with a hairline at one corner, whose two sides swapped places.
+        let ring = [
+            [0, 0],
+            [100, 0],
+            [100, 100],
+            [101, 129],
+            [103, 155],
+            [100, 100],
+            [0, 100],
+        ];
+        let dir = std::env::temp_dir().join(format!("reroute-street-fold-{}", std::process::id()));
+        let budget = 1 << 20;
+        let ext = Extension::new(0, None, &dir, budget)?;
+        let store = FeatureStore::create(
+            &dir.join("features"),
+            reroute_tile_sort::Backend::Spill { budget },
+        )?;
+        let world = |v: i32| 0.5 + f64::from(v + 1000) / f64::from(STREET_EXTENT << ZOOM);
+        ext.direct(&mut store.writer(), 0).add(
+            Layer::Part,
+            &Structure::default(),
+            "driving",
+            &WorldGeom::Polygons(vec![vec![ring.map(|p| p.map(world)).to_vec()]]),
+        );
+        let mut corners = Vec::new();
+        for part in store.parts()? {
+            for group in part?.load()?.tiles() {
+                for data in group.features() {
+                    let feature = reroute_tile_core::decode_feature(data)?;
+                    let TileGeom::Polygons(polygons) = feature.geom else {
+                        panic!("expected an area")
+                    };
+                    corners.extend(polygons.iter().flatten().map(Vec::len));
+                }
+            }
+        }
+        corners.sort_unstable();
+        assert_eq!(corners, [3, 4], "the hairline is a part of its own");
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]

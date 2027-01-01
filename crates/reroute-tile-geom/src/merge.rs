@@ -31,6 +31,49 @@ pub(crate) fn resolve_polygon(rings: Rings) -> Vec<Rings> {
     overlay_union(&[rings])
 }
 
+/// Rebuilds the polygons that rounding to the tile grid may have folded over.
+///
+/// Where a sliver sticks out of an area or cuts into it, rounding can swap its two sides, and a
+/// thin part of the ring is then wound the wrong way or covered twice. A map draws polygons as
+/// triangles, and tells outlines from holes by the winding of the first ring it gets, also in the
+/// smaller tiles it cuts out of this one to zoom further in. Such a ring can make it leave out
+/// most of the area, far away from the sliver.
+pub fn unfold(polygons: &mut Vec<Rings>) {
+    if polygons.iter().any(|p| folds_back(p)) {
+        *polygons = std::mem::take(polygons)
+            .into_iter()
+            .flat_map(|p| {
+                if folds_back(&p) {
+                    resolve_polygon(p)
+                } else {
+                    vec![p]
+                }
+            })
+            .collect();
+    }
+}
+
+/// Whether the ring turns back at some corner, with the two sides so close that they may have
+/// swapped places: rounding moves each of them by up to half a unit along both axes, so sides that
+/// were on top of each other end up at most √2 units apart. A right angle counts as turning back,
+/// because that is how a sliver with a blunt end turns, one unit at a time.
+fn folds_back(polygon: &[Line]) -> bool {
+    polygon.iter().any(|ring| {
+        (0..ring.len()).any(|i| {
+            let (before, corner) = (ring[(i + ring.len() - 1) % ring.len()], ring[i]);
+            let after = ring[(i + 1) % ring.len()];
+            let side = |from: [i32; 2], to: [i32; 2]| {
+                [0, 1].map(|axis| i64::from(to[axis]) - i64::from(from[axis]))
+            };
+            let (u, v) = (side(before, corner), side(corner, after));
+            let dot = |a: [i64; 2], b: [i64; 2]| a[0] * b[0] + a[1] * b[1];
+            let cross = u[0] * v[1] - u[1] * v[0];
+            // The end of the shorter side is |cross| / longer side away from the longer one.
+            dot(u, v) <= 0 && cross * cross <= 2 * dot(u, u).max(dot(v, v))
+        })
+    })
+}
+
 fn overlay_union(polygons: &[Rings]) -> Vec<Rings> {
     let edges = polygons.iter().flatten().map(Vec::len).sum();
     let mut overlay = Overlay::<i32>::new(edges);
@@ -292,6 +335,150 @@ mod tests {
         assert_eq!(area(&merged[0]), 2 * 275);
         assert_eq!(area(&merged[1]), 2 * 25);
         assert!(merged.iter().all(|p| signed_area(&p[0]) > 0));
+    }
+
+    /// Whether every edge has the area on one side, covered once, and nothing on the other. It is
+    /// not so where a part is wound the wrong way, covered twice, or a line without any width.
+    fn is_sound(polygon: &Rings) -> bool {
+        let edges: Vec<[[f64; 2]; 2]> = polygon
+            .iter()
+            .flat_map(|ring| (0..ring.len()).map(|i| [ring[i], ring[(i + 1) % ring.len()]]))
+            .map(|edge| edge.map(|p| p.map(f64::from)))
+            .collect();
+        let winding = |p: [f64; 2]| -> i32 {
+            edges
+                .iter()
+                .filter(|[a, b]| (a[1] > p[1]) != (b[1] > p[1]))
+                .filter(|[a, b]| a[0] + (p[1] - a[1]) / (b[1] - a[1]) * (b[0] - a[0]) > p[0])
+                .map(|[a, b]| if b[1] > a[1] { 1 } else { -1 })
+                .sum()
+        };
+        edges.iter().all(|[a, b]| {
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            // Off the middle of the edge, where no other corner can touch it.
+            let beside = |side: f64| {
+                let step = side * 1e-6 / dx.hypot(dy);
+                winding([a[0] + 0.37 * dx - step * dy, a[1] + 0.37 * dy + step * dx])
+            };
+            beside(1.) == 1 && beside(-1.) == 0
+        })
+    }
+
+    #[test]
+    fn shapes_that_rounding_folded_over_are_rebuilt() {
+        for ring in [
+            // The end of a path, with a hairline left where two pieces of a road cover it.
+            vec![
+                [41, -128],
+                [157, 1975],
+                [156, 1975],
+                [157, 2004],
+                [159, 2030],
+                [156, 1975],
+                [137, 1973],
+            ],
+            // The end of a cycle track, of which maps filled only half the width.
+            vec![
+                [135, 247],
+                [5, 1026],
+                [-3, 1026],
+                [2, 1027],
+                [5, 1027],
+                [1, 1026],
+                [-9, 1026],
+                [121, 245],
+            ],
+            // A zebra bar with a loop of one unit in its side, all at right angles.
+            vec![
+                [2, 15],
+                [0, 10],
+                [13, 5],
+                [14, 9],
+                [15, 9],
+                [15, 10],
+                [16, 10],
+                [16, 9],
+                [14, 5],
+                [27, 0],
+                [28, 5],
+            ],
+            // The end of a lane, with sides more than a unit apart.
+            vec![
+                [17, 0],
+                [70, 122],
+                [67, 123],
+                [67, 115],
+                [54, 84],
+                [53, 85],
+                [52, 129],
+                [0, 8],
+            ],
+        ] {
+            let mut polygons = vec![vec![ring]];
+            assert!(!is_sound(&polygons[0]), "{polygons:?}");
+            unfold(&mut polygons);
+            assert!(polygons.iter().all(is_sound), "{polygons:?}");
+        }
+    }
+
+    #[test]
+    fn hairlines_are_rebuilt_wherever_they_fold_over() {
+        // Hairlines out of the right side of a square and into it, pointed and blunt, all narrower
+        // than rounding can tell. Each side has a corner of its own, which rounds its own way.
+        let mut seed = 1u64;
+        let mut random = |from: f64, to: f64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            from + (to - from) * (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut folded = 0;
+        for i in 0..4000 {
+            let (top, y, width) = (random(0., 1.), random(10., 30.), random(0., 0.5));
+            let (length, turn) = (random(3., 30.), random(-0.7, 0.7));
+            let out = if i % 2 == 0 { length } else { -length };
+            let along = |part: f64, below: f64| {
+                [
+                    40. + out * part * turn.cos(),
+                    y + length * part * turn.sin() + below,
+                ]
+            };
+            let blunt = if i % 4 < 2 { width } else { 0. };
+            let (upper, lower) = (random(0.1, 0.9), random(0.1, 0.9));
+            let square = [
+                [0., top],
+                [40., top],
+                [40., y],
+                along(upper, 0.),
+                along(1., 0.),
+                along(1., blunt),
+                along(lower, width * (1. - lower) + blunt * lower),
+                [40., y + width],
+                [40., 50.],
+                [0., 50.],
+            ];
+            let mut ring: Line = square.map(|p| p.map(|v| v.round() as i32)).to_vec();
+            ring.dedup();
+            let mut polygons = vec![vec![ring]];
+            folded += usize::from(!is_sound(&polygons[0]));
+            unfold(&mut polygons);
+            assert!(
+                polygons.iter().all(is_sound),
+                "{square:?} became {polygons:?}"
+            );
+        }
+        assert!(folded > 2000, "only {folded} of the hairlines folded over");
+    }
+
+    #[test]
+    fn areas_without_folds_stay_as_they_are() {
+        let mut hole = square(10, 10, 5);
+        hole.reverse();
+        let corner = vec![[200, 0], [300, 10], [200, 20]]; // sharp, but not a hairline
+        let before = vec![vec![square(0, 0, 100), hole], vec![corner]];
+        let mut after = before.clone();
+        unfold(&mut after);
+        assert_eq!(after, before);
     }
 
     #[test]
