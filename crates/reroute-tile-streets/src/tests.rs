@@ -28,6 +28,19 @@ fn frame() -> Frame {
     Frame::new(lon_lat_to_world(26.1, 44.43))
 }
 
+/// Numbers that look random and are the same on every run.
+pub(crate) struct Dice(pub(crate) u64);
+
+impl Dice {
+    pub(crate) fn roll(&mut self, low: f64, high: f64) -> f64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        low + (high - low) * (self.0 >> 33) as f64 / f64::from(1_u32 << 31)
+    }
+}
+
 fn east(length: f64) -> Ring {
     frame().line(&[[0., 0.], [length, 0.]])
 }
