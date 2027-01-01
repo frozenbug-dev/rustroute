@@ -1861,6 +1861,21 @@ fn stripes_are_whole_where_a_road_is_split_at_the_crossing() {
 }
 
 #[test]
+fn stairs_under_a_split_road_leave_no_steps_on_it() {
+    let (road, stairs) = (road(&[("lanes", "2")]), road(&[("highway", "steps")]));
+    for (i, at) in directions().enumerate() {
+        let lines = [[-60., 0.], [0., 60.], [-20., 20.]];
+        let lines = lines.map(|ends| frame().line(&ends.map(|along| at(along, 0.5))));
+        let network = render_network(&[
+            segment([1, 2], &lines[0], &road),
+            segment([2, 3], &lines[1], &road),
+            segment([-4, -5], &lines[2], &stairs),
+        ]);
+        assert!(network.roads[2].is_none(), "direction {i}");
+    }
+}
+
+#[test]
 fn lane_lines_stop_at_the_stripes() {
     let line = frame().line(&[[-50., 0.], [50., 0.]]);
     let section = road(&[("lanes", "2")]);

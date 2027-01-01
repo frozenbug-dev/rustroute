@@ -14,7 +14,7 @@ use i_overlay::{
     string::clip::ClipRule,
 };
 use reroute_tile_core::WorldPoint;
-use reroute_tile_geom::{Polygon, Ring, line_length};
+use reroute_tile_geom::{Polygon, Ring, line_length, polygons_area};
 use std::{borrow::Cow, collections::BTreeMap};
 
 #[derive(Debug, Clone, Copy)]
@@ -654,6 +654,8 @@ fn clip_walkways(
         } else {
             rounded.overlay(&mask, OverlayRule::Difference, FillRule::NonZero)
         };
+        // A sliver left by rounding must not keep a hidden path alive.
+        visible.retain(|p| polygons_area(std::slice::from_ref(p)) >= crate::GRID_CELL);
         if visible.is_empty() {
             roads[i] = None;
             continue;
