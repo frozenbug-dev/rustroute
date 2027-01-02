@@ -164,7 +164,7 @@ enum Nodes {
     /// A memory-mapped array indexed by node id (8 bytes per possible id, a sparse file of
     /// about 110 GB). Kept for comparison; `packed` is smaller and faster.
     Dense,
-    /// Delta-coded groups of 64 ids in a memory-mapped file written once (about 5 bytes per
+    /// Bit-packed groups of 64 ids in a memory-mapped file written once (about 5 bytes per
     /// node): large extracts and the planet.
     Packed,
 }

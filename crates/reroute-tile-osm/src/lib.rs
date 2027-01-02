@@ -19,6 +19,7 @@ use reroute_tile_core::Progress;
 use nodes::{Dense, NodeChunk, merge_bounds};
 use packed::PackedWriter;
 
+mod group;
 mod members;
 mod multipolygon;
 mod nodes;

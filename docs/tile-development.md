@@ -185,7 +185,8 @@ rustile/
 
 - `lib.rs`: the parallel PBF reading passes.
 - `nodes.rs`: `NodeStore`, node coordinates by id, in three layouts (sorted, dense, packed).
-- `packed.rs`: the packed node store, delta-coded groups of 64 ids in a memory-mapped file.
+- `packed.rs`: the packed node store, bit-packed groups of 64 ids in a memory-mapped file.
+- `group.rs`: how one such group is packed.
 - `members.rs`: node lists of ways that relations need, kept on disk between pass 2 and pass 3 (`MemberIndex`).
 - `multipolygon.rs`: assembles rings and holes from member ways, nesting by containment rather than trusting roles.
 
@@ -377,8 +378,10 @@ Things learned the hard way. Check here before redoing an experiment.
   - fjall is slower for this, because of its journal and compaction.
 - **fjall FIFO compaction lost data in a test,** and it would also hit the L0 write halt at planet scale. Don't use it.
 - **mimalloc** is the global allocator. It took a native Romania MLT build from 8.1 s to 6.3–6.9 s.
-- **The packed node store** (`--nodes packed`, chosen by `auto` for inputs above 10 GB) delta-codes each PBF block's nodes into groups of 64 ids, in a file written once in order and then memory-mapped. On Europe it took the build from 11:36 to 6:11 against dense, with byte-identical output: an 18 GB file instead of about 50 GB touched of a 108 GB sparse file, and 0.9M major page faults instead of 47M. It needs a file sorted by id.
-  - Frame-of-reference bit packing per group came out worse (about 5 B per node against 4.5 B for delta varints): consecutive ids interleave uploads made far apart at the same time. Storing only the nodes the profile needs saved only 7% on Europe, not worth another pass over the ways.
+- **The packed node store** (`--nodes packed`, chosen by `auto` for inputs above 10 GB) packs each PBF block's nodes into groups of 64 ids, in a file written once in order and then memory-mapped. With delta varints, its first format, it took Europe from 11:36 to 6:11 against dense, with byte-identical output: an 18 GB file instead of about 50 GB touched of a 108 GB sparse file, and 0.9M major page faults instead of 47M. It needs a file sorted by id.
+  - A group packs the low bits of its steps at one width and keeps the high bits of the few long ones apart, as Planetiler's compact node map and [osmflow](https://github.com/nyurik/osmflow) do. On a sample of the planet that takes 4.6 B per node, against 5.1 B with varints. Packing whole steps at one width came out worse than varints (5.6 B against 4.7 B for the steps alone): consecutive ids interleave uploads made far apart at the same time. Predicting a node from more than the one before saves another 4% at most. Planetiler's own node map is smaller mainly because it rounds to 3.7 cm; ours keeps OSM's 1.1 cm.
+  - Storing only the nodes the profile needs saved only 7% on Europe, not worth another pass over the ways.
+  - The sizes of the groups stay in memory (0.02 B per node), so a lookup reads its group from the file and nothing else. Each thread keeps the groups it decoded last.
 - **Sort runs leave the page cache once written** (`fdatasync`, then `POSIX_FADV_DONTNEED`). On the planet, runs written at 100 MB/s pushed the memory-mapped node file (55 GB) out of the cache: pass 2 stalled at 68% with 95% of CPU time in the kernel reclaiming pages.
 - **The PBF is read with drop-behind** (`DropBehind` in `rustile-osm`: `POSIX_FADV_DONTNEED` every 64 MiB). Each pass reads the file once; its fresh pages otherwise fill the cache as the youngest generation and the node file is evicted first. On the planet capped at 60 GB, the start of the ways in pass 2 had minutes of every thread reclaiming pages; dropping the PBF took the build from 25:41 to 21:00.
 - **Don't `madvise(MADV_RANDOM)` the node file.** With MGLRU (Fedora's default), the kernel does not collect accessed bits from `VM_RAND_READ` mappings, so their pages look unused and are evicted first. Europe went from 13k to 9.6M major faults; the planet build from 25:41 to 37:10.

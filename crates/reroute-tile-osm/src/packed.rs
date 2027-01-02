@@ -1,45 +1,124 @@
-//! The packed node store: node locations delta-coded in groups of 64 ids, in a memory-mapped
+//! The packed node store: node locations bit-packed in groups of 64 ids, in a memory-mapped
 //! file written once during pass 1.
 //!
 //! Each decoded PBF block becomes one *segment*: the block's nodes, sorted by id, split into
-//! groups of [`GROUP`] consecutive ids. A group stores a bitmap of the ids present, the first
-//! node's coordinates and, for the others, zigzag varints of the difference to the previous node
-//! (per axis, in 1e-7 degrees). A lookup finds the segment by binary search, the group by binary
-//! search inside it, and decodes at most 63 varint pairs.
+//! groups of 64 consecutive ids (see `group.rs`), one after another in the file. The sizes of the
+//! groups stay in memory, a byte for each, so a lookup knows where its group is and reads nothing
+//! else from the file.
 //!
-//! Measured on Europe (3.9 billion nodes): about 4.5 bytes of deltas per node plus 24 bytes per
-//! non-empty group, against 16 bytes per node for the sorted store and an 8-byte slot per
-//! possible id (about 110 GB of sparse file, nearly all touched) for the dense store. Plain
-//! frame-of-reference bit packing does worse (about 5 bytes per node): consecutive ids
-//! interleave nodes of uploads made at the same time far apart, so a group's span is often a
-//! whole continent while each step between neighbours is small.
+//! Lookups come in runs: the nodes of a way mostly have neighbouring ids, and so do the next
+//! way's. So each thread keeps the groups it decoded last, and on planet ways only one lookup in
+//! 11 to 21 decodes a group.
+//!
+//! Measured on a sample of the planet's blocks: 4.6 bytes per node in the file and 0.02 in
+//! memory, which for its 11 billion nodes makes 51 GB and 0.3 GB. The sorted store takes 16 bytes
+//! per node, and the dense store an 8-byte slot per possible id (about 110 GB of sparse file,
+//! nearly all touched).
 //!
 //! The file is written sequentially, so the OS can page it out and in when it does not fit in
 //! memory; it does not count against the heap.
-//!
-//! Segment layout (little endian): `groups: u32`, `payload bytes: u32`, then per group
-//! `[group - first group: u32, payload offset: u32, bitmap: u64, lon: i32, lat: i32]`, then the
-//! payload of varints. The segment index stays on the heap.
 
+use std::cell::RefCell;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use memmap2::Mmap;
 
-/// Ids per group: one `u64` bitmap.
-const GROUP: i64 = 64;
-const SEGMENT_HEADER: usize = 8;
-const GROUP_HEADER: usize = 24;
+use crate::group::{self, GROUP, PADDING, UNIT};
 
-/// Where a segment is and which ids it covers.
-#[derive(Debug, Clone, Copy)]
+/// Groups between two places a [`Segment`] remembers: a lookup adds up at most 15 sizes.
+const STRIDE: usize = 16;
+/// Groups each thread keeps decoded, half a megabyte of them. On planet ways 512 and 16,384 are
+/// as fast.
+const RECENT: usize = 1024;
+/// Where the groups of one PBF block are in the file.
+#[derive(Debug)]
 struct Segment {
+    /// The number (id / 64) of its first group.
     first: i64,
-    last: i64,
+    /// Where that starts, in bytes.
     offset: u64,
+    /// The groups it has, counted from the first. `None` when `sizes` has an entry for every
+    /// group up to the last one.
+    present: Option<Box<[u32]>>,
+    /// The size of each group in [`UNIT`]s, 0 for one without nodes.
+    sizes: Box<[u8]>,
+    /// Where every [`STRIDE`]th group starts, in [`UNIT`]s from the segment's start.
+    starts: Box<[u32]>,
 }
+
+impl Segment {
+    /// Encodes the first nodes of `nodes` (sorted by id, unique) into `out`; returns how many it
+    /// took. A segment ends early when the numbers of its groups no longer fit a `u32`.
+    fn encode(nodes: &[(i64, [i32; 2])], out: &mut Vec<u8>) -> (Self, usize) {
+        let number = |id: i64| id.div_euclid(GROUP);
+        let first = number(nodes[0].0);
+        let offset = out.len() as u64;
+        let (mut present, mut sizes) = (Vec::new(), Vec::new());
+        let mut taken = 0;
+        for group in nodes.chunk_by(|a, b| number(a.0) == number(b.0)) {
+            let Ok(place) = u32::try_from(number(group[0].0) - first) else {
+                break;
+            };
+            let start = out.len();
+            group::encode(group, out);
+            present.push(place);
+            sizes.push(u8::try_from((out.len() - start) / UNIT).expect("group below 1 KiB"));
+            taken += group.len();
+        }
+        // An entry for every group takes 1.25 bytes each. Naming the ones present takes four
+        // more, which pays where most are missing, as in an extract.
+        let range = present[present.len() - 1] as usize + 1;
+        let present = if range <= 4 * present.len() {
+            let mut all = vec![0; range];
+            for (&place, &size) in present.iter().zip(&sizes) {
+                all[place as usize] = size;
+            }
+            sizes = all;
+            None
+        } else {
+            Some(present.into())
+        };
+        let mut start = 0u32;
+        let starts = sizes.chunks(STRIDE).map(|sizes| {
+            let units = sizes.iter().map(|&s| u32::from(s)).sum();
+            let next = start.checked_add(units).expect("segment below 16 GiB");
+            std::mem::replace(&mut start, next)
+        });
+        let segment = Self {
+            first,
+            offset,
+            present,
+            starts: starts.collect(),
+            sizes: sizes.into(),
+        };
+        (segment, taken)
+    }
+
+    /// Where group `number` is in the file, if the segment has it.
+    fn find(&self, number: i64) -> Option<Range<usize>> {
+        let place = u32::try_from(number - self.first).ok()?;
+        let i = match &self.present {
+            Some(present) => present.binary_search(&place).ok()?,
+            None => place as usize,
+        };
+        let size = usize::from(*self.sizes.get(i)?);
+        if size == 0 {
+            return None;
+        }
+        let before = &self.sizes[i - i % STRIDE..i];
+        let before: usize = before.iter().map(|&s| usize::from(s)).sum();
+        let start = self.offset as usize + (self.starts[i / STRIDE] as usize + before) * UNIT;
+        Some(start..start + size * UNIT)
+    }
+}
+
+/// Numbers the stores of this process.
+static STORES: AtomicU64 = AtomicU64::new(0);
 
 /// Collects segments from many threads into `nodes.bin`.
 #[derive(Debug)]
@@ -52,7 +131,8 @@ pub(crate) struct PackedWriter {
 struct WriterInner {
     file: BufWriter<File>,
     len: u64,
-    segments: Vec<Segment>,
+    /// With the first and last id of each.
+    segments: Vec<([i64; 2], Segment)>,
     count: usize,
 }
 
@@ -92,13 +172,8 @@ impl PackedWriter {
         let mut segments = Vec::new();
         let mut rest = &nodes[..];
         while !rest.is_empty() {
-            let offset = bytes.len() as u64;
-            let n = encode_segment(rest, &mut bytes);
-            segments.push(Segment {
-                first: rest[0].0,
-                last: rest[n - 1].0,
-                offset,
-            });
+            let (segment, n) = Segment::encode(rest, &mut bytes);
+            segments.push(([rest[0].0, rest[n - 1].0], segment));
             rest = &rest[n..];
         }
         if segments.is_empty() {
@@ -109,10 +184,10 @@ impl PackedWriter {
         let base = inner.len;
         inner.len += bytes.len() as u64;
         inner.count += nodes.len();
-        inner.segments.extend(segments.into_iter().map(|s| Segment {
-            offset: s.offset + base,
-            ..s
-        }));
+        for (_, segment) in &mut segments {
+            segment.offset += base;
+        }
+        inner.segments.extend(segments);
         Ok(())
     }
 
@@ -121,13 +196,14 @@ impl PackedWriter {
     pub(crate) fn finish(self) -> io::Result<Packed> {
         let mut inner = self.inner.into_inner().expect("lock poisoned");
         let mut segments = std::mem::take(&mut inner.segments);
-        segments.sort_unstable_by_key(|s| s.first);
-        if let Some(w) = segments.windows(2).find(|w| w[0].last >= w[1].first) {
+        segments.sort_unstable_by_key(|s| s.0);
+        if let Some(w) = segments.windows(2).find(|w| w[0].0[1] >= w[1].0[0]) {
             return Err(io::Error::other(format!(
                 "nodes are not sorted by id (blocks overlap around node {}); use `--nodes sorted`",
-                w[1].first
+                w[1].0[0]
             )));
         }
+        inner.file.write_all(&[0; PADDING])?;
         let file = inner
             .file
             .into_inner()
@@ -136,7 +212,7 @@ impl PackedWriter {
         // while it is mapped.
         let map = unsafe { Mmap::map(&file)? };
         // At planet scale the map exceeds the page cache. Unrelated references
-        // can otherwise evict each other's headers with speculative read-ahead.
+        // can otherwise evict each other's groups with speculative read-ahead.
         #[cfg(target_os = "linux")]
         if map.len() as u64 >= 32_u64 << 30 {
             map.advise(memmap2::Advice::Random)?;
@@ -144,55 +220,12 @@ impl PackedWriter {
         Ok(Packed {
             path: self.path,
             map,
-            firsts: segments.iter().map(|s| s.first).collect(),
-            segments,
+            serial: STORES.fetch_add(1, Ordering::Relaxed),
+            firsts: segments.iter().map(|s| s.1.first).collect(),
+            segments: segments.into_iter().map(|s| s.1).collect(),
             count: inner.count,
         })
     }
-}
-
-/// Encodes a segment of `nodes` (sorted by id, unique) into `out`; returns how many nodes it
-/// took. A segment ends early when its groups would no longer fit a `u32` offset from its first.
-fn encode_segment(nodes: &[(i64, [i32; 2])], out: &mut Vec<u8>) -> usize {
-    let first_group = nodes[0].0.div_euclid(GROUP);
-    let mut headers = Vec::new();
-    let mut payload = Vec::new();
-    let mut taken = 0;
-    while taken < nodes.len() {
-        let group = nodes[taken].0.div_euclid(GROUP);
-        let Ok(rel) = u32::try_from(group - first_group) else {
-            break;
-        };
-        let (_, base) = nodes[taken];
-        let offset = u32::try_from(payload.len()).expect("segment payload below 4 GiB");
-        let mut bitmap = 0u64;
-        let mut prev = base;
-        while taken < nodes.len() && nodes[taken].0.div_euclid(GROUP) == group {
-            let (id, c) = nodes[taken];
-            if bitmap != 0 {
-                push_varint(&mut payload, i64::from(c[0]) - i64::from(prev[0]));
-                push_varint(&mut payload, i64::from(c[1]) - i64::from(prev[1]));
-            }
-            bitmap |= 1 << id.rem_euclid(GROUP);
-            prev = c;
-            taken += 1;
-        }
-        headers.extend_from_slice(&rel.to_le_bytes());
-        headers.extend_from_slice(&offset.to_le_bytes());
-        headers.extend_from_slice(&bitmap.to_le_bytes());
-        headers.extend_from_slice(&base[0].to_le_bytes());
-        headers.extend_from_slice(&base[1].to_le_bytes());
-    }
-    let groups = u32::try_from(headers.len() / GROUP_HEADER).expect("below 2^32 groups");
-    out.extend_from_slice(&groups.to_le_bytes());
-    out.extend_from_slice(
-        &u32::try_from(payload.len())
-            .expect("segment payload below 4 GiB")
-            .to_le_bytes(),
-    );
-    out.extend_from_slice(&headers);
-    out.extend_from_slice(&payload);
-    taken
 }
 
 /// Zigzag deltas of one sequence of node IDs or one coordinate axis. Each way
@@ -245,16 +278,46 @@ fn read_varint(bytes: &[u8], pos: &mut usize) -> i64 {
     (v >> 1) as i64 ^ -((v & 1) as i64)
 }
 
-fn u32_at(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))
+/// A group as lookups use it.
+#[derive(Clone)]
+struct Decoded {
+    number: i64,
+    /// Which ids have a node.
+    bitmap: u64,
+    /// `[lon, lat]` in 1e-7 degrees of each, in id order.
+    locations: [[i32; 2]; GROUP as usize],
 }
 
-fn i32_at(bytes: &[u8], at: usize) -> i32 {
-    i32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))
+/// The groups a thread decoded last, each in the slot its number falls into.
+struct Recent {
+    /// Which store they belong to.
+    store: u64,
+    groups: Vec<Decoded>,
 }
 
-fn u64_at(bytes: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"))
+impl Recent {
+    /// No group has this number: a group's is an id divided by 64.
+    const EMPTY: i64 = i64::MIN;
+
+    /// The slot of group `number`, which may hold another one.
+    fn slot(&mut self, store: u64, number: i64) -> &mut Decoded {
+        if self.store != store {
+            self.store = store;
+            let empty = Decoded {
+                number: Self::EMPTY,
+                bitmap: 0,
+                locations: [[0; 2]; GROUP as usize],
+            };
+            self.groups = vec![empty; RECENT];
+        }
+        &mut self.groups[number.rem_euclid(RECENT as i64) as usize]
+    }
+}
+
+thread_local! {
+    static LAST: RefCell<Recent> = const {
+        RefCell::new(Recent { store: u64::MAX, groups: Vec::new() })
+    };
 }
 
 /// The packed store, read-only. Deletes its file when dropped.
@@ -262,8 +325,10 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
 pub(crate) struct Packed {
     path: PathBuf,
     map: Mmap,
+    /// Tells this store's groups from another's in [`LAST`].
+    serial: u64,
     segments: Vec<Segment>,
-    /// First id of each segment, for the binary search.
+    /// The first group of each segment, for the binary search.
     firsts: Vec<i64>,
     count: usize,
 }
@@ -274,54 +339,37 @@ impl Packed {
         self.count
     }
 
-    /// The segment's group headers and payload.
-    fn segment(&self, s: &Segment) -> (&[u8], &[u8]) {
-        let bytes = &self.map[s.offset as usize..];
-        let groups = u32_at(bytes, 0) as usize;
-        let payload = u32_at(bytes, 4) as usize;
-        let headers_end = SEGMENT_HEADER + groups * GROUP_HEADER;
-        (
-            &bytes[SEGMENT_HEADER..headers_end],
-            &bytes[headers_end..headers_end + payload],
-        )
-    }
-
     /// `[lon, lat]` of node `id` in 1e-7 degrees.
     pub(crate) fn get(&self, id: i64) -> Option<[i32; 2]> {
-        let s = &self.segments[self.firsts.partition_point(|&f| f <= id).checked_sub(1)?];
-        if id > s.last {
-            return None;
-        }
-        let (headers, payload) = self.segment(s);
-        let rel = u32::try_from(id.div_euclid(GROUP) - s.first.div_euclid(GROUP)).ok()?;
-        let (mut lo, mut hi) = (0, headers.len() / GROUP_HEADER);
-        while lo < hi {
-            let mid = usize::midpoint(lo, hi);
-            if u32_at(headers, mid * GROUP_HEADER) < rel {
-                lo = mid + 1;
-            } else {
-                hi = mid;
+        let (number, place) = (id.div_euclid(GROUP), id.rem_euclid(GROUP));
+        LAST.with_borrow_mut(|last| {
+            let group = last.slot(self.serial, number);
+            if group.number != number {
+                self.decode(number, group);
             }
+            let before = (group.bitmap & ((1 << place) - 1)).count_ones() as usize;
+            (group.bitmap >> place & 1 == 1).then(|| group.locations[before])
+        })
+    }
+
+    fn decode(&self, number: i64, group: &mut Decoded) {
+        group.number = number;
+        group.bitmap = 0;
+        for part in self.parts(number) {
+            let nodes = group.bitmap.count_ones() as usize;
+            let bytes = &self.map[part.start..part.end + PADDING];
+            group.bitmap |= group::decode(bytes, &mut group.locations[nodes..]);
         }
-        let h = lo * GROUP_HEADER;
-        if h >= headers.len() || u32_at(headers, h) != rel {
-            return None;
-        }
-        let bitmap = u64_at(headers, h + 8);
-        let bit = id.rem_euclid(GROUP);
-        if bitmap >> bit & 1 == 0 {
-            return None;
-        }
-        let mut pos = u32_at(headers, h + 4) as usize;
-        let mut c = [
-            i64::from(i32_at(headers, h + 16)),
-            i64::from(i32_at(headers, h + 20)),
-        ];
-        for _ in 0..(bitmap & ((1 << bit) - 1)).count_ones() {
-            c[0] += read_varint(payload, &mut pos);
-            c[1] += read_varint(payload, &mut pos);
-        }
-        Some([c[0] as i32, c[1] as i32])
+    }
+
+    /// Where the nodes of group `number` are in the file. Blocks end at any id, so neighbouring
+    /// segments can have a part of the group each, in id order.
+    fn parts(&self, number: i64) -> impl Iterator<Item = Range<usize>> {
+        let next = self.firsts.partition_point(|&f| f < number);
+        self.segments[next.saturating_sub(1)..]
+            .iter()
+            .take_while(move |s| s.first <= number)
+            .filter_map(move |s| s.find(number))
     }
 }
 
@@ -333,6 +381,8 @@ impl Drop for Packed {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -407,6 +457,100 @@ mod tests {
         drop(store);
         assert!(!dir.join("nodes.bin").exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Drops a store and removes its directory.
+    fn remove(store: Packed) {
+        let dir = store.path.parent().unwrap().to_owned();
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Numbers below a limit, the same in every run.
+    fn random() -> impl FnMut(u64) -> u64 {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        move |below| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) % below
+        }
+    }
+
+    /// Nodes in runs of ids with few or many gaps, far apart or not, written in blocks that end
+    /// anywhere, also within a group, and arrive in any order.
+    fn random_store(name: &str, seed: u64) -> (HashMap<i64, [i32; 2]>, Packed) {
+        let mut next = random();
+        for _ in 0..seed {
+            next(1);
+        }
+        let mut nodes = Vec::new();
+        let mut id = -100_000;
+        for _ in 0..300 {
+            let gap = 1 + next(3) * next(40);
+            let mut at = [next(1 << 32) as i32, next(1 << 32) as i32];
+            for _ in 0..next(400) {
+                nodes.push((id, at));
+                id += 1 + next(gap) as i64;
+                // One step in ten leads anywhere.
+                let reach = if next(10) == 0 { 1 << 32 } else { 2_000 };
+                at = at.map(|v| v.wrapping_add((next(reach) as i32).wrapping_sub(1_000)));
+            }
+            let jump = next(24);
+            id += next(1 << jump) as i64;
+        }
+        let mut blocks = Vec::new();
+        let mut rest = &nodes[..];
+        while !rest.is_empty() {
+            let size = if next(4) == 0 { 10 } else { 900 };
+            let (block, after) = rest.split_at(rest.len().min(1 + next(size) as usize));
+            blocks.insert(next(blocks.len() as u64 + 1) as usize, block);
+            rest = after;
+        }
+        let dir = temp_dir(name);
+        let writer = PackedWriter::create(&dir).unwrap();
+        for block in blocks {
+            let (ids, coords): (Vec<_>, Vec<_>) = block.iter().copied().unzip();
+            writer.append(&ids, &coords).unwrap();
+        }
+        (nodes.into_iter().collect(), writer.finish().unwrap())
+    }
+
+    #[test]
+    fn finds_every_node_of_blocks_that_end_anywhere() {
+        let (nodes, store) = random_store("anywhere", 0);
+        assert_eq!(store.len(), nodes.len());
+        let whole = |s: &&Segment| s.present.is_none();
+        let listed = store.segments.iter().filter(whole).count();
+        assert!(listed > 0 && listed < store.segments.len());
+        let shared = store.segments.windows(2).filter(|w| {
+            let last = w[0]
+                .present
+                .as_ref()
+                .map_or(w[0].sizes.len() - 1, |present| {
+                    present[present.len() - 1] as usize
+                });
+            w[0].first + last as i64 == w[1].first
+        });
+        assert!(shared.count() > 10);
+        for id in nodes.keys() {
+            for id in [id - 1, *id, id + 1, id + GROUP] {
+                assert_eq!(store.get(id), nodes.get(&id).copied(), "node {id}");
+            }
+        }
+        remove(store);
+    }
+
+    #[test]
+    fn stores_used_by_turns_keep_apart() {
+        let (nodes, store) = random_store("one", 0);
+        let (others, other) = random_store("other", 1);
+        for id in nodes.keys().chain(others.keys()).step_by(97) {
+            assert_eq!(store.get(*id), nodes.get(id).copied(), "node {id}");
+            assert_eq!(other.get(*id), others.get(id).copied(), "node {id}");
+        }
+        remove(store);
+        remove(other);
     }
 
     #[test]

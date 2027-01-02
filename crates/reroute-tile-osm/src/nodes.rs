@@ -1,9 +1,9 @@
 //! Node locations: id → coordinates, stored as 1e-7 degrees.
 //!
 //! Three layouts:
-//! - [`NodeStoreKind::Packed`]: delta-coded groups in a memory-mapped file written once (about
-//!   4.5 bytes per node plus 24 bytes per group of 64 ids; see `packed.rs`). Right for large
-//!   extracts and the planet when memory is short.
+//! - [`NodeStoreKind::Packed`]: bit-packed groups in a memory-mapped file written once (about
+//!   4.6 bytes per node; see `packed.rs`). Right for large extracts and the planet when memory is
+//!   short.
 //! - [`NodeStoreKind::Sorted`]: the decoded blocks' `(id, coordinates)` arrays, kept on the heap
 //!   and searched by id (16 bytes per node). Right for extracts, whose node ids are scattered over
 //!   the whole id space.

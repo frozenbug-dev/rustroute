@@ -11,7 +11,7 @@ Start with the [Monaco build](/tiles/first-map) to verify your installation. Use
 
 Allow space for the PBF, the build's working files and any previously published archives. A finished archive replaces its previous version only after writing succeeds. The default MBTiles build deletes compressed sort files as soon as the last reader finishes with them, so the complete sort and the complete archive no longer need to fit side by side.
 
-Use a fast local SSD for the working files. The packed node store keeps coordinates in a memory-mapped file. With `--sort-budget 1024`, sorting can use two 1 GiB buffers plus space for workers. The budget applies only to sorting. Relations, geometry and the file cache also use memory. For Docker, check both the container memory limit and space on the volume mounted at `/data`.
+Use a fast local SSD for the working files. The packed node store keeps coordinates in a memory-mapped file of about 51 GB. With `--sort-budget 1024`, sorting can use two 1 GiB buffers plus space for workers. The budget applies only to sorting. Relations, geometry and the file cache also use memory. For Docker, check both the container memory limit and space on the volume mounted at `/data`.
 
 ## Download the inputs
 

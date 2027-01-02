@@ -51,6 +51,10 @@ In the order they were found, with what each one measured.
 3. **Spill runs leave the page cache**: the first planet run stalled at 68% of pass 2, with 95% of CPU time in the kernel reclaiming pages, because sort runs written at 100 MB/s pushed the node file out of the cache. Now each run is `fdatasync`ed and dropped with `POSIX_FADV_DONTNEED`, and the planet runs use a 1 GiB sort budget. Reading the node file with `MADV_RANDOM` made things worse, not better: with MGLRU the kernel ignores accessed bits of such mappings and evicts them first (Europe: 13k → 9.6M major faults; planet 25:41 → 37:10). It was removed.
 4. **The PBF is read with drop-behind** (`POSIX_FADV_DONTNEED` every 64 MiB behind the reader): each pass reads the 96 GB file once, and its fresh pages otherwise push the node file out of the cache. Planet: 25:41 → 21:00, pass 2 702 s → 430 s.
 
+## Since then
+
+In January 2027 the node store got a tighter format (see [the packed node store](../tile-development.md#sorting-storage-and-memory)). By a sample of its blocks, the planet's node file shrinks from 56 GB to 51 GB. This has not been measured in a whole planet build yet.
+
 ## Screenshots
 
 From the planet archive (`data/out/planet.mbtiles`, built from the 2026-11-30 planet with days 5193–5197 of changes applied), served by Martin and drawn by `viewer/index.html`. Taken with `bench/screenshots/shoot.sh planet docs/planet/screenshots docs/planet/views.json`.
@@ -67,4 +71,4 @@ From the planet archive (`data/out/planet.mbtiles`, built from the 2026-11-30 pl
 
 ## Next steps
 
-- **Pass 2 under memory pressure.** The node file (55 GB) and the heap do not both fit in 64 GB, so pass 2 faults on the node file. Shrinking the heap (kept relations with interned roles, the member-way index as a sorted vector) or storing coordinates at 1e-6 degrees (about 9 GB less, but it changes the output) would help.
+- **Pass 2 under memory pressure.** The node file (51 GB) and the heap do not both fit in 64 GB, so pass 2 faults on the node file. Shrinking the heap (kept relations with interned roles, the member-way index as a sorted vector) or storing coordinates at 1e-6 degrees (about 9 GB less, but it changes the output) would help.
