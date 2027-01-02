@@ -36,7 +36,7 @@ fn layer_ids_match_schema_order() {
     for l in INTERIOR_LAYERS {
         let columns = LAYERS[usize::from(l.layer.0)].columns;
         assert_eq!(columns[usize::from(l.level.0)].name, "level");
-        assert_eq!(columns[usize::from(l.building.0)].name, "building");
+        assert_eq!(columns[usize::from(l.complex_id.0)].name, "complex_id");
     }
     // The indoor layers are only declared when asked for.
     assert_eq!(Shortbread::default().layers().len(), 36);
@@ -781,38 +781,24 @@ fn indoor_layers_by_tags() {
 }
 
 #[test]
-fn indoor_buildings_carry_their_id_and_floors() {
-    let tags = [("building", "yes")];
-    let way = SourceFeature::new(ElementKind::Way, 7, &tags, true);
-    let relation = SourceFeature::new(ElementKind::Relation, 7, &tags, true);
-    assert_eq!((building_id(&way), building_id(&relation)), (14.0, 15.0));
-    assert!(is_building(&way) && is_building(&relation));
-    assert!(!is_building(&SourceFeature {
-        closed: false,
-        ..way
-    }));
-    let tags = [("building", "no")];
-    assert!(!is_building(&SourceFeature::new(
-        ElementKind::Way,
-        7,
-        &tags,
-        true
-    )));
-
+fn complexes_use_typed_ids_and_choose_the_nearest_floor() {
     let mut out = FeatureCollector::new(15);
-    let names = [Some("Mall"), None, None];
-    indoor_building(14.0, names, &[-1.0, 0.0, 0.5], 100.0, &mut out);
+    IndoorComplex {
+        source: (90_000_000_001 << 2) | 2,
+        names: [Some("Mall"), None, None, None, None],
+        levels: &[-1., 1., 2.6],
+        area_m2: 500.,
+        coverage: 0.4,
+        underground: false,
+        detailed: true,
+    }
+    .emit(&mut out);
     let f = out.drain().next().unwrap();
-    assert_eq!((f.layer, f.min_zoom), (indoor_buildings::ID, 15));
-    let attrs: Vec<_> = f.attrs.into_iter().map(|a| (a.col, a.value)).collect();
-    assert_eq!(
-        attrs,
-        [
-            (indoor_buildings::BUILDING, Value::F64(14.0)),
-            (indoor_buildings::NAME, Value::from("Mall")),
-            (indoor_buildings::LEVELS, Value::from("-1;0;0.5")),
-        ]
-    );
+    assert_eq!((f.layer, f.min_zoom), (indoor_complexes::ID, 15));
+    let props = attrs(&f, 15);
+    assert!(props.contains(&(indoor_complexes::COMPLEX_ID, Value::from("r90000000001"))));
+    assert!(props.contains(&(indoor_complexes::LEVELS, Value::from("-1;1;2.6"))));
+    assert!(props.contains(&(indoor_complexes::DEFAULT_LEVEL, Value::F64(1.))));
 }
 
 #[test]
@@ -834,56 +820,70 @@ fn standalone_skips_basemap_pois_even_when_they_have_a_floor() {
 }
 
 #[test]
-fn indoor_changes_nothing_in_pois_but_the_level() {
-    let poi = |kind, indoor, tags: &[(&str, &str)]| {
+fn poi_references_are_independent_of_archive_layout() {
+    for indoor in [false, true] {
         let profile = Shortbread {
             indoor,
             ..Shortbread::default()
         };
-        let mut out = FeatureCollector::new(15);
-        let closed = kind == ElementKind::Way;
-        profile.process(&SourceFeature::new(kind, 1, tags, closed), &mut out);
-        let fs: Vec<_> = out.drain().collect();
-        let mut found = fs.iter().filter(|f| f.layer == pois::ID);
-        let poi = found.next().expect("a POI");
-        assert!(found.next().is_none());
-        // The level is there exactly when `indoor_points` has the same place.
-        let repeated = fs.iter().any(|f| {
-            f.layer == indoor_points::ID
-                && !f.attrs.iter().any(|a| {
-                    let doors = ["door", "entrance", "elevator"].map(Value::from);
-                    a.col == indoor_points::KIND && doors.contains(&a.value)
-                })
-        });
-        let mut attrs = attrs(poi, 15);
-        let level = attrs.iter().position(|(c, _)| *c == pois::LEVEL);
-        assert_eq!(level.is_some(), repeated, "{tags:?}");
-        assert!(poi.attrs_at(14).all(|(c, _)| c != pois::LEVEL));
-        let level = level.map(|i| attrs.remove(i).1);
-        (level, attrs)
-    };
-    let shop = [("shop", "books"), ("name", "B")];
-    let level = |kind, tags: &[(&str, &str)]| {
-        let tags = [&shop, tags].concat();
-        let (none, before) = poi(kind, false, &tags);
-        let (level, after) = poi(kind, true, &tags);
-        assert_eq!((none, before), (None, after));
-        level
-    };
-    for kind in [ElementKind::Node, ElementKind::Way] {
-        assert_eq!(level(kind, &[]), None);
-        assert_eq!(level(kind, &[("level", "1")]), Some(Value::F64(1.0)));
-        // Once in `pois`, on the lowest floor.
-        assert_eq!(level(kind, &[("level", "2;-1")]), Some(Value::F64(-1.0)));
-        assert_eq!(level(kind, &[("indoor", "yes")]), Some(Value::F64(0.0)));
-        assert_eq!(level(kind, &[("level", "roof")]), None);
-        assert_eq!(level(kind, &[("level", "0"), ("indoor", "no")]), None);
+        for (tag, expected) in [("2;-1", true), ("roof", false)] {
+            let mut out = FeatureCollector::new(15);
+            profile.process(
+                &SourceFeature::new(
+                    ElementKind::Node,
+                    1,
+                    &[("shop", "books"), ("level", tag)],
+                    false,
+                ),
+                &mut out,
+            );
+            let fs: Vec<_> = out.drain().collect();
+            let poi = only(&fs, pois::ID).unwrap();
+            assert!(poi.attrs_at(13).all(|(c, _)| c != pois::INDOOR_REF));
+            assert_eq!(
+                attrs(poi, 14).contains(&(pois::INDOOR_REF, Value::from("n1"))),
+                expected
+            );
+            assert_eq!(
+                fs.iter()
+                    .filter(|f| f.layer == indoor_points::ID
+                        && attrs(f, 15).contains(&(indoor_points::SOURCE_ID, Value::from("n1"))))
+                    .count(),
+                if indoor && expected { 2 } else { 0 }
+            );
+        }
     }
-    // Only a door in `indoor_points`, and nothing at all.
-    let door = [("door", "yes"), ("level", "0")];
-    assert_eq!(level(ElementKind::Node, &door), None);
-    let defibrillator = [("emergency", "defibrillator"), ("level", "0")];
-    assert_eq!(poi(ElementKind::Node, true, &defibrillator).0, None);
+}
+
+#[test]
+fn platforms_use_level_and_never_layer() {
+    for key in ["railway", "public_transport", "highway"] {
+        let repeated = [(key, "platform"), ("repeat_on", "-1")];
+        assert_eq!(
+            run_indoor(ElementKind::Relation, true, &repeated),
+            [(indoor_areas::ID, "platform".to_owned(), -1.)]
+        );
+        let open = [(key, "platform"), ("area", "no"), ("level", "-1")];
+        assert_eq!(
+            run_indoor(ElementKind::Way, true, &open),
+            [(indoor_lines::ID, "platform".to_owned(), -1.)]
+        );
+    }
+    let tags = [("railway", "platform"), ("level", "-2"), ("layer", "-4")];
+    for (closed, layer) in [(true, indoor_areas::ID), (false, indoor_lines::ID)] {
+        assert_eq!(
+            run_indoor(ElementKind::Way, closed, &tags),
+            [(layer, "platform".to_owned(), -2.)]
+        );
+    }
+    assert_eq!(
+        run_indoor(
+            ElementKind::Way,
+            false,
+            &[("highway", "corridor"), ("layer", "-1")]
+        ),
+        []
+    );
 }
 
 /// The only feature of `layer` among `fs`, if any.

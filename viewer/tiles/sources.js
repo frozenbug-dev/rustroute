@@ -6,7 +6,7 @@ export function classify(id, entry, metadata) {
     buildings3d: layers.has('buildings'),
     encoding: entry.content_type === 'application/vnd.maplibre-tile' ? 'mlt' : 'mvt',
     streets: layers.has('street_surfaces'),
-    indoor: layers.has('indoor_areas'),
+    indoor: layers.has('indoor_complexes'),
     base: !layers.size || layers.has('streets') || layers.has('buildings'),
   };
 }
@@ -97,17 +97,11 @@ export function configureStyle(style, selected, streetStyle, server, show3d = fa
       if (!indoor) continue;
       if (indoor !== base) layer.source = 'indoor';
       if (show3d) layer.layout = { ...layer.layout, visibility: 'none' };
-      // Split basemaps lack pois.level. Cover their dots inside mapped interiors
-      // once the floor-specific points appear, including shops on other floors.
-      if (layer.id === 'indoor-buildings' && indoor !== base) {
-        layer.paint = { 'fill-color': '#d9d0c9', 'fill-opacity': ['step', ['zoom'], 0, 16, 1] };
-      }
     } else if (layer.source === 'sb' && base.layers.size && !base.layers.has(layer['source-layer'])) {
       continue;
     }
     // A square footprint would protrude under rounded walls and elevated buildings.
     if (show3d && layer.id === 'buildings') layer.layout = { ...layer.layout, visibility: 'none' };
-    if (layer.id === 'pois' && indoor === base && !show3d) layer.filter = ['!', ['has', 'level']];
     if (['street-casing', 'streets'].includes(layer.id)) {
       const open = ['!=', ['get', 'kind'], 'construction'];
       layer.filter = layer.filter ? ['all', open, layer.filter] : open;

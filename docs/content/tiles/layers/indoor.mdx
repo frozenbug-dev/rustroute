@@ -11,16 +11,16 @@ See [MapLibre setup](/tiles/maplibre) for the source definitions. Each example s
 
 **Polygon · z15**
 
-Floor outlines draw before rooms, open areas, corridors and walls. A room can have a more specific `room` value such as toilets or stairs.
+Level-tagged platforms use `kind=platform` on areas or lines. Floor outlines draw before rooms, open areas, corridors and walls. A room can have a more specific `room` value such as toilets or stairs.
 
 **Fields**
 
-`kind` string · `room` string · `name` string · `ref` string · `level` float · `building` float
+`kind` string · `room` string · `name` string · `ref` string · `level` float · `complex_id` string
 
 **Example properties**
 
 ```json
-{"kind": "level", "level": 1, "building": 39714195}
+{"kind": "level", "level": 1, "complex_id": "r19857097"}
 ```
 
 **MapLibre style**
@@ -31,7 +31,7 @@ Floor outlines draw before rooms, open areas, corridors and walls. A room can ha
   "type": "fill",
   "source": "indoor",
   "source-layer": "indoor_areas",
-  "filter": ["==", ["get", "level"], 1],
+  "filter": ["all", ["==", ["get", "complex_id"], "r19857097"], ["==", ["get", "level"], 1]],
   "paint": {"fill-color": "#f6dfb4", "fill-opacity": 0.55}
 }
 ```
@@ -44,12 +44,12 @@ Walls and paths, including corridors, steps, escalators and moving walkways. The
 
 **Fields**
 
-`kind` string · `conveying` string · `level` float · `building` float
+`kind` string · `conveying` string · `level` float · `complex_id` string
 
 **Example properties**
 
 ```json
-{"kind": "footway", "level": 2.9, "building": 39714195}
+{"kind": "footway", "level": 2.9, "complex_id": "r19857097"}
 ```
 
 **MapLibre style**
@@ -60,7 +60,7 @@ Walls and paths, including corridors, steps, escalators and moving walkways. The
   "type": "line",
   "source": "indoor",
   "source-layer": "indoor_lines",
-  "filter": ["==", ["get", "level"], 2.9],
+  "filter": ["all", ["==", ["get", "complex_id"], "r19857097"], ["==", ["get", "level"], 2.9]],
   "paint": {"line-color": "#976d52", "line-width": 2}
 }
 ```
@@ -69,16 +69,16 @@ Walls and paths, including corridors, steps, escalators and moving walkways. The
 
 **Point · z15**
 
-Doors, entrances, elevators and places. A shop uses `kind=shop` and its OSM value in `subkind`. Missing building IDs indicate features outside a matched footprint.
+Doors, entrances, elevators and places. A shop uses `kind=shop` and its OSM value in `subkind`. The string `source_id` identifies the same place across floors and matches the basemap’s `pois.indoor_ref`.
 
 **Fields**
 
-`kind` string · `subkind` string · `name` string · `name_en` string · `name_de` string · `ref` string · `level` float · `building` float
+`source_id` string · `kind` string · `subkind` string · `name` string · `name_en` string · `name_de` string · `ref` string · `level` float · `complex_id` string
 
 **Example properties**
 
 ```json
-{"kind": "amenity", "subkind": "dentist", "name": "dentID", "level": 0, "building": 422399582}
+{"kind": "amenity", "subkind": "dentist", "name": "dentID", "level": 0, "source_id": "n42", "complex_id": "w211199791"}
 ```
 
 **MapLibre style**
@@ -89,7 +89,7 @@ Doors, entrances, elevators and places. A shop uses `kind=shop` and its OSM valu
   "type": "circle",
   "source": "indoor",
   "source-layer": "indoor_points",
-  "filter": ["==", ["get", "level"], 0],
+  "filter": ["all", ["==", ["get", "complex_id"], "w211199791"], ["==", ["get", "level"], 0]],
   "paint": {"circle-color": "#b34c37", "circle-radius": 4}
 }
 ```
@@ -102,12 +102,12 @@ Names or references for indoor areas. If a space already has an indoor point, us
 
 **Fields**
 
-`kind` string · `room` string · `name` string · `name_en` string · `name_de` string · `ref` string · `level` float · `building` float
+`kind` string · `room` string · `name` string · `name_en` string · `name_de` string · `ref` string · `level` float · `complex_id` string
 
 **Example properties**
 
 ```json
-{"kind": "room", "name": "D4", "level": 2, "building": 39714195}
+{"kind": "room", "name": "D4", "level": 2, "complex_id": "r19857097"}
 ```
 
 **MapLibre style**
@@ -118,36 +118,38 @@ Names or references for indoor areas. If a space already has an indoor point, us
   "type": "symbol",
   "source": "indoor",
   "source-layer": "indoor_labels",
-  "filter": ["==", ["get", "level"], 2],
+  "filter": ["all", ["==", ["get", "complex_id"], "r19857097"], ["==", ["get", "level"], 2]],
   "layout": {"text-field": ["coalesce", ["get", "name"], ["get", "ref"], ""], "text-font": ["Open Sans Semibold"], "text-size": 12},
   "paint": {"text-color": "#304459", "text-halo-color": "#ffffff", "text-halo-width": 1}
 }
 ```
 
-## indoor_buildings
+## indoor_complexes
 
 **Polygon · z15**
 
-Outlines for buildings containing mapped interiors. Split the ascending `levels` string on semicolons and convert the entries to numbers. Use the numeric `building` ID to filter the other four layers.
+A discovery footprint can span several buildings, include connecting halls or represent an underground station. Every fragment carries the complete floor list. Split `levels` on semicolons and convert the entries to numbers. Use the opaque string `complex_id` and the selected numeric level to filter all four detail layers. A missing ID on a detail means the builder could not assign it to a qualifying complex. Never group those details by viewport.
+
+Start at `default_level` unless `underground` is true. In that case keep the surface visible until someone selects a floor. A `partial` map qualifies through places or corridors. A `detailed` map qualifies through mapped areas. The `indoor_coverage` fraction counts overlapping rooms and floors once. The `area_m2` footprint excludes padding used to select a connecting hallway.
 
 **Fields**
 
-`building` float · `name` string · `name_en` string · `name_de` string · `levels` string
+`complex_id` string · `name` string · `name_en` string · `name_de` string · `name_fi` string · `name_sv` string · `levels` string · `default_level` float · `underground` boolean · `area_m2` float · `indoor_coverage` float · `detail` string
 
 **Example properties**
 
 ```json
-{"building": 39714195, "levels": "0;0.5;1;1.5;2;2.5;2.6;2.8;2.9;3"}
+{"complex_id": "r19857097", "levels": "0;0.5;1;1.5;2;2.5;2.6;2.8;2.9;3", "default_level": 0, "underground": false, "area_m2": 2364.7, "indoor_coverage": 0.94, "detail": "detailed"}
 ```
 
 **MapLibre style**
 
 ```json
 {
-  "id": "indoor-buildings",
+  "id": "indoor-complexes",
   "type": "fill",
   "source": "indoor",
-  "source-layer": "indoor_buildings",
+  "source-layer": "indoor_complexes",
   "paint": {"fill-color": "#d6b895", "fill-opacity": 0.55}
 }
 ```

@@ -26,6 +26,8 @@ target/release/reroute tile build --osm "$osm" --indoor-only -o data/out/monaco-
 
 The basemap covers zooms 0–14. The street and indoor archives each cover zoom 15. To include all three in one file, use `--streets --indoor` on a single build. MLT is the default tile encoding. Use `--format mvt` for gzipped MVT. Each MBTiles file needs a tile server or another SQLite reader. Serve tiles through that reader and cache the tile responses at the edge.
 
+Indoor maps use [complexes](docs/content/tiles/layers/indoor.mdx) for floor selection, including connected buildings and underground stations. **Rebuild both the basemap and indoor archives together** and update styles. The `indoor_complexes` layer replaces `indoor_buildings`, string `complex_id` replaces numeric `building` on indoor details, and `pois.indoor_ref` replaces `pois.level`.
+
 For the planet, `mise run build:planet` builds the basemap and `mise run build:planet:split` builds the three files in sequence. See the [planet guide](docs/content/tiles/planet.mdx), [archive formats](docs/content/tiles/formats.mdx) and [build comparisons](docs/build-parity.md).
 
 [Documentation](https://frozenbug-dev.github.io/rustroute/) · [HTTP API Reference](https://frozenbug-dev.github.io/rustroute/http/) · [Build the docs locally](docs/README.md)

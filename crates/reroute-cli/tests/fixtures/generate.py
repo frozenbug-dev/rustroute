@@ -175,6 +175,23 @@ nodes = (node(1, 3, 3) + node(2, 4, 3) + node(3, 4, 4) + node(4, 3, 4)
          + node(6, 2, 2) + node(7, 5, 2))
 ways = field(3, field(1, 1) + tags({"building": "yes"}) + field(8, deltas([1, 2, 3, 4, 1])))
 ways += way(2, [6, 7], name="Main Street", lanes="2")
+# Two wings straddle the zero meridian (a tile seam). A split indoor corridor
+# joins them at level 1. A clock in the west wing cannot add a sixth floor.
+def polygon(n, x, width, **attrs):
+    global nodes, ways
+    nodes += node(n, x, 6) + node(n+1, x+width, 6) + node(n+2, x+width, 7) + node(n+3, x, 7)
+    ways += field(3, field(1, n) + tags(attrs) + field(8, deltas([n, n+1, n+2, n+3, n])))
+
+
+polygon(10, -3, 2, building="yes", name="West")
+polygon(20, 1, 1, building="yes", name="East")
+polygon(30, -2.8, .8, indoor="room", level="0;1;2.5")
+polygon(40, 1.2, .5, indoor="room", level="-1;0;1")
+nodes += node(50, -2, 6.5) + node(51, 0, 6.5) + node(52, 1.5, 6.5)
+nodes += node(53, -2, 6.6, amenity="clock", level="6")
+ways += way(50, [50, 51], highway="corridor", level="1")
+ways += way(51, [52, 51], highway="corridor", level="1")
+polygon(60, -2.9, .7, railway="platform", name="Metro", level="-2", layer="-4")
 table = field(1, b"".join(field(1, s.encode()) for s in strings))
 data = blob(b"OSMData", table + field(2, nodes) + field(2, ways))
 Path(__file__).with_name("layers.osm.pbf").write_bytes(header + data)

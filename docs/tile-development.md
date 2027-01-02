@@ -248,7 +248,7 @@ All geometry here is in metres around a local frame, with positive offsets to th
 - `pipeline.rs`: the build pipeline: read → profile → render → sort → encode → write, the `Renderer`, the render constants, checkpoint and resume, and the build fingerprint.
 - `osm_source.rs`: the three OSM passes feeding the pipeline.
 - `streets.rs`: the `--streets` stage: collects ways and nodes, straightens centre lines, splits per tile, emits the eleven street layers.
-- `indoor.rs`: `--indoor`: holds the indoor features back until pass 4 knows which building each is in.
+- `indoor.rs`: `--indoor`: resolves indoor complexes in spatial batches after pass 4.
 - `land_cover.rs`: `--land-cover`: copies the polygons of the VersaTiles land cover archive into the `land_cover` layer, tile by tile.
 - `merge.rs`: low-zoom merging at encode time (`Profile::merge`).
 - `inspect.rs`: decodes every tile and prints statistics.
@@ -491,15 +491,38 @@ Things learned the hard way. Check here before redoing an experiment.
 
 **Indoor** (`--indoor`):
 
-- One feature per floor, with a numeric `level`, instead of a `0;1` string that every style would have to parse. In Romania about 6% of `level` tags name several floors. Comma lists and ranges are read too.
-- A missing `level` counts as 0, but an unreadable one (`mansarda`) drops the feature.
-- `level` alone makes an element indoor, since most shops and stairs in malls and stations lack `indoor`. Doors, entrances and elevators with neither tag are left out: no floor to put them on.
-- The indoor layers are declared last and only with the flag, so the tiles of other builds stay byte-identical.
-- **The building is found by location, in a pass of its own** (`reroute-tile-build/src/indoor.rs`): every indoor element is known only after passes 2 and 3. The rendered pieces wait in a file, and pass 4 reads the ways again. One node lookup rules out most buildings, so it takes 0.6 s on Romania (9.3 s in all on an Apple M5).
-  - A point on the outline is inside: entrances are nodes of it. The largest building wins, because a tower on top of a mall is often mapped inside of the mall.
-  - 14% of the indoor elements of Romania are in no building: footpaths, steps, platforms, benches.
-- `building` is an F64 column, like `level`. MapLibre GL JS 6.19 decodes I64 columns of MLT to `BigInt`, which never equals a number in a filter.
-- `level` in `pois` marks what `indoor_points` repeats, so that a style can skip it. `pois` cannot replace `indoor_points`: it has one feature for all floors, and lacks about 30% of the indoor places of Romania (`shop=cosmetics`, `electronics`, `perfumery`), which Shortbread doesn't list.
+- The profile expands `level` and `repeat_on` to at most 64 sorted numeric floors. A missing level on indoor space can imply ground. Unknown underground levels and wholly invalid lists supply no numeric floor. Neither `layer` nor the storey count supplies a level.
+- The builder spools original geometry, evidence and clipped pieces together. Pass 4 tests full building bounds against occupied cells. Intersecting bounds share a work batch. Exact containment, clipped length and polygon intersections determine assignments in local ground metres. Corridor chains need a common floor and shared OSM nodes. Wall contact, a shared name and unlevelled tunnels do not link venues.
+- The area test requires 5% unique coverage of a 400 m² footprint, or 300 m² for named underground platforms. Other venues can qualify with different directories of at least three names on each of two floors, or a 20 m indoor corridor with at least two destinations or rooms. A named destination or a connected indoor corridor at least 5 m long can support a floor in an established venue. Furniture and vertical circulation alone cannot. A complex with subsurface evidence starts outdoors below 25% surface coverage.
+- The largest independently supported building, or independent area without buildings, supplies the typed anchor ID. The complete picker is repeated on each discovery fragment. Unmatched details have no ID. Rebuild both basemap and indoor data when changing schemas. IDs can change after edits or at extract boundaries.
+- Set `REROUTE_INDOOR_REPORT` to a new file path for a JSON Lines audit of the spatial pass. Use a fresh build since a checkpoint skips rendering. Run `python3 bench/indoor.py --help` for the country checks.
+
+**Indoor reference cases**
+
+Run `python3 bench/indoor.py` with Python 3.11 or newer after a release build. Repeat with `--format mlt --out data/out/indoor-review-mlt --compare data/out/indoor-review`. The [case list](../bench/indoor-cases.json) names the source elements. The report records the input SHA-256, known replication time, candidate decisions, eligible levels and source memberships. Inspect changes to the OSM data before changing expectations. The following observations use the Romania extract from 16 December 2026 and Finland from 1 January 2027, © OpenStreetMap contributors, distributed by Geofabrik.
+
+| Cases | What the source geometry and tags support |
+| --- | --- |
+| AFI Cotroceni and Băneasa Shopping City | Both qualify from directories without mapped rooms. AFI has 152 distinct destination names on 0 and 66 on 1. Băneasa keeps the single destination on 2 after qualification. |
+| Sun Plaza and Gara de Nord | Sun Plaza has a connected 15 m hallway on −0.5. Gara has usable areas on −1 and 0. Stairs on −2 and clocks on 6 supply no picker entry. |
+| Iași university and Electroputere Mall | Keep 2.5, 2.6, 2.8 and 2.9 separate at Iași. The similarly named Craiova footprints lack a supported connection and stay separate. |
+| Bucharest metro platforms | The 623 and 750 m² platforms each have an independent underground picker on −2. |
+| Sello and Ratina | Six named destinations support −1 in Sello. A tunnel carrying only a layer cannot join the adjacent building. Ratina's level-1 corridor joins two wings. The next unlevelled tunnel leaves Ratinankulma separate. |
+| Itis and Iso Omena | At 0.28% area coverage, Itis qualifies through its directory. Iso Omena has 89% coverage and a destination and hallway on 0.5. |
+| Tripla | Seven supported footprints share one picker. Keep 3.5 and 4.5 distinct. |
+| Tapiola and the two Lentoasema platforms | Tapiola's named island platform measures 376 m², which motivated the 300 m² exception. Its floor is −2 despite layer −4. The airport platforms each keep −3 separately from the terminal. |
+| Kamppi, Forum and Helsinki Central | The two directories and the corridor-supported station stay separate. An ambiguous wing with connections into two independent venues cannot join them. |
+
+For two floors with at least two, three or five destination names each, the audit counted 32, 25 and 19 candidates in Romania and 138, 88 and 58 in Finland. These counts precede the check for identical name sets. Requiring five names would exclude the directories at Sud Plaza and Kauppakeskus Sektori. Three retains both while excluding many sparse pairs. Treat this as a heuristic when reviewing offices and other buildings with few visitors.
+
+The indoor-only MVT comparison against `7b2615d` used three alternating release builds per input with a 256 MiB sort budget. Times and peak RSS are medians. The spool includes both original geometry and rendered pieces. Its size depends on the number of sources and their geometry. The in-memory index scales with the number of sources, and the decoded batch scales with the largest group of overlapping bounds. A pathological chain can still make a large batch.
+
+| Extract | Complexes | Time before → after | Peak RSS before → after | MBTiles before → after | Spool | Largest batch |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Romania | 84 | 0.68 → 0.76 s | 1054 → 1048 MiB | 460 → 420 KiB | 4.6 MiB | 523 |
+| Finland | 254 | 1.53 → 1.84 s | 1469 → 1453 MiB | 1372 → 1132 KiB | 15.9 MiB | 828 |
+
+In separate z14-only basemap builds the summed compressed tile payload grew by 34,733 bytes for Romania and 67,528 bytes for Finland with `pois.indoor_ref`. The basemap alone skips spatial resolution. At z15 the largest indoor MVT tiles were 7,522 and 21,503 bytes respectively.
 
 **Land cover** (`--land-cover`):
 

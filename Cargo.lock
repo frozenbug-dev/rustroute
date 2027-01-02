@@ -1708,6 +1708,7 @@ dependencies = [
  "anyhow",
  "clap",
  "flate2",
+ "i_overlay",
  "libc",
  "rayon",
  "reroute-tile-archive",
@@ -1719,6 +1720,8 @@ dependencies = [
  "reroute-tile-sort",
  "reroute-tile-sources",
  "reroute-tile-streets",
+ "serde",
+ "serde_json",
  "tracing",
 ]
 

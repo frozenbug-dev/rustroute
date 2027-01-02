@@ -85,14 +85,14 @@ pub struct BuildArgs {
     /// Add detailed street polygons, paths and lane markings at zoom 15.
     #[arg(long)]
     streets: bool,
-    /// Add the interiors of buildings at zoom 15, one feature per floor: rooms, walls, indoor
-    /// paths, doors and shops.
+    /// Add indoor complex footprints and floor lists at zoom 15, with rooms, platforms,
+    /// paths, doors, shops and labels on their mapped floors.
     #[arg(long)]
     indoor: bool,
     /// Write only the eleven detailed street layers at zoom 15.
     #[arg(long, group = "standalone")]
     streets_only: bool,
-    /// Write only the five indoor layers at zoom 15.
+    /// Write only indoor complexes and their four detail layers at zoom 15.
     #[arg(long, group = "standalone")]
     indoor_only: bool,
     /// osmdata `water-polygons-split-3857` (directory or .shp): the ocean at z10+.
