@@ -111,7 +111,7 @@ flowchart TD
     encode --> archive[("Archive: PMTiles or MBTiles<br/>written to .part, then renamed")]
 ```
 
-**1. Read.** The PBF is read three times, each time decoding blocks in parallel. Pass 1 stores every node's coordinates in the node store and hands tagged nodes to the profile. Pass 2 hands ways to the profile, and writes the node lists of ways that relations will need to disk. Pass 3 assembles area relations (multipolygons) from those ways. Then the shapefile sources (ocean, Natural Earth, time zones) are read.
+**1. Read.** The PBF is read twice, decoding blocks in parallel. Pass 1 stores every node's coordinates in the node store, hands tagged nodes to the profile and notes which blocks have ways. Pass 2 reads only those: it hands ways to the profile, and writes the node lists of ways that relations will need to disk. Pass 3 assembles area relations (multipolygons) from those ways. With `--indoor`, pass 4 reads the ways once more for the buildings around interiors. Then the shapefile sources (ocean, Natural Earth, time zones) are read.
 
 **2. Profile.** For every element, `Profile::process` decides what to emit. It runs on many threads and must depend only on that element, which keeps the output deterministic. Geometry is only built when the profile emits something, so ignored elements never pay for node lookups.
 

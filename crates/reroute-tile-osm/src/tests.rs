@@ -40,6 +40,7 @@ fn reads_monaco_when_available() {
     let missing = AtomicUsize::new(0);
     let ways = read_ways(
         &path,
+        &pass1.ways,
         Some(&store),
         &progress,
         Vec::new,
@@ -103,7 +104,11 @@ fn dense_and_packed_stores_match_sorted_on_monaco() {
         )
         .unwrap()
     };
-    let sorted = read(&NodeStoreKind::Sorted).nodes;
+    let Pass1 {
+        nodes: sorted,
+        ways,
+        ..
+    } = read(&NodeStoreKind::Sorted);
     let dense = read(&NodeStoreKind::Dense(dir.clone())).nodes;
     let packed = read(&NodeStoreKind::Packed(dir.join("packed"))).nodes;
     assert_eq!(sorted.len(), dense.len());
@@ -112,6 +117,7 @@ fn dense_and_packed_stores_match_sorted_on_monaco() {
     assert_eq!(sorted.bounds(), packed.bounds());
     let ids = read_ways(
         &path,
+        &ways,
         Some(&packed),
         &Progress::default(),
         Vec::new,
@@ -134,5 +140,55 @@ fn dense_and_packed_stores_match_sorted_on_monaco() {
     drop(packed);
     assert!(!dir.join("nodes.bin").exists());
     assert!(!dir.join("packed/nodes.bin").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A file whose second and fourth block of five have ways: the fixture's only block twice, with
+/// blocks without elements around them.
+fn five_blocks() -> Vec<u8> {
+    let fixture = include_bytes!("../../reroute-cli/tests/fixtures/streets.osm.pbf");
+    let data = fixture.windows(7).position(|w| w == b"OSMData").unwrap() - 6;
+    let (header, data) = fixture.split_at(data);
+    // Four bytes of blob: two of uncompressed data, an empty string table.
+    let empty = b"\0\0\0\x0b\x0a\x07OSMData\x18\x04\x0a\x02\x0a\0";
+    [header, empty, data, empty, data, empty].concat()
+}
+
+#[test]
+fn a_pass_over_the_ways_reads_only_from_the_first_to_the_last() {
+    let dir = std::env::temp_dir().join(format!("rustile-ways-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("five.osm.pbf");
+    std::fs::write(&path, five_blocks()).unwrap();
+    let pass1 = read_nodes_and_relations(
+        &path,
+        &Progress::default(),
+        &NodeStoreKind::Sorted,
+        || (),
+        |_, ()| {},
+        |()| (),
+        |_| false,
+    )
+    .unwrap();
+    assert_eq!(pass1.results.len(), 5);
+    let progress = Progress::default();
+    let mut blocks = read_ways(
+        &path,
+        &pass1.ways,
+        Some(&pass1.nodes),
+        &progress,
+        || 0,
+        |_, ways| *ways += 1,
+        |ways| ways,
+    )
+    .unwrap();
+    blocks.sort_unstable();
+    assert_eq!(blocks, [0, 61, 61]);
+    let (done, total) = progress.get();
+    assert!(done == total && total < std::fs::metadata(&path).unwrap().len());
+
+    let none = WayBlocks(None);
+    let blocks = read_ways(&path, &none, None, &progress, || (), |_, ()| {}, |()| ());
+    assert_eq!(blocks.unwrap(), []);
     std::fs::remove_dir_all(&dir).unwrap();
 }

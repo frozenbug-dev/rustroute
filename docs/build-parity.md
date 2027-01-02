@@ -42,7 +42,7 @@ The two budgets cover different things. Routing sorts fixed-width rows in memory
 
 ## Shared code
 
-`reroute-osm::pbf` decodes blocks for both engines. Routing reads in order and fingerprints the original bytes. Tile callbacks run in parallel with file offsets for progress. The tile reader drops already-read pages to protect its mapped node store. A graph build and a tile build remain separate operations with independent scratch directories.
+`reroute-osm::pbf` decodes blocks for both engines. Routing reads in order and fingerprints the original bytes. Tile callbacks run in parallel with file offsets for progress. The tile reader drops already-read pages to protect its mapped node store, and reads only the blocks with ways after its first pass. A graph build and a tile build remain separate operations with independent scratch directories.
 
 `reroute-streets` parses direct lane connectivity and checks ordered continuations. The tile adapter converts driver-relative positions to the junction's outward view at a split. The two products also share the straight continuation test and slip lane length. Cross-section parsing and the two external sort implementations are still separate.
 

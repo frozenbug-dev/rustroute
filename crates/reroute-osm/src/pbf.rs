@@ -1,9 +1,10 @@
 //! Streaming PBF reads. Decoded blocks live only for the duration of a callback.
 use anyhow::{Context, Result, ensure};
-use osmpbf::{Blob, BlobDecode, BlobReader, Error, PrimitiveBlock};
+use osmpbf::{Blob, BlobDecode, BlobReader, ByteOffset, Error, PrimitiveBlock};
 use rayon::prelude::*;
 use std::{
     io::{Read, Seek},
+    ops::RangeInclusive,
     path::Path,
 };
 
@@ -54,21 +55,30 @@ pub fn header_bounds(path: &Path) -> Result<Option<[f64; 4]>, Error> {
 
 /// Process independent blocks concurrently. Results have no guaranteed order.
 /// The caller controls buffering and page-cache advice on the input stream.
+///
+/// Reads the blocks that start at the offsets in `range`, which must begin at a block. `visit`
+/// gets each with its offset.
 pub fn parallel<R: Send>(
     reader: impl Read + Seek + Send,
+    range: RangeInclusive<u64>,
     progress: impl Fn(u64) + Sync,
-    visit: impl Fn(&PrimitiveBlock) -> R + Sync,
+    visit: impl Fn(u64, &PrimitiveBlock) -> R + Sync,
 ) -> Result<Vec<R>, Error> {
-    BlobReader::new_seekable(reader)?
+    let mut blobs = BlobReader::new_seekable(reader)?;
+    blobs.seek(ByteOffset(*range.start()))?;
+    let offset = |blob: &Blob| blob.offset().map_or(0, |offset| offset.0);
+    blobs
+        .take_while(|blob| blob.as_ref().map_or(true, |b| offset(b) <= *range.end()))
         .par_bridge()
         .filter_map(|blob| {
             let result = blob.and_then(|blob| {
-                if let Some(offset) = blob.offset() {
-                    progress(offset.0);
-                }
-                data(&blob)
+                let offset = offset(&blob);
+                progress(offset);
+                Ok(data(&blob)?.map(|block| (offset, block)))
             });
-            result.transpose().map(|block| block.map(|b| visit(&b)))
+            result
+                .transpose()
+                .map(|block| block.map(|(offset, block)| visit(offset, &block)))
         })
         .collect()
 }
@@ -82,18 +92,34 @@ mod tests {
 
     #[test]
     fn readers_agree_on_blocks() {
+        // The fixture's only block twice, with blocks without elements around them.
+        let data = PBF.windows(7).position(|w| w == b"OSMData").unwrap() - 6;
+        let (header, data) = PBF.split_at(data);
+        let empty = b"\0\0\0\x0b\x0a\x07OSMData\x18\x04\x0a\x02\x0a\0";
+        let file = [header, empty, data, empty, data, empty].concat();
+
         let mut ordered_counts = Vec::new();
-        ordered(PBF, |block| {
+        ordered(&file[..], |block| {
             ordered_counts.push(block.elements().count());
             Ok(())
         })
         .unwrap();
-        assert_ne!(ordered_counts.len(), 0);
-        let mut counts =
-            parallel(Cursor::new(PBF), |_| {}, |block| block.elements().count()).unwrap();
-        counts.sort_unstable();
-        ordered_counts.sort_unstable();
+        assert!(ordered_counts[1] > 0);
+        assert_eq!(ordered_counts, [0, ordered_counts[1]].repeat(3)[..5]);
+        let read = |range| {
+            let visit = |offset, block: &PrimitiveBlock| (offset, block.elements().count());
+            let mut blocks = parallel(Cursor::new(&file), range, |_| {}, visit).unwrap();
+            blocks.sort_unstable();
+            blocks
+        };
+        let blocks = read(0..=u64::MAX);
+        let counts: Vec<_> = blocks.iter().map(|b| b.1).collect();
         assert_eq!(counts, ordered_counts);
+        for (i, first) in blocks.iter().enumerate() {
+            for (j, last) in blocks.iter().enumerate().skip(i) {
+                assert_eq!(read(first.0..=last.0), blocks[i..=j]);
+            }
+        }
     }
 
     #[test]
@@ -101,6 +127,6 @@ mod tests {
         assert!(ordered(&[][..], |_| Ok(())).is_err());
         let truncated = &PBF[..PBF.len() - 1];
         assert!(ordered(truncated, |_| Ok(())).is_err());
-        assert!(parallel(Cursor::new(truncated), |_| {}, |_| ()).is_err());
+        assert!(parallel(Cursor::new(truncated), 0..=u64::MAX, |_| {}, |_, _| ()).is_err());
     }
 }

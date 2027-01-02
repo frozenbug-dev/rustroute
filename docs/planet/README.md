@@ -53,7 +53,7 @@ In the order they were found, with what each one measured.
 
 ## Since then
 
-In January 2027 the node store got a tighter format and pass 2 began to announce its lookups (see [the packed node store](../tile-development.md#sorting-storage-and-memory)). By a sample of its blocks, the planet's node file shrinks from 56 GB to 51 GB. In a store of planet size, the lookups of pass 2 took half the time with 36 GB of memory, and a third to a quarter with 10 GB and 5 GB. None of this has been measured in a whole planet build yet.
+In January 2027 the node store got a tighter format and pass 2 began to announce its lookups (see [the packed node store](../tile-development.md#sorting-storage-and-memory)). By a sample of its blocks, the planet's node file shrinks from 56 GB to 51 GB. In a store of planet size, the lookups of pass 2 took half the time with 36 GB of memory, and a third to a quarter with 10 GB and 5 GB. Passes 2 and 4 also skip the blocks of nodes, two thirds of the file, which by the same sample saves about 37 s each. None of this has been measured in a whole planet build yet.
 
 ## Screenshots
 
@@ -72,3 +72,4 @@ From the planet archive (`data/out/planet.mbtiles`, built from the 2026-11-30 pl
 ## Next steps
 
 - **Pass 2 under memory pressure.** The node file (51 GB) and the heap do not both fit in 64 GB, so pass 2 reads the node file back as it goes. Shrinking the heap (kept relations with interned roles, the member-way index as a sorted vector) or storing coordinates at 1e-6 degrees (about 9 GB less, but it changes the output) would help.
+- **Pass 1 decodes the ways only to skip them,** about 37 s on the planet. The file is sorted by type, so a search for the first block with relations would save that.

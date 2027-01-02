@@ -15,8 +15,8 @@ use reroute_tile_geom::{
 };
 use reroute_tile_osm::{
     MemberBuf, MemberKind, MemberWay, MemberWays, MemberWaysWriter, NodeStore, NodeStoreKind,
-    OsmElement, OsmGeometry, OsmRelation, assemble_multipolygon, read_nodes_and_relations,
-    read_ways,
+    OsmElement, OsmGeometry, OsmRelation, WayBlocks, assemble_multipolygon,
+    read_nodes_and_relations, read_ways,
 };
 use reroute_tile_shortbread::is_building;
 use tracing::info;
@@ -65,7 +65,7 @@ pub(crate) fn read<P: Profile>(
         },
     )
     .with_context(|| format!("reading nodes from {}", path.display()))?;
-    let nodes = pass1.nodes;
+    let (nodes, way_blocks) = (pass1.nodes, pass1.ways);
     let mut relations = pass1.relations;
     let mut connectivity = reroute_tile_streets::Connectivity::default();
     if let Some(ext) = ext {
@@ -89,6 +89,7 @@ pub(crate) fn read<P: Profile>(
     let blocks = report("pass 2: ways", Unit::Bytes, &progress, || {
         read_ways(
             path,
+            &way_blocks,
             Some(&nodes),
             &progress,
             || (store.writer(), MemberBuf::default(), Extension::block(ext)),
@@ -127,7 +128,7 @@ pub(crate) fn read<P: Profile>(
     if let Some(interiors) = interiors {
         let t = Instant::now();
         let index = interiors.index()?;
-        let buildings = find_buildings(path, &index, &nodes, &areas, &members)
+        let buildings = find_buildings(path, &way_blocks, &index, &nodes, &areas, &members)
             .with_context(|| format!("reading buildings from {}", path.display()))?;
         info!(elapsed = ?t.elapsed(), "pass 4: buildings around interiors");
         index.release(&buildings, renderer, store)?;
@@ -147,6 +148,7 @@ pub(crate) fn read<P: Profile>(
 /// skipped after looking up one of their nodes.
 fn find_buildings(
     path: &Path,
+    way_blocks: &WayBlocks,
     index: &Index,
     nodes: &NodeStore,
     areas: &[&OsmRelation],
@@ -167,6 +169,7 @@ fn find_buildings(
         || {
             read_ways(
                 path,
+                way_blocks,
                 None,
                 &progress,
                 Vec::new,

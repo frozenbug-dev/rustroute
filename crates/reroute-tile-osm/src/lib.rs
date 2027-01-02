@@ -5,6 +5,7 @@
 //!    to the caller.
 //! 2. [`read_ways`]: ways are handed to the caller, which resolves geometry via the store.
 
+use std::ops::RangeInclusive;
 use std::path::Path;
 
 pub use members::{MemberBuf, MemberWays, MemberWaysWriter};
@@ -49,19 +50,24 @@ pub enum OsmGeometry<'a> {
 /// # Errors
 /// When the file cannot be read or its header block cannot be decoded.
 pub use reroute_osm::pbf::header_bounds;
-/// Decodes the data blocks of `path` in parallel and collects what `f` returns for each block.
-/// `progress` reaches the file offset of each block read, out of the file size.
+/// Decodes the data blocks of `path` that start in `range` in parallel and collects what `f`
+/// returns for each block and its offset. `progress` reaches the offset of each block read, out
+/// of the bytes to read.
 fn par_blocks<R: Send>(
     path: &Path,
+    range: RangeInclusive<u64>,
     progress: &Progress,
-    f: impl Fn(&PrimitiveBlock) -> R + Sync,
+    f: impl Fn(u64, &PrimitiveBlock) -> R + Sync,
 ) -> Result<Vec<R>, Error> {
-    progress.set_total(std::fs::metadata(path)?.len());
+    let start = *range.start();
+    let end = std::fs::metadata(path)?.len().min(*range.end());
+    progress.set_total(end.saturating_sub(start));
     let reader = std::io::BufReader::new(DropBehind::new(std::fs::File::open(path)?));
     let result = reroute_osm::pbf::parallel(
         reader,
+        range,
         |offset| {
-            progress.reach(offset);
+            progress.reach(offset - start);
         },
         f,
     );
@@ -70,10 +76,10 @@ fn par_blocks<R: Send>(
     result
 }
 
-/// Reads a file once from start to end, dropping what it has read from the page cache as it
-/// goes. Each pass reads the whole PBF once; its pages would otherwise fill the cache as the
-/// youngest, and the kernel would evict the memory-mapped node store, which pass 2 reads at
-/// random, before them. On the planet with a 60 GB cap that meant minutes of every thread
+/// Reads a file in order, dropping what it has read from the page cache as it goes. Each pass
+/// reads its part of the PBF once; those pages would otherwise fill the cache as the youngest,
+/// and the kernel would evict the memory-mapped node store, which pass 2 reads at random, before
+/// them. On the planet with a 60 GB cap that meant minutes of every thread
 /// reclaiming pages at the start of the ways.
 struct DropBehind {
     file: std::fs::File,
@@ -165,11 +171,18 @@ pub enum MemberKind {
 #[derive(Debug)]
 pub struct Pass1<R> {
     pub nodes: NodeStore,
+    pub ways: WayBlocks,
     /// What `finish` returned for each block.
     pub results: Vec<R>,
     /// Relations `keep_relation` accepted, sorted by id.
     pub relations: Vec<OsmRelation>,
 }
+
+/// Where the ways are in the file: the offsets of the first and the last block that has any, if
+/// one does. Two thirds of a planet file are blocks of nodes, which a pass over the ways need not
+/// decode again.
+#[derive(Debug, Clone)]
+pub struct WayBlocks(Option<RangeInclusive<u64>>);
 
 /// Pass 1: stores all node locations, calls `f` for every tagged node, and keeps the relations
 /// `keep_relation` accepts.
@@ -186,8 +199,9 @@ pub fn read_nodes_and_relations<S, R: Send>(
     keep_relation: impl Fn(&[(&str, &str)]) -> bool + Sync,
 ) -> Result<Pass1<R>, Error> {
     let sink = NodeSink::create(store)?;
-    let blocks = par_blocks(path, progress, |block| {
+    let blocks = par_blocks(path, 0..=u64::MAX, progress, |offset, block| {
         let mut state = init();
+        let mut has_ways = false;
         let mut nodes = NodeChunk::default();
         let mut count = 0usize;
         let mut bounds: Option<[i32; 4]> = None;
@@ -214,7 +228,10 @@ pub fn read_nodes_and_relations<S, R: Send>(
                     }
                     return;
                 }
-                Element::Way(_) => return,
+                Element::Way(_) => {
+                    has_ways = true;
+                    return;
+                }
             };
             count += 1;
             bounds = merge_bounds(bounds, Some([lon, lat, lon, lat]));
@@ -243,6 +260,7 @@ pub fn read_nodes_and_relations<S, R: Send>(
             count,
             bounds,
             bad_id,
+            ways_at: has_ways.then_some(offset),
         };
         (block_nodes, relations, finish(state))
     })?;
@@ -250,6 +268,8 @@ pub fn read_nodes_and_relations<S, R: Send>(
     let mut chunks = Vec::with_capacity(blocks.len());
     let mut count = 0;
     let mut bounds = None;
+    let with_ways = blocks.iter().filter_map(|(nodes, ..)| nodes.ways_at);
+    let ways = with_ways.clone().min().zip(with_ways.max());
     let mut relations = Vec::new();
     let mut results = Vec::with_capacity(blocks.len());
     for (block_nodes, block_relations, result) in blocks {
@@ -271,6 +291,7 @@ pub fn read_nodes_and_relations<S, R: Send>(
     relations.sort_unstable_by_key(|r| r.id);
     Ok(Pass1 {
         nodes: sink.finish(chunks, count, bounds)?,
+        ways: WayBlocks(ways.map(|(first, last)| first..=last)),
         results,
         relations,
     })
@@ -355,6 +376,8 @@ struct BlockNodes {
     bounds: Option<[i32; 4]>,
     /// First id the dense store could not hold.
     bad_id: Option<i64>,
+    /// The block's offset in the file, when it has ways.
+    ways_at: Option<u64>,
 }
 
 /// Ways whose nodes are announced together: as many as a block has in most files. Blocks of planet
@@ -364,19 +387,23 @@ const ANNOUNCED_WAYS: usize = 8_000;
 
 /// Pass 2: calls `f` for every way, tagged or not (untagged ways may be relation members).
 ///
-/// If `f` looks up nearly all nodes of the tagged
+/// `blocks` is from pass 1 over the same file. If `f` looks up nearly all nodes of the tagged
 /// ways, `lookups` names their store, which can then read them ahead when it is on disk. That
 /// costs more than it saves when `f` needs only a few of them.
 /// Per-block state works as in [`read_nodes_and_relations`].
 pub fn read_ways<S, R: Send>(
     path: &Path,
+    blocks: &WayBlocks,
     lookups: Option<&NodeStore>,
     progress: &Progress,
     init: impl Fn() -> S + Sync,
     f: impl Fn(&OsmElement<'_>, &mut S) + Sync,
     finish: impl Fn(S) -> R + Sync,
 ) -> Result<Vec<R>, Error> {
-    par_blocks(path, progress, |block| {
+    let Some(range) = blocks.0.clone() else {
+        return Ok(Vec::new());
+    };
+    par_blocks(path, range, progress, |_, block| {
         let ways = || block.groups().flat_map(|group| group.ways());
         let mut ahead = ways();
         let mut state = init();
