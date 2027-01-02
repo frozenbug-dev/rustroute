@@ -147,6 +147,14 @@ impl NodeStore {
         }
     }
 
+    /// Announces that the nodes `ids` are about to be looked up, so that a store too large for
+    /// memory can read them all at once.
+    pub(crate) fn request(&self, ids: impl Iterator<Item = i64>) {
+        if let Repr::Packed(packed) = &self.repr {
+            packed.request(ids);
+        }
+    }
+
     /// `[min_lon, min_lat, max_lon, max_lat]` of all nodes, in degrees.
     #[must_use]
     pub fn bounds(&self) -> Option<[f64; 4]> {

@@ -357,23 +357,38 @@ struct BlockNodes {
     bad_id: Option<i64>,
 }
 
+/// Ways whose nodes are announced together: as many as a block has in most files. Blocks of planet
+/// files have 60,000, and when every thread asks for the nodes of so many at once, a small page
+/// cache loses some before they are looked up.
+const ANNOUNCED_WAYS: usize = 8_000;
+
 /// Pass 2: calls `f` for every way, tagged or not (untagged ways may be relation members).
 ///
+/// If `f` looks up nearly all nodes of the tagged
+/// ways, `lookups` names their store, which can then read them ahead when it is on disk. That
+/// costs more than it saves when `f` needs only a few of them.
 /// Per-block state works as in [`read_nodes_and_relations`].
 pub fn read_ways<S, R: Send>(
     path: &Path,
+    lookups: Option<&NodeStore>,
     progress: &Progress,
     init: impl Fn() -> S + Sync,
     f: impl Fn(&OsmElement<'_>, &mut S) + Sync,
     finish: impl Fn(S) -> R + Sync,
 ) -> Result<Vec<R>, Error> {
     par_blocks(path, progress, |block| {
+        let ways = || block.groups().flat_map(|group| group.ways());
+        let mut ahead = ways();
         let mut state = init();
         let mut refs: Vec<i64> = Vec::new();
-        block.for_each_element(|element| {
-            let Element::Way(way) = element else {
-                return;
-            };
+        for (i, way) in ways().enumerate() {
+            if i % ANNOUNCED_WAYS == 0
+                && let Some(nodes) = lookups
+            {
+                let next = ahead.by_ref().take(ANNOUNCED_WAYS);
+                let tagged = next.filter(|way| way.tags().next().is_some());
+                nodes.request(tagged.flat_map(|way| way.refs()));
+            }
             let tags: Vec<(&str, &str)> = way.tags().collect();
             refs.clear();
             refs.extend(way.refs());
@@ -383,7 +398,7 @@ pub fn read_ways<S, R: Send>(
                 geometry: OsmGeometry::Way { refs: &refs },
             };
             f(&element, &mut state);
-        });
+        }
         finish(state)
     })
 }

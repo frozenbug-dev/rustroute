@@ -89,6 +89,7 @@ pub(crate) fn read<P: Profile>(
     let blocks = report("pass 2: ways", Unit::Bytes, &progress, || {
         read_ways(
             path,
+            Some(&nodes),
             &progress,
             || (store.writer(), MemberBuf::default(), Extension::block(ext)),
             |w, (out, members, block)| {
@@ -126,12 +127,8 @@ pub(crate) fn read<P: Profile>(
     if let Some(interiors) = interiors {
         let t = Instant::now();
         let index = interiors.index()?;
-        let buildings = if index.is_empty() {
-            Vec::new()
-        } else {
-            find_buildings(path, &index, &nodes, &areas, &members)
-                .with_context(|| format!("reading buildings from {}", path.display()))?
-        };
+        let buildings = find_buildings(path, &index, &nodes, &areas, &members)
+            .with_context(|| format!("reading buildings from {}", path.display()))?;
         info!(elapsed = ?t.elapsed(), "pass 4: buildings around interiors");
         index.release(&buildings, renderer, store)?;
     }
@@ -146,8 +143,8 @@ pub(crate) fn read<P: Profile>(
     Ok(bounds)
 }
 
-/// Pass 4: the buildings with an indoor element inside. Nearly all buildings are skipped after
-/// looking up one of their nodes.
+/// Pass 4: the buildings with an indoor element inside, if there is any. Nearly all buildings are
+/// skipped after looking up one of their nodes.
 fn find_buildings(
     path: &Path,
     index: &Index,
@@ -155,6 +152,9 @@ fn find_buildings(
     areas: &[&OsmRelation],
     members: &MemberWays,
 ) -> Result<Vec<Building>> {
+    if index.is_empty() {
+        return Ok(Vec::new());
+    }
     let is_near = |id: Option<i64>| {
         id.and_then(|id| nodes.get(id))
             .is_some_and(|p| index.is_near(p))
@@ -167,6 +167,7 @@ fn find_buildings(
         || {
             read_ways(
                 path,
+                None,
                 &progress,
                 Vec::new,
                 |way, found| {

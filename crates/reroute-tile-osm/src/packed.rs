@@ -16,7 +16,9 @@
 //! nearly all touched).
 //!
 //! The file is written sequentially, so the OS can page it out and in when it does not fit in
-//! memory; it does not count against the heap.
+//! memory; it does not count against the heap. Reading it back page by page, each thread waiting
+//! for one page at a time, is what made pass 2 slow on the planet, so that pass announces the
+//! nodes of thousands of ways at once ([`Packed::request`]).
 
 use std::cell::RefCell;
 use std::fs::File;
@@ -35,6 +37,12 @@ const STRIDE: usize = 16;
 /// Groups each thread keeps decoded, half a megabyte of them. On planet ways 512 and 16,384 are
 /// as fast.
 const RECENT: usize = 1024;
+/// Groups looked at to tell whether all that a request needs is in memory already. When one in a
+/// hundred is not, they miss that half the time, and the lookups wait for some 25 pages.
+const SAMPLE: usize = 64;
+/// Pages are requested in multiples of this many bytes.
+const PAGE: usize = 4096;
+
 /// Where the groups of one PBF block are in the file.
 #[derive(Debug)]
 struct Segment {
@@ -211,12 +219,12 @@ impl PackedWriter {
         // SAFETY: the file is ours (a temporary file we just wrote) and nobody modifies it
         // while it is mapped.
         let map = unsafe { Mmap::map(&file)? };
-        // At planet scale the map exceeds the page cache. Unrelated references
-        // can otherwise evict each other's groups with speculative read-ahead.
+        // By default the kernel reads megabytes around a page it has to fetch. When the file does
+        // not fit in memory, that evicts pages in use for others that nothing needs soon. With a
+        // third of the planet's nodes and 12 GB of memory, a block of ways then took up to 1.6 s;
+        // with single pages and `Packed::request`, it takes 5 ms.
         #[cfg(target_os = "linux")]
-        if map.len() as u64 >= 32_u64 << 30 {
-            map.advise(memmap2::Advice::Random)?;
-        }
+        map.advise(memmap2::Advice::Random)?;
         Ok(Packed {
             path: self.path,
             map,
@@ -371,6 +379,71 @@ impl Packed {
             .take_while(move |s| s.first <= number)
             .filter_map(move |s| s.find(number))
     }
+
+    /// Has the pages with the nodes `ids` read, all at once and without waiting for them.
+    ///
+    /// A lookup whose page is not in memory stops its thread for a read from disk. The nodes of
+    /// 8,000 planet ways are on 1,500 to 3,300 pages; asked for together, the disk reads them
+    /// side by side while the first of these ways are being drawn.
+    ///
+    /// Asking takes a call for every page or two, in vain while the file fits in memory. So this
+    /// first looks at a few of the groups, and stops if they are all there.
+    #[cfg(unix)]
+    pub(crate) fn request(&self, ids: impl Iterator<Item = i64>) {
+        let mut groups = Vec::new();
+        for id in ids {
+            let number = id.div_euclid(GROUP);
+            if groups.last() != Some(&number) {
+                groups.push(number);
+            }
+        }
+        let step = groups.len().div_ceil(SAMPLE).max(1);
+        let mut some = groups.iter().step_by(step).flat_map(|&g| self.parts(g));
+        if some.all(|part| self.is_in_memory(part.start / PAGE)) {
+            return;
+        }
+        for pages in self.pages(groups) {
+            let (start, end) = (pages.start * PAGE, pages.end * PAGE);
+            let len = end.min(self.map.len()) - start;
+            // Only advice: without it, the lookups read the pages themselves.
+            let _ = self.map.advise_range(memmap2::Advice::WillNeed, start, len);
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn request(&self, _: impl Iterator<Item = i64>) {}
+
+    /// Whether a page of the file is in memory. Where pages are larger than [`PAGE`], the answer
+    /// can be no for one that is.
+    #[cfg(unix)]
+    fn is_in_memory(&self, page: usize) -> bool {
+        let mut state = 0u8;
+        // SAFETY: the page is in the mapping, and for one page the call writes one byte.
+        let result = unsafe {
+            let start = self.map.as_ptr().add(page * PAGE).cast_mut();
+            libc::mincore(start.cast(), 1, (&raw mut state).cast())
+        };
+        result == 0 && state & 1 == 1
+    }
+
+    /// The pages with the groups of these numbers, neighbouring ones together.
+    #[cfg(unix)]
+    fn pages(&self, mut groups: Vec<i64>) -> Vec<Range<usize>> {
+        groups.sort_unstable();
+        groups.dedup();
+        let mut pages: Vec<Range<usize>> = Vec::new();
+        for part in groups.iter().flat_map(|&number| self.parts(number)) {
+            let next = part.start / PAGE..(part.end + PADDING).div_ceil(PAGE);
+            match pages.last_mut() {
+                // The next block can be anywhere in the file, also before this one.
+                Some(last) if (last.start..=last.end).contains(&next.start) => {
+                    last.end = last.end.max(next.end);
+                }
+                _ => pages.push(next),
+            }
+        }
+        pages
+    }
 }
 
 impl Drop for Packed {
@@ -381,7 +454,7 @@ impl Drop for Packed {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     use super::*;
 
@@ -551,6 +624,92 @@ mod tests {
         }
         remove(store);
         remove(other);
+    }
+
+    #[test]
+    fn requests_take_the_pages_of_their_nodes_and_no_others() {
+        let (nodes, store) = random_store("pages", 0);
+        let mut next = random();
+        for some in [1, 20, 400] {
+            let groups = nodes.keys().filter(|_| next(some) == 0);
+            let groups: Vec<i64> = groups.map(|id| id.div_euclid(GROUP)).collect();
+            let parts = groups.iter().flat_map(|&number| store.parts(number));
+            let needed: HashSet<usize> = parts
+                .flat_map(|part| part.start / PAGE..(part.end + PADDING).div_ceil(PAGE))
+                .collect();
+            let requested: HashSet<usize> = store.pages(groups).into_iter().flatten().collect();
+            assert_eq!(requested, needed);
+        }
+        assert_eq!(store.pages(vec![i64::MIN, i64::MAX]), []);
+        remove(store);
+    }
+
+    #[test]
+    fn neighbouring_pages_are_requested_together() {
+        let dir = temp_dir("together");
+        let writer = PackedWriter::create(&dir).unwrap();
+        // The last node comes first in the file, on a page it shares with the first ids.
+        writer.append(&[200_000], &[[0, 0]]).unwrap();
+        let ids: Vec<i64> = (0..100_000).collect();
+        let coords: Vec<_> = ids.iter().map(|&i| [i as i32 * 1_234, 0]).collect();
+        writer.append(&ids, &coords).unwrap();
+        let store = writer.finish().unwrap();
+        let end = store.map.len().div_ceil(PAGE);
+        assert!(end > 10);
+        let pages = |ids: &[i64]| store.pages(ids.iter().map(|id| id / GROUP).collect());
+        assert_eq!(pages(&[&[200_000], &ids[..]].concat()), vec![0..end]);
+        assert_eq!(pages(&[0, 99_999]), [0..1, end - 1..end]);
+        assert_eq!(pages(&[99_999, 200_000]), [end - 1..end, 0..1]);
+        remove(store);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn tells_pages_in_memory_from_others() {
+        use std::io::Seek;
+        let dir = temp_dir("memory");
+        let writer = PackedWriter::create(&dir).unwrap();
+        // A hole, which no one has read, and as much written just now: 64 KiB each, a multiple of
+        // every page size.
+        let mut inner = writer.inner.lock().unwrap();
+        inner.file.seek(io::SeekFrom::Start(1 << 16)).unwrap();
+        inner.file.write_all(&vec![1; 1 << 16]).unwrap();
+        drop(inner);
+        let store = writer.finish().unwrap();
+        assert!(!store.is_in_memory(0));
+        assert!(store.is_in_memory((1 << 16) / PAGE));
+        remove(store);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn requested_pages_are_read_before_their_lookups() {
+        use std::os::fd::AsRawFd;
+        use std::time::{Duration, Instant};
+        let (nodes, store) = random_store("read", 0);
+        let pages = 0..store.map.len().div_ceil(PAGE);
+        // Nothing to ask for while all is in memory, and nothing wrong with asking.
+        store.request(nodes.keys().copied());
+        let file = File::open(&store.path).unwrap();
+        file.sync_all().unwrap();
+        // SAFETY: a valid open descriptor; the call only advises the kernel.
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        // A file system in memory, as `/tmp` is on some machines, keeps its pages.
+        if !pages.clone().any(|page| store.is_in_memory(page)) {
+            store.request(nodes.keys().copied());
+            let start = Instant::now();
+            while !pages.clone().all(|page| store.is_in_memory(page)) {
+                assert!(
+                    start.elapsed() < Duration::from_secs(20),
+                    "pages are missing"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        for (id, at) in nodes {
+            assert_eq!(store.get(id), Some(at), "node {id}");
+        }
+        remove(store);
     }
 
     #[test]

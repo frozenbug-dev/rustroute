@@ -40,6 +40,7 @@ fn reads_monaco_when_available() {
     let missing = AtomicUsize::new(0);
     let ways = read_ways(
         &path,
+        Some(&store),
         &progress,
         Vec::new,
         |w, out: &mut Vec<i64>| {
@@ -111,6 +112,7 @@ fn dense_and_packed_stores_match_sorted_on_monaco() {
     assert_eq!(sorted.bounds(), packed.bounds());
     let ids = read_ways(
         &path,
+        Some(&packed),
         &Progress::default(),
         Vec::new,
         |w, out: &mut Vec<i64>| {
