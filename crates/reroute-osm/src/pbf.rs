@@ -1,6 +1,6 @@
 //! Streaming PBF reads. Decoded blocks live only for the duration of a callback.
 use anyhow::{Context, Result, ensure};
-use osmpbf::{Blob, BlobDecode, BlobReader, ByteOffset, Error, PrimitiveBlock};
+use osmpbf::{Blob, BlobDecode, BlobReader, ByteOffset, Error, HeaderBlock, PrimitiveBlock};
 use rayon::prelude::*;
 use std::{
     io::{Read, Seek},
@@ -43,14 +43,29 @@ pub fn ordered(
     Ok(())
 }
 
-/// Geographic bounds advertised by the source, if present.
-pub fn header_bounds(path: &Path) -> Result<Option<[f64; 4]>, Error> {
+/// The first header of a file, if it has one.
+fn header(path: &Path) -> Result<Option<Box<HeaderBlock>>, Error> {
     for blob in BlobReader::from_path(path)? {
         if let BlobDecode::OsmHeader(header) = blob?.decode()? {
-            return Ok(header.bbox().map(|b| [b.left, b.bottom, b.right, b.top]));
+            return Ok(Some(header));
         }
     }
     Ok(None)
+}
+
+/// Geographic bounds advertised by the source, if present.
+pub fn header_bounds(path: &Path) -> Result<Option<[f64; 4]>, Error> {
+    let bbox = header(path)?.and_then(|header| header.bbox());
+    Ok(bbox.map(|b| [b.left, b.bottom, b.right, b.top]))
+}
+
+/// Whether the source says that its elements are sorted by type and ID, as planet files and
+/// Geofabrik extracts do.
+pub fn is_sorted(path: &Path) -> Result<bool, Error> {
+    Ok(header(path)?.is_some_and(|header| {
+        let mut features = header.optional_features().iter();
+        features.any(|feature| feature == "Sort.Type_then_ID")
+    }))
 }
 
 /// Process independent blocks concurrently. Results have no guaranteed order.
@@ -120,6 +135,20 @@ mod tests {
                 assert_eq!(read(first.0..=last.0), blocks[i..=j]);
             }
         }
+    }
+
+    #[test]
+    fn a_header_tells_whether_the_file_is_sorted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("map.osm.pbf");
+        std::fs::write(&path, PBF).unwrap();
+        assert!(!is_sorted(&path).unwrap());
+        // A header with that optional feature (field 5) and nothing else, uncompressed.
+        let header = b"\x2a\x11Sort.Type_then_ID";
+        let blob = [b"\x0a\x13", &header[..]].concat();
+        let file = [b"\0\0\0\x0d\x0a\x09OSMHeader\x18\x15", &blob[..]].concat();
+        std::fs::write(&path, file).unwrap();
+        assert!(is_sorted(&path).unwrap());
     }
 
     #[test]

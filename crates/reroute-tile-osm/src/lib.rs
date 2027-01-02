@@ -50,6 +50,12 @@ pub enum OsmGeometry<'a> {
 /// # Errors
 /// When the file cannot be read or its header block cannot be decoded.
 pub use reroute_osm::pbf::header_bounds;
+/// Whether the file says that it is sorted by type and id, as [`NodeStoreKind::Packed`] needs it.
+///
+/// # Errors
+/// When the file cannot be read or its header block cannot be decoded.
+pub use reroute_osm::pbf::is_sorted;
+
 /// Decodes the data blocks of `path` that start in `range` in parallel and collects what `f`
 /// returns for each block and its offset. `progress` reaches the offset of each block read, out
 /// of the bytes to read.

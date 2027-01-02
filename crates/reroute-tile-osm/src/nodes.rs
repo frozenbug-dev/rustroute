@@ -2,15 +2,12 @@
 //!
 //! Three layouts:
 //! - [`NodeStoreKind::Packed`]: bit-packed groups in a memory-mapped file written once (about
-//!   4.6 bytes per node; see `packed.rs`). Right for large extracts and the planet when memory is
-//!   short.
+//!   4.6 bytes per node; see `packed.rs`). Right for every file sorted by id.
 //! - [`NodeStoreKind::Sorted`]: the decoded blocks' `(id, coordinates)` arrays, kept on the heap
-//!   and searched by id (16 bytes per node). Right for extracts, whose node ids are scattered over
-//!   the whole id space.
+//!   and searched by id (16 bytes per node). Takes files in any order.
 //! - [`NodeStoreKind::Dense`]: a memory-mapped array indexed by node id (8 bytes per possible id,
-//!   about 110 GB of sparse file for today's ids). Right for the planet, where most ids exist; the
-//!   OS pages it, so it does not count against the heap. For an extract it would touch most
-//!   pages of the file.
+//!   about 110 GB of sparse file for today's ids). The OS pages it, so it does not count against
+//!   the heap, but even an extract touches most pages of the file.
 
 use std::fs::File;
 use std::io;

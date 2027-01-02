@@ -126,7 +126,8 @@ pub struct BuildArgs {
     /// Seconds between progress logs of the long phases (0: none).
     #[arg(long, default_value_t = 10)]
     progress: u64,
-    /// Node store layout. `auto` picks `packed` for inputs above 10 GB, else `sorted`.
+    /// Node store layout. `auto` picks `packed`, or `sorted` for an input up to 10 GB that does
+    /// not say it is sorted by id.
     #[arg(long, value_enum, default_value_t = Nodes::Auto)]
     nodes: Nodes,
     /// Directory of Natural Earth shapefiles (`mise run data:natural-earth`): the whole world's
@@ -159,13 +160,13 @@ enum Format {
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum Nodes {
     Auto,
-    /// Sorted arrays on the heap (16 bytes per node): extracts.
+    /// Arrays on the heap (16 bytes per node): inputs that are not sorted by id.
     Sorted,
     /// A memory-mapped array indexed by node id (8 bytes per possible id, a sparse file of
     /// about 110 GB). Kept for comparison; `packed` is smaller and faster.
     Dense,
     /// Bit-packed groups of 64 ids in a memory-mapped file written once (about 5 bytes per
-    /// node): large extracts and the planet.
+    /// node). Needs an input sorted by id, as planet files and Geofabrik extracts are.
     Packed,
 }
 

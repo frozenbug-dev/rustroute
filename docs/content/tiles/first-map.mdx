@@ -140,7 +140,7 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/data:/data" \
 </RuntimeTabs>
 
 - `--sort-budget` sets the spill sort budget in MiB. Other allocations, including the node store, also consume memory.
-- `--nodes auto` selects sorted nodes for extracts and packed nodes above 10 GB. Packed nodes require IDs in sorted order.
+- `--nodes auto` selects packed nodes, which require IDs in sorted order. An input up to 10 GB whose header does not promise that order gets sorted nodes, which take 16 bytes of memory each.
 - `--bounds west,south,east,north` overrides the input bounds. Use decimal degrees. For an efficient regional build, start with a regional PBF.
 - `--progress` sets the logging interval in seconds. Zero disables periodic updates.
 

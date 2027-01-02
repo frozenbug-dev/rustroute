@@ -14,7 +14,7 @@ use reroute_tile_core::{
 };
 use reroute_tile_geom::{RenderOptions, WorldGeom, render};
 use reroute_tile_mlt::{TileEncoder, TileFormat};
-use reroute_tile_osm::NodeStoreKind;
+use reroute_tile_osm::{NodeStoreKind, is_sorted};
 use reroute_tile_sort::{Backend, FeatureStore, Part, Tile, Writer};
 use tracing::info;
 
@@ -159,12 +159,9 @@ pub(crate) enum NodeLayout {
     Packed,
 }
 
-/// Inputs above this size use the packed node store. Below it the sorted store (16 bytes per
-/// node, on the heap) is small enough and needs no file. On Europe (36 GB, 3.9 billion nodes)
-/// packed took the build from 11:36 to 6:11 against dense: an 18 GB file written in order instead
-/// of about 50 GB of a 108 GB sparse file written at random, and 0.9M major page faults instead
-/// of 47M.
-const PACKED_NODES_ABOVE: u64 = 10 << 30;
+/// Inputs up to this size can use the sorted node store, which keeps 16 bytes per node on the
+/// heap: about 18 GB for a file of 10 GB.
+const SORTED_NODES_UP_TO: u64 = 10 << 30;
 
 /// Simplification tolerance, buffer and minimum feature size, in tile units
 /// (1 px of a 256 px tile = 16 units at extent 4096). Layers with a finer grid scale them.
@@ -977,12 +974,14 @@ pub(crate) fn validate(config: &BuildConfig) -> Result<()> {
     }
 }
 
-/// Picks the node store layout: as configured, else packed for inputs above
-/// [`PACKED_NODES_ABOVE`] and sorted below.
+/// Picks the node store layout: as configured, else packed, which is the smallest and as fast as
+/// any from a city to the planet, but needs nodes sorted by id. An input that does not say it is
+/// sorted gets the sorted store if that fits in memory ([`SORTED_NODES_UP_TO`]).
 fn node_store_kind(config: &BuildConfig, tmp: &Path) -> Result<NodeStoreKind> {
     let layout = match config.nodes {
         Some(layout) => layout,
-        None if std::fs::metadata(&config.osm)?.len() > PACKED_NODES_ABOVE => NodeLayout::Packed,
+        None if is_sorted(&config.osm)? => NodeLayout::Packed,
+        None if std::fs::metadata(&config.osm)?.len() > SORTED_NODES_UP_TO => NodeLayout::Packed,
         None => NodeLayout::Sorted,
     };
     info!(?layout, "node store");
