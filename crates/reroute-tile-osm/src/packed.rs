@@ -18,7 +18,9 @@
 //! The file is written sequentially, so the OS can page it out and in when it does not fit in
 //! memory; it does not count against the heap. Reading it back page by page, each thread waiting
 //! for one page at a time, is what made pass 2 slow on the planet, so that pass announces the
-//! nodes of thousands of ways at once ([`Packed::request`]).
+//! nodes of thousands of ways at once ([`Packed::request`]). Once such a request finds a part of
+//! the file missing from memory, lookups read it instead of using the mapping
+//! ([`Packed::decode`]).
 
 use std::cell::RefCell;
 use std::fs::File;
@@ -26,7 +28,7 @@ use std::io::{self, BufWriter, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use memmap2::Mmap;
 
@@ -219,15 +221,18 @@ impl PackedWriter {
         // SAFETY: the file is ours (a temporary file we just wrote) and nobody modifies it
         // while it is mapped.
         let map = unsafe { Mmap::map(&file)? };
-        // By default the kernel reads megabytes around a page it has to fetch. When the file does
-        // not fit in memory, that evicts pages in use for others that nothing needs soon. With a
-        // third of the planet's nodes and 12 GB of memory, a block of ways then took up to 1.6 s;
-        // with single pages and `Packed::request`, it takes 5 ms.
+        // A group that is read takes its page from the disk and none of those after it.
         #[cfg(target_os = "linux")]
-        map.advise(memmap2::Advice::Random)?;
+        // SAFETY: a valid open descriptor; the call only advises the kernel.
+        unsafe {
+            use std::os::fd::AsRawFd;
+            libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
+        }
         Ok(Packed {
             path: self.path,
+            file,
             map,
+            paged_out: AtomicBool::new(false),
             serial: STORES.fetch_add(1, Ordering::Relaxed),
             firsts: segments.iter().map(|s| s.1.first).collect(),
             segments: segments.into_iter().map(|s| s.1).collect(),
@@ -332,7 +337,10 @@ thread_local! {
 #[derive(Debug)]
 pub(crate) struct Packed {
     path: PathBuf,
+    file: File,
     map: Mmap,
+    /// Whether a request has found a part of the file that was not in memory.
+    paged_out: AtomicBool,
     /// Tells this store's groups from another's in [`LAST`].
     serial: u64,
     segments: Vec<Segment>,
@@ -360,13 +368,36 @@ impl Packed {
         })
     }
 
+    /// Decodes group `number`, through the mapping as long as all of the file is in memory.
+    ///
+    /// After that it reads the group. A system call for each makes pass 2 a fifth slower than the
+    /// mapping at its best, but a mapping that is only partly in memory is worse, whatever the
+    /// kernel is told about it. In passes 2 and 3 of Europe, whose file takes 17 GiB:
+    /// - By default the kernel reads megabytes around each missing page and evicts pages in use
+    ///   for them. With 24 GiB of memory the passes took 390 s instead of 142 s, for 1.3 TiB of
+    ///   reads.
+    /// - With `MADV_RANDOM` it reads single pages, but no longer notices which ones are in use and
+    ///   evicts them before all others. With 40 GiB, where the file fits, the passes took 226 s
+    ///   instead of 126 s when another program had just written a large file.
     fn decode(&self, number: i64, group: &mut Decoded) {
         group.number = number;
         group.bitmap = 0;
         for part in self.parts(number) {
             let nodes = group.bitmap.count_ones() as usize;
-            let bytes = &self.map[part.start..part.end + PADDING];
-            group.bitmap |= group::decode(bytes, &mut group.locations[nodes..]);
+            let locations = &mut group.locations[nodes..];
+            let range = part.start..part.end + PADDING;
+            #[cfg(unix)]
+            if self.paged_out.load(Ordering::Relaxed) {
+                use std::os::unix::fs::FileExt;
+                let mut bytes = [0; group::LONGEST + PADDING];
+                let bytes = &mut bytes[..range.len()];
+                self.file
+                    .read_exact_at(bytes, range.start as u64)
+                    .expect("the node file is readable");
+                group.bitmap |= group::decode(bytes, locations);
+                continue;
+            }
+            group.bitmap |= group::decode(&self.map[range], locations);
         }
     }
 
@@ -387,7 +418,8 @@ impl Packed {
     /// side by side while the first of these ways are being drawn.
     ///
     /// Asking takes a call for every page or two, in vain while the file fits in memory. So this
-    /// first looks at a few of the groups, and stops if they are all there.
+    /// first looks at a few of the groups, and stops if they are all there. If not, it also turns
+    /// the lookups away from the mapping: see [`Packed::decode`].
     #[cfg(unix)]
     pub(crate) fn request(&self, ids: impl Iterator<Item = i64>) {
         let mut groups = Vec::new();
@@ -402,6 +434,7 @@ impl Packed {
         if some.all(|part| self.is_in_memory(part.start / PAGE)) {
             return;
         }
+        self.paged_out.store(true, Ordering::Relaxed);
         for pages in self.pages(groups) {
             let (start, end) = (pages.start * PAGE, pages.end * PAGE);
             let len = end.min(self.map.len()) - start;
@@ -591,7 +624,7 @@ mod tests {
 
     #[test]
     fn finds_every_node_of_blocks_that_end_anywhere() {
-        let (nodes, store) = random_store("anywhere", 0);
+        let (nodes, mut store) = random_store("anywhere", 0);
         assert_eq!(store.len(), nodes.len());
         let whole = |s: &&Segment| s.present.is_none();
         let listed = store.segments.iter().filter(whole).count();
@@ -606,9 +639,15 @@ mod tests {
             w[0].first + last as i64 == w[1].first
         });
         assert!(shared.count() > 10);
-        for id in nodes.keys() {
-            for id in [id - 1, *id, id + 1, id + GROUP] {
-                assert_eq!(store.get(id), nodes.get(&id).copied(), "node {id}");
+        // Through the mapping, and read from the file as when it is not all in memory.
+        for paged_out in [false, true] {
+            store.paged_out = AtomicBool::new(paged_out);
+            // As another store, so that no group decoded before is found.
+            store.serial = STORES.fetch_add(1, Ordering::Relaxed);
+            for id in nodes.keys() {
+                for id in [id - 1, *id, id + 1, id + GROUP] {
+                    assert_eq!(store.get(id), nodes.get(&id).copied(), "node {id}");
+                }
             }
         }
         remove(store);
@@ -697,6 +736,8 @@ mod tests {
         // A file system in memory, as `/tmp` is on some machines, keeps its pages.
         if !pages.clone().any(|page| store.is_in_memory(page)) {
             store.request(nodes.keys().copied());
+            // The lookups below read the file.
+            assert!(store.paged_out.load(Ordering::Relaxed));
             let start = Instant::now();
             while !pages.clone().all(|page| store.is_in_memory(page)) {
                 assert!(

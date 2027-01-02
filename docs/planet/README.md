@@ -53,7 +53,19 @@ In the order they were found, with what each one measured.
 
 ## Since then
 
-In January 2027 the node store got a tighter format and pass 2 began to announce its lookups (see [the packed node store](../tile-development.md#sorting-storage-and-memory)). By a sample of its blocks, the planet's node file shrinks from 56 GB to 51 GB. In a store of planet size, the lookups of pass 2 took half the time with 36 GB of memory, and a third to a quarter with 10 GB and 5 GB. Passes 2 and 4 also skip the blocks of nodes, two thirds of the file, which by the same sample saves about 37 s each. None of this has been measured in a whole planet build yet.
+In January 2027 the node store got a tighter format, and pass 2 began to announce its lookups and to read the file itself once it is not all in memory (see [the packed node store](../tile-development.md#sorting-storage-and-memory)). Passes 2 and 4 also skip the blocks of nodes, two thirds of the file, and street tiles are drawn several times as fast.
+
+Europe, Geofabrik's extract of 1 January 2027 (35.9 GB), on the same machine with 40 GB of memory, no swap and OSM input alone:
+
+| | Before | Now |
+|---|---|---|
+| Base map | 4:49 | **4:18**, byte-identical |
+| With `--streets` | 50:40 (December 2026, extract of 35.7 GB) | **12:04** |
+| Passes 2 and 3 of the base map with 24 GB of memory | stopped after ten minutes, with 15% of the ways read | **2:22** |
+
+The base map takes 4:52 right after another program has written 26 GB. The node file (18 GB) then does not stay in memory as a whole, although it would fit.
+
+The planet has not been built since. By a sample of its blocks, its node file shrinks from 56 GB to 51 GB, and skipping the blocks of nodes saves about 37 s in each of the two passes. In a store of planet size, the lookups of pass 2 took half the time with 36 GB of memory, and a third to a quarter with 10 GB and 5 GB.
 
 ## Screenshots
 

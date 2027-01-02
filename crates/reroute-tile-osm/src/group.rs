@@ -21,6 +21,8 @@
 pub(crate) const GROUP: i64 = 64;
 /// Groups start at multiples of this many bytes, so that the size of any group fits a byte.
 pub(crate) const UNIT: usize = 4;
+/// The most bytes a group can take.
+pub(crate) const LONGEST: usize = u8::MAX as usize * UNIT;
 /// [`decode`] reads eight bytes at a time and may look this far past the end of a group.
 pub(crate) const PADDING: usize = 8;
 
