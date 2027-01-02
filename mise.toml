@@ -12,6 +12,10 @@ run = "mkdir -p data/in && test -f data/in/monaco.osm.pbf || curl -fL -o data/in
 description = "Download the Romania OSM extract"
 run = "mkdir -p data/in && test -f data/in/romania.osm.pbf || curl -fL -o data/in/romania.osm.pbf https://download.geofabrik.de/europe/romania-latest.osm.pbf"
 
+[tasks."data:finland"]
+description = "Download Finland for the indoor map checks"
+run = "mkdir -p data/in && test -f data/in/finland.osm.pbf || (curl -fL -o data/in/finland.osm.pbf.part https://download.geofabrik.de/europe/finland-latest.osm.pbf && mv data/in/finland.osm.pbf.part data/in/finland.osm.pbf)"
+
 [tasks."inspect:monaco"]
 description = "Count the elements in the Monaco extract"
 depends = ["data:monaco"]

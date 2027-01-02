@@ -21,7 +21,7 @@ use reroute_tile_osm::{
 use reroute_tile_shortbread::is_building;
 use tracing::info;
 
-use crate::indoor::{Building, Index, Interiors};
+use crate::indoor::{Index, Interiors};
 use crate::progress::{Unit, report};
 use reroute_tile_sort::{FeatureStore, Writer};
 
@@ -128,10 +128,10 @@ pub(crate) fn read<P: Profile>(
     if let Some(interiors) = interiors {
         let t = Instant::now();
         let index = interiors.index()?;
-        let buildings = find_buildings(path, &way_blocks, &index, &nodes, &areas, &members)
+        find_buildings(path, &way_blocks, &index, &nodes, &areas, &members)
             .with_context(|| format!("reading buildings from {}", path.display()))?;
         info!(elapsed = ?t.elapsed(), "pass 4: buildings around interiors");
-        index.release(&buildings, renderer, store)?;
+        index.release(renderer, store)?;
     }
 
     let bounds = nodes.bounds();
@@ -144,8 +144,7 @@ pub(crate) fn read<P: Profile>(
     Ok(bounds)
 }
 
-/// Pass 4: the buildings with an indoor element inside, if there is any. Nearly all buildings are
-/// skipped after looking up one of their nodes.
+/// Check the full bounds. A first node can be far from both a mall wing and a concourse.
 fn find_buildings(
     path: &Path,
     way_blocks: &WayBlocks,
@@ -153,16 +152,12 @@ fn find_buildings(
     nodes: &NodeStore,
     areas: &[&OsmRelation],
     members: &MemberWays,
-) -> Result<Vec<Building>> {
+) -> Result<()> {
     if index.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
-    let is_near = |id: Option<i64>| {
-        id.and_then(|id| nodes.get(id))
-            .is_some_and(|p| index.is_near(p))
-    };
     let progress = Progress::default();
-    let ways = report(
+    report(
         "pass 4: buildings around interiors",
         Unit::Bytes,
         &progress,
@@ -172,8 +167,8 @@ fn find_buildings(
                 way_blocks,
                 None,
                 &progress,
-                Vec::new,
-                |way, found| {
+                || (),
+                |way, ()| {
                     let OsmGeometry::Way { refs } = way.geometry else {
                         return;
                     };
@@ -189,17 +184,17 @@ fn find_buildings(
                         ..SourceFeature::new(ElementKind::Way, way.id, way.tags, closed)
                     };
                     if is_building(&source)
-                        && is_near(refs.first().copied())
+                        && index.near(geometry.points())
                         && let Some(polygons) = geometry.polygons()
                     {
-                        found.extend(index.building(&source, &polygons));
+                        index.building(&source, polygons);
                     }
                 },
-                |found| found,
+                |()| (),
             )
         },
     )?;
-    let relations = areas.par_iter().filter_map(|rel| {
+    areas.par_iter().for_each(|rel| {
         let tags: Vec<(&str, &str)> = rel.tags.iter().map(|(k, v)| (&**k, &**v)).collect();
         let geometry = RelationGeometry {
             rel,
@@ -211,15 +206,16 @@ fn find_buildings(
             geometry: &geometry,
             ..SourceFeature::new(ElementKind::Relation, rel.id, &tags, true)
         };
-        let mut ways = rel.members.iter().filter(|m| m.kind == MemberKind::Way);
-        // Extracts lack some of the members.
-        let mut near = || is_near(ways.find_map(|m| members.get(m.id)?.next()));
-        (is_building(&source) && near())
-            .then(|| index.building(&source, geometry.polygons()))
-            .flatten()
+        if is_building(&source)
+            && geometry
+                .polygons()
+                .iter()
+                .any(|rings| rings.first().is_some_and(|ring| index.near(ring)))
+        {
+            index.building(&source, geometry.polygons().clone());
+        }
     });
-    let relations: Vec<Building> = relations.collect();
-    Ok(ways.into_iter().flatten().chain(relations).collect())
+    Ok(())
 }
 
 fn keep_relation(profile: &impl Profile, streets: bool) -> impl Fn(&[(&str, &str)]) -> bool {
@@ -453,6 +449,9 @@ impl SourceGeometry for WayGeometry<'_> {
 }
 
 impl Geometry for WayGeometry<'_> {
+    fn node_refs(&self) -> &[i64] {
+        self.refs
+    }
     fn build(&self, kind: GeomKind) -> Option<WorldGeom> {
         match kind {
             GeomKind::Line => Some(self.points().clone())

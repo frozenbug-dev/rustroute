@@ -28,6 +28,8 @@ reroute tile build --osm "$osm" --indoor-only -o "data/out/$region-indoor-only.m
 
 Each `-only` flag sets both zoom limits to 15. Use one per command and leave out basemap inputs. The original `--streets` and `--indoor` flags still produce combined archives. MLT is the default. Use `--format mvt` for MVT or change the output suffix to `.pmtiles` for PMTiles.
 
+Regenerate basemap and indoor data from the same extract. Publish them together with the complex-aware styles under new cache URLs. A mixed deployment cannot match indoor POIs or select floors reliably. Keep the previous archives, styles and client build together for rollback. Switch all URLs back to the prior release if the new set fails verification.
+
 ## Serve and verify
 
 With the bundled Compose setup, run `docker compose up -d` to apply the updated Martin sprite configuration and viewer. Open [the Romania viewer](http://localhost:8080/?base=archives&source=romania) on your server host. The viewer pairs the files by name. Check the floor picker at z15 and lane detail at z16. For a custom deployment, expose all three files as separate Martin sources and keep street names and construction lines on the basemap.

@@ -1,0 +1,25 @@
+{
+  "romania": [
+    {"name": "AFI Cotroceni", "shell": "w244033697", "levels": [0, 1], "reason": "directory"},
+    {"name": "Băneasa Shopping City", "shell": "w241256765", "levels": [-1, 0, 1, 2]},
+    {"name": "Sun Plaza", "shell": "w165253337", "levels": [-1, -0.5, 0, 1]},
+    {"name": "Gara de Nord", "shell": "r18184857", "levels": [-1, 0], "exclude": [6]},
+    {"name": "Iași university", "shell": "r19857097", "levels": [2.5, 2.6, 2.8, 2.9, 3]},
+    {"name": "Electroputere Mall", "shell": "w243303879", "separate": ["w243345087"]},
+    {"name": "Bucharest metro", "shell": "w907781910", "levels": [-2], "underground": true},
+    {"name": "Bucharest metro east", "shell": "w907822093", "levels": [-2], "underground": true}
+  ],
+  "finland": [
+    {"name": "Sello", "shell": "w36813140", "levels": [1, 2, 3], "separate": ["w234282949"]},
+    {"name": "Ratina", "shell": "w442180822", "joined": ["w128064407"], "separate": ["w128064408"]},
+    {"name": "Itis", "shell": "w6188896", "levels": [1, 2], "reason": "directory"},
+    {"name": "Iso Omena", "shell": "w8034765", "levels": [0, 0.5, 1]},
+    {"name": "Mall of Tripla", "shell": "r19097175", "levels": [3.5, 4.5]},
+    {"name": "Tapiola", "shell": "w474426739", "levels": [-2], "exclude": [-4], "underground": true},
+    {"name": "Lentoasema", "shell": "w479879334", "levels": [-3], "underground": true},
+    {"name": "Lentoasema second platform", "shell": "w479879335", "levels": [-3], "underground": true},
+    {"name": "Kamppi", "shell": "w122886629", "separate": ["w289767497", "w122595198"]},
+    {"name": "Forum", "shell": "w289767497", "separate": ["w122595198"]},
+    {"name": "Helsinki Central", "shell": "w122595198", "levels": [-1, 0]}
+  ]
+}

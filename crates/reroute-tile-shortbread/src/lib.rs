@@ -26,7 +26,7 @@ mod sports;
 mod tables;
 
 pub use importance::Importance;
-pub use indoor::{INTERIOR_LAYERS, InteriorLayer, building_id, indoor_building, is_building};
+pub use indoor::{INTERIOR_LAYERS, IndoorComplex, InteriorLayer, indoor_id, is_building};
 
 /// Declares a layer module with its id, column ids and schema. Layers start at z0 on the usual grid
 /// unless a minimum zoom and an extent follow the columns.
@@ -199,9 +199,8 @@ layer!(pois, 23, "pois", [
     ATM = "atm": Bool,
     // Not in Shortbread: 0-100, see [`importance`].
     IMPORTANCE = "importance": I32,
-    // Not in Shortbread: the lowest floor of a POI that `indoor_points` has as well, only with
-    // [`Shortbread::indoor`] and at its zoom.
-    LEVEL = "level": F64,
+    // Typed OSM key shared with indoor_points in split and combined builds.
+    INDOOR_REF = "indoor_ref": Str,
 ]);
 layer!(place_labels, 24, "place_labels", [
     KIND = "kind": Str,
@@ -241,22 +240,23 @@ layer!(golf_holes, 33, "golf_holes", [REF = "ref": Str, NAME = "name": Str, PAR 
 layer!(golf_pins, 34, "golf_pins", [REF = "ref": Str]);
 layer!(golf_labels, 35, "golf_labels", [REF = "ref": Str, NAME = "name": Str, PAR = "par": I32]);
 // Not in Shortbread: interiors, only with [`Shortbread::indoor`] (see [`indoor`]).
-// `building` is the [`building_id`] around the feature, which the pipeline adds.
+// The pipeline resolves complex membership before clipping affects discovery.
 layer!(indoor_areas, 36, "indoor_areas", [
     KIND = "kind": Str,
     ROOM = "room": Str,
     NAME = "name": Str,
     REF = "ref": Str,
     LEVEL = "level": F64,
-    BUILDING = "building": F64,
+    COMPLEX_ID = "complex_id": Str,
 ], INDOOR_ZOOM, INDOOR_EXTENT);
 layer!(indoor_lines, 37, "indoor_lines", [
     KIND = "kind": Str,
     CONVEYING = "conveying": Str,
     LEVEL = "level": F64,
-    BUILDING = "building": F64,
+    COMPLEX_ID = "complex_id": Str,
 ], INDOOR_ZOOM, INDOOR_EXTENT);
 layer!(indoor_points, 38, "indoor_points", [
+    SOURCE_ID = "source_id": Str,
     KIND = "kind": Str,
     SUBKIND = "subkind": Str,
     NAME = "name": Str,
@@ -264,7 +264,7 @@ layer!(indoor_points, 38, "indoor_points", [
     NAME_DE = "name_de": Str,
     REF = "ref": Str,
     LEVEL = "level": F64,
-    BUILDING = "building": F64,
+    COMPLEX_ID = "complex_id": Str,
 ], INDOOR_ZOOM, INDOOR_EXTENT);
 layer!(indoor_labels, 39, "indoor_labels", [
     KIND = "kind": Str,
@@ -274,15 +274,22 @@ layer!(indoor_labels, 39, "indoor_labels", [
     NAME_DE = "name_de": Str,
     REF = "ref": Str,
     LEVEL = "level": F64,
-    BUILDING = "building": F64,
+    COMPLEX_ID = "complex_id": Str,
 ], INDOOR_ZOOM, INDOOR_EXTENT);
-// The buildings with an interior, filled by the pipeline (see [`indoor_building`]).
-layer!(indoor_buildings, 40, "indoor_buildings", [
-    BUILDING = "building": F64,
+// Discovery geometry and the complete picker on every fragment.
+layer!(indoor_complexes, 40, "indoor_complexes", [
+    COMPLEX_ID = "complex_id": Str,
     NAME = "name": Str,
     NAME_EN = "name_en": Str,
     NAME_DE = "name_de": Str,
+    NAME_FI = "name_fi": Str,
+    NAME_SV = "name_sv": Str,
     LEVELS = "levels": Str,
+    DEFAULT_LEVEL = "default_level": F64,
+    UNDERGROUND = "underground": Bool,
+    AREA_M2 = "area_m2": F64,
+    INDOOR_COVERAGE = "indoor_coverage": F64,
+    DETAIL = "detail": Str,
 ], INDOOR_ZOOM, INDOOR_EXTENT);
 
 /// The only zoom of the indoor layers.
@@ -342,7 +349,7 @@ const LAYERS: &[LayerSchema] = &[
     indoor_lines::SCHEMA,
     indoor_points::SCHEMA,
     indoor_labels::SCHEMA,
-    indoor_buildings::SCHEMA,
+    indoor_complexes::SCHEMA,
 ];
 
 /// The source name of timezone-boundary-builder's time zone polygons, one shape per IANA zone with
@@ -358,8 +365,8 @@ pub struct Shortbread {
     /// Ranks places and POIs that have a `wikidata` tag. Without it only the area of a POI does.
     pub importance: Option<Importance>,
     /// Adds the interiors of buildings at [`INDOOR_ZOOM`]: `indoor_areas`, `indoor_lines`,
-    /// `indoor_points`, `indoor_labels` and `indoor_buildings`, and `level` in `pois`. The
-    /// profile leaves out `building` and `indoor_buildings`, which take more than one element.
+    /// `indoor_points`, `indoor_labels` and `indoor_complexes`, at z15. The
+    /// profile leaves out `complex_id` and `indoor_complexes`, which take more than one element.
     pub indoor: bool,
     /// Skip the basemap in standalone builds. Street geometry comes from the CLI street stage.
     pub standalone: bool,
@@ -477,14 +484,14 @@ impl Profile for Shortbread {
         if is_boundary_relation {
             areas::boundary_labels(f, out, self.world_from());
             if tables::is_reserve(|k| f.tag(k)) {
-                points::pois(f, out, self.importance.as_ref(), false);
+                points::pois(f, out, self.importance.as_ref());
             }
             return;
         }
         sports::pistes(f, is_area, out);
         sports::golf(f, is_area, out);
         if f.kind == ElementKind::Node {
-            let poi = points::pois(f, out, self.importance.as_ref(), self.indoor);
+            let poi = points::pois(f, out, self.importance.as_ref());
             points::public_transport(f, out);
             points::place_labels(f, out, self.importance.as_ref());
             points::street_labels_points(f, out);
@@ -500,7 +507,7 @@ impl Profile for Shortbread {
             areas::dam_pier_bridge_polygons(f, out);
             areas::street_polygons(f, out);
             areas::buildings(f, out);
-            let poi = points::pois(f, out, self.importance.as_ref(), self.indoor);
+            let poi = points::pois(f, out, self.importance.as_ref());
             points::public_transport(f, out);
             if !poi {
                 points::addresses(f, out);

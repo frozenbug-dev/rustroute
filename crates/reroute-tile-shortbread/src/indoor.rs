@@ -7,7 +7,7 @@
 use reroute_tile_core::{ColId, ElementKind, FeatureCollector, LayerId, SourceFeature};
 
 use crate::{
-    area_sort_key, indoor_areas as ia, indoor_buildings as ib, indoor_labels as il,
+    INDOOR_ZOOM, area_sort_key, indoor_areas as ia, indoor_complexes as ic, indoor_labels as il,
     indoor_lines as ln, indoor_points as ip, names,
 };
 
@@ -29,37 +29,36 @@ const PLACES: [&str; 7] = [
     "craft",
 ];
 
-/// A layer of the profile whose features are inside of a building, with the columns that the
-/// pipeline needs to find out which.
+/// Columns used when assigning each source and level to an indoor complex.
 #[derive(Debug, Clone, Copy)]
 pub struct InteriorLayer {
     pub layer: LayerId,
     pub level: ColId,
-    /// Never set by the profile: see [`building_id`].
-    pub building: ColId,
+    /// Never set by the profile: resolved at build time.
+    pub complex_id: ColId,
 }
 
-/// The layers whose features the pipeline matches to buildings.
+/// The layers whose features the pipeline matches to complexes.
 pub const INTERIOR_LAYERS: [InteriorLayer; 4] = [
     InteriorLayer {
         layer: ia::ID,
         level: ia::LEVEL,
-        building: ia::BUILDING,
+        complex_id: ia::COMPLEX_ID,
     },
     InteriorLayer {
         layer: ln::ID,
         level: ln::LEVEL,
-        building: ln::BUILDING,
+        complex_id: ln::COMPLEX_ID,
     },
     InteriorLayer {
         layer: ip::ID,
         level: ip::LEVEL,
-        building: ip::BUILDING,
+        complex_id: ip::COMPLEX_ID,
     },
     InteriorLayer {
         layer: il::ID,
         level: il::LEVEL,
-        building: il::BUILDING,
+        complex_id: il::COMPLEX_ID,
     },
 ];
 
@@ -73,46 +72,81 @@ pub fn is_building(f: &SourceFeature<'_>) -> bool {
         && !f.is("building", "no")
 }
 
-/// The number of a building in the `building` columns: twice the id of a way, twice the id of a
-/// relation plus one, as in libosmium, because a way and a relation can have the same id.
-///
-/// A float, exact up to 2^53: `MapLibre` GL JS decodes 64-bit integers of MLT tiles to `BigInt`,
-/// which no filter finds equal to a number, and the ids of ways do not fit 32 bits for long.
+/// Typed OSM identity. String equality also works on clients with 32-bit numeric filters.
 #[must_use]
-pub fn building_id(f: &SourceFeature<'_>) -> f64 {
-    (2 * f.id + i64::from(f.kind == ElementKind::Relation)) as f64
+pub fn indoor_id(source: u64) -> String {
+    let prefix = ["n", "w", "r", "s"][(source & 3) as usize];
+    format!("{prefix}{}", source >> 2)
 }
 
-/// Emits a building that has something in the indoor layers, on the floors `levels` (ascending).
-/// `names` are its `name`, `name:en` and `name:de`; `area` is in square Web Mercator metres.
-pub fn indoor_building(
-    id: f64,
-    names: [Option<&str>; 3],
-    levels: &[f64],
-    area: f64,
-    out: &mut FeatureCollector,
-) {
-    let levels: Vec<String> = levels.iter().map(f64::to_string).collect();
-    out.polygon(ib::ID)
-        .min_zoom(ib::SCHEMA.min_zoom)
-        .sort_key(area_sort_key(area))
-        .attr(ib::BUILDING, id)
-        .attr_opt(ib::NAME, names[0])
-        .attr_opt(ib::NAME_EN, names[1])
-        .attr_opt(ib::NAME_DE, names[2])
-        .attr(ib::LEVELS, levels.join(";"));
+/// Picker metadata shared by all fragments of an indoor complex.
+#[derive(Debug)]
+pub struct IndoorComplex<'a> {
+    pub source: u64,
+    pub names: [Option<&'a str>; 5],
+    pub levels: &'a [f64],
+    pub area_m2: f64,
+    pub coverage: f64,
+    pub underground: bool,
+    pub detailed: bool,
 }
 
-/// An element is indoors when it has an `indoor` or `level` tag.
+impl IndoorComplex<'_> {
+    #[must_use]
+    pub fn closest_to_ground(levels: &[f64]) -> Option<f64> {
+        levels
+            .iter()
+            .min_by(|a, b| a.abs().total_cmp(&b.abs()).then_with(|| b.total_cmp(a)))
+            .copied()
+    }
+
+    pub fn emit(&self, out: &mut FeatureCollector) {
+        let Some(default) = Self::closest_to_ground(self.levels) else {
+            return;
+        };
+        let levels: Vec<_> = self.levels.iter().map(f64::to_string).collect();
+        let f = out
+            .polygon(ic::ID)
+            .min_zoom(INDOOR_ZOOM)
+            .sort_key(area_sort_key(self.area_m2))
+            .attr(ic::COMPLEX_ID, indoor_id(self.source));
+        for (col, name) in [ic::NAME, ic::NAME_EN, ic::NAME_DE, ic::NAME_FI, ic::NAME_SV]
+            .into_iter()
+            .zip(self.names)
+        {
+            f.attr_opt(col, name);
+        }
+        f.attr(ic::LEVELS, levels.join(";"))
+            .attr(ic::DEFAULT_LEVEL, default)
+            .attr(ic::UNDERGROUND, self.underground)
+            .attr(ic::AREA_M2, self.area_m2)
+            .attr(ic::INDOOR_COVERAGE, self.coverage)
+            .attr(
+                ic::DETAIL,
+                if self.detailed { "detailed" } else { "partial" },
+            );
+    }
+}
+
+fn platform(f: &SourceFeature<'_>) -> bool {
+    (f.has("level") || f.has("repeat_on"))
+        && ["railway", "public_transport", "highway"]
+            .iter()
+            .any(|k| f.is(k, "platform"))
+}
+
+/// A corridor can carry indoor evidence without an explicit floor.
 fn is_indoor(f: &SourceFeature<'_>) -> bool {
-    !f.is("indoor", "no") && (f.has("indoor") || f.has("level") || f.is("highway", "corridor"))
+    !f.is("indoor", "no")
+        && (f.has("indoor") || f.has("level") || f.has("repeat_on") || f.is("highway", "corridor"))
 }
 
-/// The lowest floor of a node or area that [`indoor`] emits as a place in `indoor_points`, or
-/// none when it does not: a door with a shop's tags, say, is only a door there.
-pub(crate) fn lowest_floor(f: &SourceFeature<'_>) -> Option<f64> {
-    let is_place = is_indoor(f) && point_kind(f).is_some_and(|(kind, _)| PLACES.contains(&kind));
-    is_place.then(|| floors(f).first().copied()).flatten()
+/// The basemap keeps the key even when built separately from the indoor archive.
+pub(crate) fn indoor_ref(f: &SourceFeature<'_>) -> Option<String> {
+    (is_indoor(f)
+        && point_kind(f).is_some_and(|(kind, _)| PLACES.contains(&kind))
+        && !floors(f).is_empty())
+    .then(|| indoor_id(f.source_key()))
 }
 
 /// Emits the indoor layers.
@@ -164,6 +198,7 @@ pub(crate) fn indoor(f: &SourceFeature<'_>, is_area: bool, out: &mut FeatureColl
             let feature = out
                 .point(ip::ID)
                 .min_zoom(ip::SCHEMA.min_zoom)
+                .attr(ip::SOURCE_ID, indoor_id(f.source_key()))
                 .attr(ip::KIND, kind)
                 .attr_opt(ip::SUBKIND, subkind)
                 .attr_opt(ip::REF, f.tag("ref"))
@@ -187,6 +222,9 @@ pub(crate) fn indoor(f: &SourceFeature<'_>, is_area: bool, out: &mut FeatureColl
 }
 
 fn area_kind(f: &SourceFeature<'_>) -> Option<&'static str> {
+    if platform(f) {
+        return Some("platform");
+    }
     let paved = f.is("area", "yes") || f.kind == ElementKind::Relation;
     match f.tag("indoor") {
         // `shop` is not in Simple Indoor Tagging, but used for the units of malls.
@@ -212,6 +250,9 @@ fn area_kind(f: &SourceFeature<'_>) -> Option<&'static str> {
 }
 
 fn line_kind(f: &SourceFeature<'_>) -> Option<&'static str> {
+    if platform(f) {
+        return Some("platform");
+    }
     if f.is("indoor", "wall") {
         return Some("wall");
     }
@@ -267,7 +308,11 @@ fn floors(f: &SourceFeature<'_>) -> Vec<f64> {
         tagged = true;
         parse_floors(value, &mut floors);
     }
-    if !tagged {
+    if !tagged
+        && !f.is("location", "underground")
+        && !f.is_truthy("tunnel")
+        && !f.tag("layer").is_some_and(|v| v.starts_with('-'))
+    {
         floors.push(0.0);
     }
     floors.sort_by(f64::total_cmp);

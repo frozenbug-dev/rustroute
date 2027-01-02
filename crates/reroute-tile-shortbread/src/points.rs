@@ -3,9 +3,9 @@
 use reroute_tile_core::{ColId, FeatureCollector, SourceFeature};
 
 use crate::{
-    INDOOR_ZOOM, addresses as a,
+    addresses as a,
     importance::{self, Importance},
-    indoor::lowest_floor,
+    indoor::indoor_ref,
     names, place_labels as pl, pois as p, public_transport as pt, street_labels_points as slp,
     tables, zoom_for_area,
 };
@@ -42,7 +42,6 @@ pub(crate) fn pois(
     f: &SourceFeature<'_>,
     out: &mut FeatureCollector,
     importance: Option<&Importance>,
-    indoor: bool,
 ) -> bool {
     let mut base: Vec<(ColId, &str)> = tables::POI_KEYS
         .iter()
@@ -76,9 +75,7 @@ pub(crate) fn pois(
         .min_zoom(min_zoom)
         .sort_key(-importance.unwrap_or(0))
         .attr_opt(p::IMPORTANCE, importance);
-    if indoor {
-        feature.attr_opt_from(p::LEVEL, lowest_floor(f), INDOOR_ZOOM);
-    }
+    feature.attr_opt_from(p::INDOOR_REF, indoor_ref(f), 14);
     for (col, value) in base {
         feature.attr(col, value);
     }

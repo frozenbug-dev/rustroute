@@ -11,11 +11,8 @@ const lineWidth = (extra = 0) => ['interpolate', ['exponential', 1.6], ['zoom'],
   14, ['+', extra, ['match', ['get', 'kind'], ['motorway', 'trunk', 'primary'], 8,
     ['secondary', 'tertiary'], 6, ['footway', 'path', 'steps', 'cycleway'], 1.2, 4]]];
 
-// The layers of `--indoor`, drawn above the buildings for one floor at a time. Every building has
-// its own floor in `floors` (by `building` id); what is in no building shares the floor `outside`.
-const onFloor = (floors, outside) => ['==', ['get', 'level'],
-  ['case', ['has', 'building'],
-    floors.size ? ['match', ['get', 'building'], ...[...floors].flat(), 0] : 0, outside]];
+const hidden = ['==', ['get', 'complex_id'], ''];
+const byId = id => ['==', ['get', 'complex_id'], id];
 const indoorLayers = [
   { id: 'indoor-areas', type: 'fill', source: 'sb', 'source-layer': 'indoor_areas',
     paint: { 'fill-color': ['match', ['get', 'kind'], 'level', '#f7f4ef', 'corridor', '#ffffff',
@@ -31,88 +28,88 @@ const indoorLayers = [
                'elevator', '#2b5d8a', '#b5651d'],
              'circle-stroke-color': '#fff', 'circle-stroke-width': 1 } },
   ...['indoor_points', 'indoor_labels'].map((layer) => (
-    { id: `${layer}-names`, type: 'symbol', source: 'sb', 'source-layer': layer, minzoom: 17,
+    { id: `${layer.replace("_", "-")}-names`, type: 'symbol', source: 'sb', 'source-layer': layer, minzoom: 17,
       layout: { 'text-field': ['coalesce', ['get', 'name'], ['get', 'ref'], ''],
                 'text-font': ['Open Sans Semibold'], 'text-size': 11, 'text-max-width': 7,
                 ...(layer === 'indoor_points' && { 'text-offset': [0, 0.6], 'text-anchor': 'top' }) },
       paint: { 'text-color': '#4a3b2c', 'text-halo-color': '#fff', 'text-halo-width': 1.5 } })),
 ];
 
-/**
- * Offers the floors of one building, and shows the one picked (the ground floor first). That is
- * the building last clicked, or the one in the middle of the map once it moves. Without a
- * building there, the floors are those of the interiors in view that are in none.
- */
+// Keep discovery independent of entering a floor. A click cycles through stacked
+// complexes. A pan keeps the current choice for as long as it remains under the centre.
 export function floorPicker(map, source, box) {
   const [title, buttons] = box.children;
-  const floors = new Map();
-  let outside = 0;
-  let building = null; // properties of the feature in `indoor_buildings`
-  let shown = '';
+  let active;
+  let floor = null;
+  let moved = true;
+  let applied;
+  let suppressed = '';
 
-  const show = (level) => {
-    if (building) floors.set(building.building, level); else outside = level;
-    for (const { id } of indoorLayers) map.setFilter(id, onFloor(floors, outside));
-    for (const b of buttons.children) b.setAttribute('aria-pressed', b.value === String(level));
-  };
-  const outsideLevels = () => {
-    const levels = new Set();
-    const view = map.getBounds();
-    for (const sourceLayer of ['indoor_areas', 'indoor_lines', 'indoor_points']) {
-      const found = map.querySourceFeatures(source, { sourceLayer, filter: ['!', ['has', 'building']] });
-      for (const f of found) {
-        const inView = f.geometry.coordinates.flat(Infinity)
-          .some((lon, i, c) => i % 2 === 0 && view.contains([lon, c[i + 1]]));
-        if (inView) levels.add(f.properties.level);
+  function draw() {
+    const id = active?.complex_id;
+    const key = JSON.stringify([id, floor]);
+    if (applied !== key) {
+      applied = key;
+      box.hidden = !active;
+      const filter = floor === null ? hidden : ['all', byId(id), ['==', ['get', 'level'], floor]];
+      for (const layer of indoorLayers) map.setFilter(layer.id, filter);
+      map.setFilter('indoor-outline', active ? byId(id) : hidden);
+      buttons.replaceChildren();
+      if (active) {
+        title.textContent = active.name || 'Indoor map';
+        const levels = active.levels.split(';').map(Number).reverse();
+        for (const level of [...levels, null]) {
+          const b = document.createElement('button');
+          b.textContent = level === null ? 'Outdoors' : String(level);
+          b.setAttribute('aria-pressed', String(level === floor));
+          b.onclick = () => { floor = level; draw(); };
+          buttons.append(b);
+        }
       }
     }
-    if (levels.size) levels.add(outside); // stay on the chosen floor while panning
-    return [...levels];
-  };
-  const update = () => {
-    const levels = map.getZoom() < 15 ? []
-      : building ? building.levels.split(';').map(Number) : outsideLevels();
-    box.hidden = levels.length === 0;
-    if (box.hidden) return;
-    levels.sort((a, b) => b - a);
-    const key = `${building?.building} ${levels}`;
-    if (key === shown) return;
-    shown = key;
-    title.textContent = building ? building.name ?? 'Building' : 'Outside';
-    buttons.replaceChildren(...levels.map((level) => {
-      const b = document.createElement('button');
-      b.value = b.textContent = level;
-      b.onclick = () => show(level);
-      return b;
-    }));
-    map.setFilter('indoor-building', ['==', ['get', 'building'], building?.building ?? -1]);
-    // A building without a floor 0 starts on the closest one.
-    const ground = levels.reduce((a, b) => (Math.abs(b) < Math.abs(a) ? b : a));
-    show(building ? floors.get(building.building) ?? ground : outside);
-  };
-  const at = (point) => map.queryRenderedFeatures(point, { layers: ['indoor-buildings'] })[0]?.properties;
-  let moved = true;
-  const listeners = [];
-  const listen = (event, fn) => { map.on(event, fn); listeners.push([event, fn]); };
-  listen('move', () => { moved = true; });
-  listen('click', (e) => {
-    if (!map.getLayer('indoor-buildings') || !map.getSource(source)) return;
-    const clicked = at(e.point);
-    if (!clicked) return;
-    building = clicked;
+    // Query only loaded tiles. A place on a different floor must also lose its
+    // basemap dot, while a shop in a neighbouring building must keep its dot.
+    if (!map.getLayer('pois')) return;
+    const matches = floor === null ? [] : map.querySourceFeatures(source, {
+      sourceLayer: 'indoor_points', filter: byId(id),
+    });
+    const ids = [...new Set(matches.map(f => f.properties.source_id).filter(Boolean))].sort();
+    const next = ids.join(',');
+    if (suppressed !== next) {
+      suppressed = next;
+      map.setFilter('pois', ids.length ? ['!', ['in', ['get', 'indoor_ref'], ['literal', ids]]] : null);
+    }
+  }
+
+  function pick(point, cycle) {
+    if (!map.getLayer('indoor-complexes') || !map.getSource(source)) return;
+    const found = map.getZoom() < 15 ? [] : map.queryRenderedFeatures(point, { layers: ['indoor-complexes'] });
+    const choices = [...new Map(found.map(f => [f.properties.complex_id, f.properties])).values()]
+      .sort((a, b) => b.area_m2 - a.area_m2 || a.complex_id.localeCompare(b.complex_id));
+    const current = choices.findIndex(c => c.complex_id === active?.complex_id);
+    const chosen = choices[current < 0 ? 0 : cycle ? (current + 1) % choices.length : current];
+    if (active?.complex_id !== chosen?.complex_id) {
+      active = chosen;
+      floor = !active || active.underground ? null : active.default_level;
+    }
     moved = false;
-    update();
-  });
-  // Idle: the tiles of the new view are there.
-  listen('idle', () => {
-    if (!map.getLayer('indoor-buildings') || !map.getSource(source)) return;
-    if (moved) building = at(map.project(map.getCenter())) ?? null;
-    moved = false;
-    update();
-  });
+    draw();
+  }
+
+  const move = () => { moved = true; };
+  const click = event => pick(event.point, true);
+  const idle = () => {
+    if (moved) pick(map.project(map.getCenter()), false);
+    else if (map.getSource(source) && map.getLayer('indoor-complexes')) draw();
+  };
+  map.on('move', move);
+  map.on('click', click);
+  map.on('idle', idle);
   map.triggerRepaint();
   return () => {
-    for (const [event, fn] of listeners) map.off(event, fn);
+    map.off('move', move);
+    map.off('click', click);
+    map.off('idle', idle);
     box.hidden = true;
     buttons.replaceChildren();
   };
@@ -182,13 +179,13 @@ function style() {
       { id: 'pois', type: 'circle', source: 'sb', 'source-layer': 'pois',
         paint: { 'circle-radius': 3, 'circle-color': '#734a08', 'circle-stroke-color': '#fff',
                  'circle-stroke-width': 1 } },
-      // Hit area for the floor picker, also used to cover basemap POIs in split builds.
-      { id: 'indoor-buildings', type: 'fill', source: 'sb', 'source-layer': 'indoor_buildings',
-        paint: { 'fill-opacity': 0 } },
-      ...indoorLayers.map((l) => ({ ...l, filter: onFloor(new Map(), 0) })),
-      // The outline of the building whose floors are offered.
-      { id: 'indoor-building', type: 'line', source: 'sb', 'source-layer': 'indoor_buildings',
-        filter: ['==', ['get', 'building'], -1],
+      // Keep the discovery fill queryable without obscuring surface streets.
+      { id: 'indoor-complexes', type: 'fill', source: 'sb', 'source-layer': 'indoor_complexes',
+        paint: { 'fill-opacity': 0.004 } },
+      ...indoorLayers.map((l) => ({ ...l, filter: hidden })),
+      // The outline of the complex whose floors are offered.
+      { id: 'indoor-outline', type: 'line', source: 'sb', 'source-layer': 'indoor_complexes',
+        filter: hidden,
         paint: { 'line-color': '#2b5d8a', 'line-width': 2 } },
       { id: 'places', type: 'circle', source: 'sb', 'source-layer': 'place_labels',
         paint: { 'circle-radius': 2, 'circle-color': '#333' } },

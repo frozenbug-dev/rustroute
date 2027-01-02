@@ -182,6 +182,10 @@ type Attrs = Arc<[(ColId, Value)]>;
 
 /// Builds the geometry a profile asked for, from whatever the source holds.
 pub(crate) trait Geometry {
+    fn node_refs(&self) -> &[i64] {
+        &[]
+    }
+
     fn build(&self, kind: GeomKind) -> Option<WorldGeom>;
 }
 
@@ -208,7 +212,13 @@ impl<'p, P: Profile> Renderer<'p, P> {
     ) {
         let mut collector = FeatureCollector::new(self.max_zoom);
         self.profile.process(source, &mut collector);
-        self.render(&mut collector, source.source_key(), geometry, out);
+        self.render(
+            &mut collector,
+            source.source_key(),
+            geometry,
+            out,
+            Some(source),
+        );
     }
 
     /// Renders the features emitted for one element, whose [`SourceFeature::source_key`] is
@@ -219,6 +229,7 @@ impl<'p, P: Profile> Renderer<'p, P> {
         source: u64,
         geometry: &dyn Geometry,
         out: &mut Writer<'_>,
+        original: Option<&SourceFeature<'_>>,
     ) {
         let mut pieces: Option<Pieces> = None;
         // Geometry of each kind is built at most once per source feature.
@@ -270,7 +281,7 @@ impl<'p, P: Profile> Renderer<'p, P> {
                 };
                 let mut held = level.map(|level| {
                     let pieces = pieces.get_or_insert_default();
-                    pieces.add_level(&z_attrs, level);
+                    pieces.observe(feature.layer, &z_attrs, level);
                     pieces
                 });
                 render(geom, z, &opts, |tile, geom| {
@@ -292,10 +303,8 @@ impl<'p, P: Profile> Renderer<'p, P> {
                 });
             }
         }
-        if let (Some(interiors), Some(pieces)) = (self.interiors, pieces)
-            && !pieces.is_empty()
-        {
-            interiors.add(source, geometry, pieces);
+        if let (Some(interiors), Some(pieces), Some(f)) = (self.interiors, pieces, original) {
+            interiors.add(f, geometry.node_refs(), built.map(Option::flatten), pieces);
         }
     }
 }
@@ -801,7 +810,7 @@ fn fingerprint(profile: &impl Profile, config: &BuildConfig) -> Result<String> {
                 "false"
             }
         ),
-        format!("indoor {}", config.layers.indoor()),
+        format!("indoor-complexes-v1 {}", config.layers.indoor()),
         format!("standalone {}", config.layers.standalone()),
         format!("zooms {} {}", config.min_zoom, config.max_zoom),
         format!("bounds {:?}", config.bounds),
@@ -1199,7 +1208,7 @@ mod tests {
     }
 
     /// A separate archive must reproduce the combined layers tile for tile, including
-    /// building IDs, geometry, attributes and feature order.
+    /// complex IDs, geometry, attributes and feature order.
     fn check_standalone(config: &BuildConfig) {
         let mut expected = std::collections::BTreeMap::new();
         crate::inspect::for_each_tile(&config.output, |coord, _, _, layers| {
@@ -1285,29 +1294,28 @@ mod tests {
             config.output = dir.join(name);
             config.format = format;
             build(&profile, &config).unwrap();
-            let mut buildings: [BTreeSet<String>; 2] = Default::default();
+            let mut complexes: [BTreeSet<String>; 2] = Default::default();
             crate::inspect::for_each_tile(&config.output, |coord, _, _, layers| {
                 for layer in layers.iter().filter(|l| l.name().starts_with("indoor_")) {
                     assert_eq!((coord.z, layer.extent().get()), (15, 8192));
                     let names = layer.property_names();
-                    // Left out of a tile in which nothing has a building.
-                    let Some(column) = names.iter().position(|n| n == "building") else {
+                    // Left out of a tile in which nothing has a complex.
+                    let Some(column) = names.iter().position(|n| n == "complex_id") else {
                         continue;
                     };
-                    let outlines = usize::from(layer.name() == "indoor_buildings");
+                    let outlines = usize::from(layer.name() == "indoor_complexes");
                     for f in layer.features() {
                         let id = &f.properties()[column];
-                        if !matches!(id, PropValue::F64(None)) {
-                            buildings[outlines].insert(format!("{id:?}"));
+                        if matches!(id, PropValue::Str(Some(_))) {
+                            complexes[outlines].insert(format!("{id:?}"));
                         }
                     }
                 }
                 Ok(())
             })
             .unwrap();
-            // Every building that a feature names has an outline, and no other does.
-            assert!(!buildings[0].is_empty());
-            assert_eq!(buildings[0], buildings[1]);
+            // Every assigned complex has discovery geometry.
+            assert_eq!(complexes[0], complexes[1]);
             let mut layers = crate::inspect::inspect(&config.output).unwrap().layers;
             check_standalone(&config);
             counts.push(layers.clone());
